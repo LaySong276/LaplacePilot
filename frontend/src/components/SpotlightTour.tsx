@@ -3,7 +3,6 @@ import {
   ChevronLeft,
   ChevronRight,
   MousePointerClick,
-  Sparkles,
   X,
 } from "lucide-react";
 
@@ -262,9 +261,11 @@ export function SpotlightTour({ open, onFinish }: SpotlightTourProps) {
       >
         <div className="flex items-start justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 text-white shadow">
-              <Sparkles className="h-3.5 w-3.5" />
-            </span>
+            <img
+              src="/app-icon.png"
+              alt="LaplacePilot"
+              className="h-7 w-7 shrink-0 rounded-lg shadow"
+            />
             <div>
               <div className="text-[10px] font-semibold uppercase tracking-wider text-sky-300">
                 新手点击引导 · {stepIdx + 1} / {TOUR_STEPS.length}

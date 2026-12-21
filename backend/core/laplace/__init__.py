@@ -6,7 +6,12 @@ from backend.core.laplace.compiler import (
     SkillMetaHint,
     recompute_assist_and_team_check,
 )
-from backend.core.laplace.decoder import LaplaceDecodeError, decode_laplace_share
+from backend.core.laplace.decoder import (
+    LaplaceDecodeError,
+    decode_laplace_share,
+    extract_chaldea_share_id,
+    resolve_laplace_share_async,
+)
 from backend.core.laplace.models import (
     AssistFilter,
     BattlePlan,
@@ -66,5 +71,7 @@ __all__ = [
     "TurnAction",
     "TurnPlan",
     "decode_laplace_share",
+    "extract_chaldea_share_id",
     "recompute_assist_and_team_check",
+    "resolve_laplace_share_async",
 ]

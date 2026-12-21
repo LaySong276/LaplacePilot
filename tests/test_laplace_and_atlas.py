@@ -358,3 +358,70 @@ def test_smart_team_check_and_used_skills_default_lv10() -> None:
     assert plan2.assist.mode == "ce_only"
     assert plan2.assist.min_skill_lvs == [0, 0, 0]
 
+
+@pytest.mark.asyncio
+async def test_resolve_chaldea_short_id_share_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    from backend.core.laplace.decoder import (
+        extract_chaldea_share_id,
+        resolve_laplace_share_async,
+    )
+
+    assert extract_chaldea_share_id("https://link.chaldea.center/laplace/share?id=111875") == 111875
+    assert extract_chaldea_share_id("https://api.chaldea.center/api/v1/teams/111875") == 111875
+    assert extract_chaldea_share_id(SAMPLE_SHARE_URL) is None
+
+    # Extract real compressed `data` token from SAMPLE_SHARE_URL to mock API response cleanly
+    import urllib.parse
+
+    sample_qs = urllib.parse.parse_qs(urllib.parse.urlparse(SAMPLE_SHARE_URL).query)
+    sample_data = sample_qs["data"][0]
+
+    class _MockResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=None, response=None)  # type: ignore[arg-type]
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            pass
+
+        async def get(self, url: str) -> _MockResp:
+            if url.endswith("/111875"):
+                return _MockResp(
+                    200,
+                    {
+                        "id": 111875,
+                        "quest_id": 94165507,
+                        "phase": 1,
+                        "enemy_hash": "1_0922_3da76f7",
+                        "data": sample_data,
+                    },
+                )
+            return _MockResp(404, {"detail": "Not Found"})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _MockClient)
+
+    resolved = await resolve_laplace_share_async("https://link.chaldea.center/laplace/share?id=111875")
+    assert resolved.quest is not None
+    assert resolved.quest.id == 94164108 or resolved.quest.id == 94165507
+    assert len(resolved.team.onFieldSvts) == 3
+
+    with pytest.raises(LaplaceDecodeError, match="不存在或已被删除"):
+        await resolve_laplace_share_async("https://link.chaldea.center/laplace/share?id=99999999")
+
+

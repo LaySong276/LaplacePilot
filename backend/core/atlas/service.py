@@ -21,7 +21,7 @@ from backend.core.atlas.analyzer import (
 from backend.core.atlas.cache import AtlasCacheStore, CachedEntity
 from backend.core.atlas.client import AtlasAPIError, AtlasClient, AtlasNotFoundError
 from backend.core.laplace.compiler import EntityDisplayHint, LaplaceCompiler, SkillMetaHint
-from backend.core.laplace.decoder import decode_laplace_share
+from backend.core.laplace.decoder import resolve_laplace_share_async
 from backend.core.laplace.models import BattlePlan, LaplaceShareData
 
 
@@ -466,7 +466,11 @@ async def import_laplace_share(
     cfg = settings or AppSettings()
     target_server: ServerRegion = server or cfg.server
 
-    share = decode_laplace_share(url_or_data)
+    share = await resolve_laplace_share_async(
+        url_or_data,
+        proxy=cfg.proxy,
+        timeout=cfg.http_timeout,
+    )
     atlas = AtlasService(cfg)
     sync_result = await atlas.prepare_for_share(
         share,

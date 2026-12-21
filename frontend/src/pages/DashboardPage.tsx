@@ -412,7 +412,7 @@ export function DashboardPage({
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void handleImport();
                   }}
-                  placeholder="粘贴 Chaldea 分享链接直接导入新剧本..."
+                  placeholder="粘贴 Chaldea 分享链接（支持 ?data= 或 ?id=）直接导入..."
                   className="w-full bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
                 />
                 <button

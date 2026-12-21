@@ -8,7 +8,6 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Smartphone,
-  Sparkles,
 } from "lucide-react";
 import { api } from "./lib/api";
 import { SpotlightTour } from "./components/SpotlightTour";
@@ -166,9 +165,11 @@ export default function App() {
       {/* Sidebar */}
       <aside className="flex shrink-0 flex-row items-center justify-between border-b border-slate-800/90 bg-slate-950/90 px-3.5 py-2.5 md:w-44 md:flex-col md:items-stretch md:justify-start md:border-r md:border-b-0 md:p-3.5">
         <div className="flex items-center gap-2.5 md:pb-5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 shadow-lg shadow-sky-500/25">
-            <Sparkles className="h-5 w-5 text-white" />
-          </div>
+          <img
+            src="/app-icon.png"
+            alt="LaplacePilot"
+            className="h-9 w-9 shrink-0 rounded-xl shadow-lg shadow-sky-500/20"
+          />
           <div>
             <div className="text-sm font-bold tracking-tight text-white">LaplacePilot</div>
             <div className="text-[10px] text-slate-400">FGO 智能刷本终端</div>

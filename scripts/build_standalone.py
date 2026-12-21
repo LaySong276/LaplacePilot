@@ -52,6 +52,7 @@ def build_pyinstaller() -> None:
         f"{ROOT / 'backend' / 'assets'}{sep}backend/assets",
     ]
 
+    icon_file = ROOT / "backend" / "assets" / "app_icon.ico"
     cmd = [
         pyinstaller,
         "--noconfirm",
@@ -59,19 +60,25 @@ def build_pyinstaller() -> None:
         "--windowed",
         "--name",
         "LaplacePilot",
-        "--collect-submodules",
-        "uvicorn",
-        "--collect-submodules",
-        "webview",
-        "--collect-submodules",
-        "rapidocr_onnxruntime",
-        "--collect-data",
-        "rapidocr_onnxruntime",
-        "--collect-submodules",
-        "onnxruntime",
-        "--collect-binaries",
-        "onnxruntime",
     ]
+    if icon_file.is_file():
+        cmd.extend(["--icon", str(icon_file)])
+    cmd.extend(
+        [
+            "--collect-submodules",
+            "uvicorn",
+            "--collect-submodules",
+            "webview",
+            "--collect-submodules",
+            "rapidocr_onnxruntime",
+            "--collect-data",
+            "rapidocr_onnxruntime",
+            "--collect-submodules",
+            "onnxruntime",
+            "--collect-binaries",
+            "onnxruntime",
+        ]
+    )
     for item in add_data:
         cmd.extend(["--add-data", item])
     cmd.append(str(ROOT / "main.py"))

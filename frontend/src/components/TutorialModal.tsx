@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  BookOpen,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -168,9 +167,11 @@ export function TutorialModal({ open, onClose, onStartTour }: TutorialModalProps
         {/* Modal Header */}
         <div className="flex items-center justify-between border-b border-slate-800/90 bg-slate-950/60 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 shadow-md shadow-sky-500/25">
-              <BookOpen className="h-4 w-4 text-white" />
-            </div>
+            <img
+              src="/app-icon.png"
+              alt="LaplacePilot"
+              className="h-8 w-8 shrink-0 rounded-xl shadow-md shadow-sky-500/20"
+            />
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-bold text-white">LaplacePilot 使用帮助</h2>

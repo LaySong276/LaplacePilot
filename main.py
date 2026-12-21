@@ -16,6 +16,7 @@ import urllib.request
 import uvicorn
 
 from backend.api.app import create_app
+from backend.config import PROJECT_ROOT
 
 
 def _find_free_port(host: str = "127.0.0.1") -> int:
@@ -115,8 +116,13 @@ def main() -> None:
         min_size=(1080, 700),
         background_color="#0B1020",
     )
+    icon_path = PROJECT_ROOT / "backend" / "assets" / "app_icon.ico"
     try:
-        webview.start(gui="edgechromium", debug=args.dev)
+        webview.start(
+            gui="edgechromium",
+            debug=args.dev,
+            icon=str(icon_path) if icon_path.is_file() else None,
+        )
     finally:
         server.should_exit = True
         thread.join(timeout=3.0)
