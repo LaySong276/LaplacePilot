@@ -101,6 +101,8 @@ def match_template(
     else:
         res = cv2.matchTemplate(src, tpl, cv2.TM_CCOEFF_NORMED)
 
+    if not np.all(np.isfinite(res)):
+        res = np.where(np.isfinite(res), res, -1.0)
     _, max_val, _, max_loc = cv2.minMaxLoc(res)
     if not np.isfinite(max_val) or max_val < threshold:
         return None
@@ -134,7 +136,7 @@ def match_template_all(
         res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
 
     hits: list[tuple[float, Rect]] = []
-    work = res.copy()
+    work = np.where(np.isfinite(res), res, -1.0) if not np.all(np.isfinite(res)) else res.copy()
     for _ in range(max_hits):
         _, max_val, _, max_loc = cv2.minMaxLoc(work)
         if not np.isfinite(max_val) or max_val < threshold:

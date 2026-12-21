@@ -425,3 +425,72 @@ async def test_resolve_chaldea_short_id_share_url(monkeypatch: pytest.MonkeyPatc
         await resolve_laplace_share_async("https://link.chaldea.center/laplace/share?id=99999999")
 
 
+def test_grand_duel_servant_and_three_ce_compilation() -> None:
+    import json
+
+    payload = {
+        "quest": {"id": 94151247, "phase": 1},
+        "team": {
+            "mysticCode": {"mysticCodeId": 110, "level": 10},
+            "onFieldSvts": [
+                {
+                    "svtId": 501800,
+                    "skillLvs": [10, 10, 10],
+                    "tdLv": 5,
+                    "ceId": 9403990,
+                    "ceLimitBreak": True,
+                    "supportType": "none",
+                },
+                {
+                    "svtId": 504400,
+                    "skillLvs": [10, 10, 10],
+                    "tdLv": 5,
+                    "ceId": 9408800,
+                    "ceLimitBreak": True,
+                    "equip1": {"id": 9408800, "limitBreak": True, "lv": 100},
+                    "equip2": {"id": 9309100, "limitBreak": True, "lv": 80},
+                    "equip3": {"id": 9408060, "limitBreak": True, "lv": 100},
+                    "supportType": "none",
+                    "grandSvt": True,
+                    "classBoardData": {"grandBondEquipSkillChange": True},
+                },
+                {
+                    "svtId": 501900,
+                    "skillLvs": [10, 10, 10],
+                    "tdLv": 1,
+                    "ceId": 9403520,
+                    "ceLimitBreak": True,
+                    "equip1": {"id": 9403520, "limitBreak": True, "lv": 15},
+                    "equip3": {"id": 9408060, "limitBreak": True, "lv": 15},
+                    "supportType": "friend",
+                    "grandSvt": True,
+                    "classBoardData": {"grandBondEquipSkillChange": True},
+                },
+            ],
+            "backupSvts": [None, None, None],
+        },
+        "actions": [
+            {"type": "skill", "svt": 2, "skill": 0, "options": {"playerTarget": 1}},
+            {"type": "attack", "attacks": [{"svt": 1, "isTD": True, "cardType": 1}]},
+        ],
+    }
+
+    share = decode_laplace_share(json.dumps(payload))
+    plan = LaplaceCompiler().compile(share, server="JP")
+
+    assert plan.team[0].is_grand is False
+    assert plan.team[1].is_grand is True
+    assert plan.team[1].ce_id == 9408800
+    assert plan.team[1].bond_ce_id == 9309100
+    assert plan.team[1].reward_ce_id == 9408060
+    assert plan.team[1].grand_bond_np50 is True
+
+    assert plan.team[2].is_support is True
+    assert plan.team[2].is_grand is True
+    assert plan.assist.require_grand is True
+    assert plan.assist.require_bond_np50 is True
+    assert plan.assist.reward_ce_id == 9408060
+    assert plan.assist.check_reward_ce is True
+
+
+

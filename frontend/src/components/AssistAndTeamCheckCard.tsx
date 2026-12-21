@@ -64,14 +64,26 @@ export function AssistAndTeamCheckCard({
       (supportUsedInScript || assist.mode === "servant_ce" || assist.mode === "servant_only"));
 
   const effectiveCheckOwn = teamCheck.check_own_servants !== "never";
-  const ownCeCandidates = team.filter((m) => !m.is_support && m.ce_id != null);
-  const ownCeEnabledCount = ownCeCandidates.filter((m) => m.check_ce ?? true).length;
+  const ownCeTotal = team
+    .filter((m) => !m.is_support)
+    .reduce((acc, m) => {
+      let n = m.ce_id != null ? 1 : 0;
+      if (m.is_grand && m.bond_ce_id != null) n += 1;
+      if (m.is_grand && m.reward_ce_id != null) n += 1;
+      return acc + n;
+    }, 0);
+  const ownCeEnabledCount = team
+    .filter((m) => !m.is_support)
+    .reduce((acc, m) => {
+      let n = m.ce_id != null && (m.check_ce ?? true) ? 1 : 0;
+      if (m.is_grand && m.bond_ce_id != null && (m.check_bond_ce ?? true)) n += 1;
+      if (m.is_grand && m.reward_ce_id != null && (m.check_reward_ce ?? true)) n += 1;
+      return acc + n;
+    }, 0);
   const ownStatusLabel = !effectiveCheckOwn
     ? "跳过"
     : `${teamCheck.check_own_servants === "always" ? "每局核对" : "首局核对"}${
-        ownCeCandidates.length > 0
-          ? ` · 礼装 ${ownCeEnabledCount}/${ownCeCandidates.length}`
-          : ""
+        ownCeTotal > 0 ? ` · 礼装 ${ownCeEnabledCount}/${ownCeTotal}` : ""
       }`;
 
   const skillLvs = [
@@ -182,71 +194,183 @@ export function AssistAndTeamCheckCard({
           </div>
         )}
 
-        {/* NP Level + Full CE + Friend Compact Visual Chips */}
-        {assist.mode !== "any" && (
-          <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
-            {assist.mode !== "ce_only" && (
-              <div className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950/65 px-2 py-1">
-                <button
-                  type="button"
-                  onClick={() => onChangeAssist({ ...assist, check_td_lv: !assist.check_td_lv })}
-                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold transition ${
-                    assist.check_td_lv
-                      ? "bg-amber-500/25 text-amber-200"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  <NpSwordIcon className="h-3.5 w-3.5" /> 宝具
-                </button>
-                <div className="inline-flex gap-0.5">
-                  {[1, 2, 3, 4, 5].map((lv) => (
-                    <button
-                      key={lv}
-                      type="button"
-                      disabled={!assist.check_td_lv}
-                      onClick={() => onChangeAssist({ ...assist, min_td_lv: lv })}
-                      className={`h-5 w-5 rounded font-mono text-[10px] transition ${
-                        assist.check_td_lv && assist.min_td_lv === lv
-                          ? "bg-amber-400 font-bold text-slate-950"
-                          : "text-slate-400 hover:bg-slate-800 hover:text-slate-200 disabled:opacity-30"
-                      }`}
-                    >
-                      {lv}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
+        {/* Grand + NP Level + Full CE + Friend Compact Visual Chips */}
+        <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => {
+              const nextGrand = !assist.require_grand;
+              onChangeAssist({
+                ...assist,
+                require_grand: nextGrand,
+                require_bond_np50: nextGrand ? assist.require_bond_np50 : false,
+                check_reward_ce: nextGrand ? assist.check_reward_ce : false,
+              });
+            }}
+            className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-semibold transition ${
+              assist.require_grand
+                ? "border-cyan-400/60 bg-cyan-500/20 text-cyan-100"
+                : "border-slate-800 bg-slate-950/65 text-slate-400 hover:text-slate-200"
+            }`}
+            title="开启后仅选择带 Grand Servant 冠位标识的助战，并在编队界面复核冠位状态"
+          >
+            <Sparkles className="h-3.5 w-3.5" /> 仅限冠位
+          </button>
 
-            {assist.mode !== "servant_only" && (
-              <button
-                type="button"
-                onClick={() =>
-                  onChangeAssist({ ...assist, require_full_ce: !assist.require_full_ce })
-                }
-                className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition ${
-                  assist.require_full_ce
-                    ? "border-amber-400/50 bg-amber-500/20 text-amber-200"
-                    : "border-slate-800 bg-slate-950/65 text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                <Sparkles className="h-3.5 w-3.5" /> 满破礼装
-              </button>
-            )}
-
+          {assist.require_grand && (
             <button
               type="button"
-              onClick={() => onChangeAssist({ ...assist, only_friend: !assist.only_friend })}
+              onClick={() =>
+                onChangeAssist({
+                  ...assist,
+                  require_bond_np50: !assist.require_bond_np50,
+                })
+              }
               className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition ${
-                assist.only_friend
-                  ? "border-sky-400/50 bg-sky-500/20 text-sky-200"
+                assist.require_bond_np50
+                  ? "border-amber-400/55 bg-amber-500/20 text-amber-200"
+                  : "border-slate-800 bg-slate-950/65 text-slate-400 hover:text-slate-200"
+              }`}
+              title="要求冠位助战的羁绊礼装已切换为初始 NP 50% 效果（橙色剑标）"
+            >
+              羁绊NP50%
+            </button>
+          )}
+
+          {assist.mode !== "any" && assist.mode !== "ce_only" && (
+            <div className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950/65 px-2 py-1">
+              <button
+                type="button"
+                onClick={() => onChangeAssist({ ...assist, check_td_lv: !assist.check_td_lv })}
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold transition ${
+                  assist.check_td_lv
+                    ? "bg-amber-500/25 text-amber-200"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <NpSwordIcon className="h-3.5 w-3.5" /> 宝具
+              </button>
+              <div className="inline-flex gap-0.5">
+                {[1, 2, 3, 4, 5].map((lv) => (
+                  <button
+                    key={lv}
+                    type="button"
+                    disabled={!assist.check_td_lv}
+                    onClick={() => onChangeAssist({ ...assist, min_td_lv: lv })}
+                    className={`h-5 w-5 rounded font-mono text-[10px] transition ${
+                      assist.check_td_lv && assist.min_td_lv === lv
+                        ? "bg-amber-400 font-bold text-slate-950"
+                        : "text-slate-400 hover:bg-slate-800 hover:text-slate-200 disabled:opacity-30"
+                    }`}
+                  >
+                    {lv}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {assist.mode !== "any" && assist.mode !== "servant_only" && (
+            <button
+              type="button"
+              onClick={() =>
+                onChangeAssist({ ...assist, require_full_ce: !assist.require_full_ce })
+              }
+              className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition ${
+                assist.require_full_ce
+                  ? "border-amber-400/50 bg-amber-500/20 text-amber-200"
                   : "border-slate-800 bg-slate-950/65 text-slate-400 hover:text-slate-200"
               }`}
             >
-              <UserCheck className="h-3.5 w-3.5" /> 仅好友
+              <Sparkles className="h-3.5 w-3.5" /> 满破礼装
             </button>
-          </div>
-        )}
+          )}
+
+          <button
+            type="button"
+            onClick={() => onChangeAssist({ ...assist, only_friend: !assist.only_friend })}
+            className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition ${
+              assist.only_friend
+                ? "border-sky-400/50 bg-sky-500/20 text-sky-200"
+                : "border-slate-800 bg-slate-950/65 text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <UserCheck className="h-3.5 w-3.5" /> 仅好友
+          </button>
+        </div>
+
+        {/* Independent 3-CE Toggles for Grand Support (order-independent across all 3 CE slots) */}
+        {assist.require_grand &&
+          (assist.ce_id != null || assist.bond_ce_id != null || assist.reward_ce_id != null) && (
+            <div className="mt-2.5 rounded-xl border border-cyan-500/25 bg-cyan-950/20 p-2">
+              <div className="flex items-center justify-between text-[10px] text-cyan-200/80">
+                <span className="font-semibold">冠位助战三礼装独立校验</span>
+                <span className="text-slate-400">3 槽位置可互换</span>
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {assist.ce_id != null && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextVal = !(assist.check_ce ?? true);
+                      const nextMode =
+                        nextVal && assist.mode === "servant_only" ? "servant_ce" : assist.mode;
+                      onChangeAssist({ ...assist, mode: nextMode, check_ce: nextVal });
+                    }}
+                    className={`inline-flex max-w-full items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                      (assist.check_ce ?? true) && assist.mode !== "servant_only"
+                        ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+                        : "border-slate-800 bg-slate-950/60 text-slate-500 hover:text-slate-300"
+                    }`}
+                    title={`常规礼装：${assist.ce_name || `#${assist.ce_id}`}（不限三槽位置）`}
+                  >
+                    <span className="shrink-0 text-[10px] opacity-75">礼装1</span>
+                    <span className="max-w-[96px] truncate">
+                      {assist.ce_name || `#${assist.ce_id}`}
+                    </span>
+                  </button>
+                )}
+                {assist.bond_ce_id != null && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeAssist({ ...assist, check_bond_ce: !assist.check_bond_ce })
+                    }
+                    className={`inline-flex max-w-full items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                      assist.check_bond_ce
+                        ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+                        : "border-slate-800 bg-slate-950/60 text-slate-500 hover:text-slate-300"
+                    }`}
+                    title={`羁绊礼装：${assist.bond_ce_name || `#${assist.bond_ce_id}`}（不限三槽位置）`}
+                  >
+                    <span className="shrink-0 text-[10px] opacity-75">羁绊</span>
+                    <span className="max-w-[96px] truncate">
+                      {assist.bond_ce_name || `#${assist.bond_ce_id}`}
+                    </span>
+                  </button>
+                )}
+                {assist.reward_ce_id != null && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeAssist({ ...assist, check_reward_ce: !assist.check_reward_ce })
+                    }
+                    className={`inline-flex max-w-full items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                      assist.check_reward_ce
+                        ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+                        : "border-slate-800 bg-slate-950/60 text-slate-500 hover:text-slate-300"
+                    }`}
+                    title={`奖励礼装：${assist.reward_ce_name || `#${assist.reward_ce_id}`}（不限三槽位置）`}
+                  >
+                    <span className="shrink-0 text-[10px] opacity-75">奖励</span>
+                    <span className="max-w-[96px] truncate">
+                      {assist.reward_ce_name || `#${assist.reward_ce_id}`}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
       </section>
 
       {/* Team Verification Rules Card — Scannable Visual Rows */}

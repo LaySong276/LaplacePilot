@@ -15,7 +15,7 @@ points:
   next_btn:            { pos: [1670, 1005], anchor: start }
   skip_tap:            { pos: [1160, 340], anchor: center }
   settle_skip_tap:     { pos: [1160, 340], anchor: center }
-  reconnect_btn:       { pos: [960, 840], anchor: center }
+  reconnect_btn:       { pos: [1260, 845], anchor: center }
   order_change_confirm: { pos: [960, 945], anchor: center }
 
   # 9 frontline servant skill buttons: slots 0..2 x skills 0..2
@@ -91,7 +91,10 @@ rois:
   list_update_btn:  { rect: [1210, 145, 1465, 245], anchor: classIcon }
   assist_skill_toggle: { rect: [1180, 130, 1360, 260], anchor: classIcon }
   start_task_btn:   { rect: [1580, 910, 1915, 1075], anchor: start }
+  quest_confirm_btn: { rect: [1040, 770, 1520, 910], anchor: center }
+  team_modal_close: { rect: [740, 820, 1180, 965], anchor: center }
   team_mystic_code: { rect: [15, 940, 155, 1075], anchor: left }
+  top_left_close:   { rect: [0, 0, 180, 160], anchor: left }
   modal_close_x:    { rect: [1480, 20, 1760, 180], anchor: center }
   tips_loading:     { rect: [820, 240, 1100, 350], anchor: center }
   connecting:       { rect: [1370, 1000, 1540, 1075], anchor: connecting }

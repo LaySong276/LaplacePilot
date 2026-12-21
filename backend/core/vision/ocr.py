@@ -65,20 +65,24 @@ def extract_assist_name_strip(
     face_abs_rect: Rect,
     scale: float,
     dx: float = 0.0,
+    *,
+    is_grand: bool = False,
 ) -> np.ndarray | None:
     """Locate the dark-navy servant info box beside `face_abs_rect` and tight-crop the white name text.
 
-    Automatically adapts to Assist rows both WITH and WITHOUT a player comment line above the box.
+    Automatically adapts to Assist rows both WITH and WITHOUT a player comment line above the box,
+    as well as Grand Servant rows where the 3-CE column shifts the navy banner rightward.
     """
     if scale <= 0 or frame_bgr is None or frame_bgr.size == 0:
         return None
     h, w = frame_bgr.shape[:2]
     fy1 = face_abs_rect[1]
 
-    # Search vertical band covering both no-comment (+55..+110) and with-comment (+85..+145) rows
+    # Search vertical band covering both no-comment (+55..+110) and with-comment (+85..+165) rows
     sy1 = max(0, round(fy1 + 38 * scale))
-    sy2 = min(h, round(fy1 + 152 * scale))
-    sx1 = max(0, round(530 * scale + dx))
+    sy2 = min(h, round(fy1 + (190 if is_grand else 152) * scale))
+    # Grand Servant rows place a 3-CE column at x=330..575, shifting the navy name box right to x~585
+    sx1 = max(0, round((585 if is_grand else 530) * scale + dx))
     sx2 = min(w, round(1190 * scale + dx))
     if sy2 - sy1 < max(16, int(20 * scale)) or sx2 - sx1 < max(40, int(60 * scale)):
         return None
@@ -217,9 +221,17 @@ class LocalOcrEngine:
         scale: float,
         dx: float = 0.0,
         server: ServerRegion = "JP",
+        *,
+        is_grand: bool = False,
     ) -> tuple[str, float]:
         """Extract and OCR the servant name on the Assist row corresponding to `face_abs_rect`."""
-        strip = extract_assist_name_strip(frame_bgr, face_abs_rect, scale, dx=dx)
+        strip = extract_assist_name_strip(
+            frame_bgr,
+            face_abs_rect,
+            scale,
+            dx=dx,
+            is_grand=is_grand,
+        )
         if strip is None:
             return "", 0.0
         return cls.read_line(strip, server=server)

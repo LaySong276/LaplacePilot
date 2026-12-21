@@ -23,6 +23,7 @@ BattleStage = Literal[
     "data_update",
     "connecting",
     "apple",
+    "quest_confirm",
     "assist",
     "team",
     "loading",
@@ -113,6 +114,9 @@ def _offset_rect(roi_rect: Rect, local_rect: Rect) -> Rect:
 class BattleVision:
     """Recognizes FGO screen stages, waves, NP gauges, skill CDs, and narrow-pool command cards."""
 
+    # Exact 1080p left-edge X coordinates for the 6 Team Formation cards (3 Starting + 3 Sub)
+    TEAM_SLOT_X: tuple[int, ...] = (57, 355, 653, 980, 1278, 1576)
+
     def __init__(
         self,
         mapper: CoordinateMapper,
@@ -178,6 +182,7 @@ class BattleVision:
             ("connecting", "reconnect", "reconnect.png", 0.76, "Reconnect"),
             ("connecting", "connecting", "connecting.png", 0.76, "Connecting"),
             ("apple", "apple_dialog", "apple_close.png", 0.76, "AP Dialog"),
+            ("quest_confirm", "quest_confirm_btn", "grantrwks.png", 0.78, "Quest Confirm"),
             ("battle_main", "attack_btn", "attack.png", 0.76, "Attack"),
             ("battle_cards", "back_btn", "back.png", 0.76, "Card Select"),
             ("assist", "list_update_btn", "listupdatebtn.png", 0.70, "Assist List"),
@@ -236,6 +241,133 @@ class BattleVision:
             if hit is not None and (best is None or hit[0] > best[0]):
                 best = (hit[0], _offset_rect(roi_rect, hit[1]))
         return best
+
+    def detect_team_modal_close(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Detect a centered modal '閉じる / 关闭' dialog (e.g. Grand Duel 編成制限) on Team screen."""
+        roi_rect = self.mapper.get_roi("team_modal_close")
+        roi = crop_roi(frame, roi_rect)
+        base_scale = self.mapper.metrics.scale
+        for tpl_name, scales in (("dialog_close.png", (1.0,)), ("apple_close.png", (0.95, 1.0, 1.1))):
+            tpl = self._ui_tpl(tpl_name)
+            if tpl is None:
+                continue
+            for mul in scales:
+                hit = match_template(roi, tpl, threshold=0.78, scale=base_scale * mul)
+                if hit is not None:
+                    abs_rect = _offset_rect(roi_rect, hit[1])
+                    return ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
+        return None
+
+    def verify_team_grand(self, frame: np.ndarray, slot: int) -> tuple[bool, float]:
+        """Verify whether slot `0..5` on the Team Formation screen is a Grand Servant.
+
+        Combines two Grand-exclusive visual invariants calibrated across Caster/Pretender Grand
+        cards vs Gold/AlterEgo/UnBeast normal cards (immune to halo pulse animation):
+        1. Static blue Grand `HP/ATK/COST` stats panel (`blue_stats >= 0.50`).
+        2. Static electric royal-blue 8-point Grand star arms behind the top-left class emblem
+           (`H ∈ [112..132], S >= 170, V >= 130`), which stays `0.0000` even on blue-framed
+           UnBeast cards, OR the 4-quadrant glowing aqua-cyan halo ring around the emblem.
+        """
+        if not (0 <= slot < 6):
+            return True, 1.0
+        scale = self.mapper.metrics.scale
+        if scale <= 0:
+            return True, 1.0
+
+        def _norm_patch(vrect: tuple[int, int, int, int]) -> np.ndarray:
+            raw = crop_roi(frame, self.mapper.map_rect(vrect, "center"))
+            if raw.size == 0:
+                return raw
+            if abs(scale - 1.0) > 1e-3:
+                return cv2.resize(
+                    raw,
+                    (max(8, round(raw.shape[1] / scale)), max(8, round(raw.shape[0] / scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            return raw
+
+        x1 = self.TEAM_SLOT_X[slot]
+        # 1) Static blue Grand card stats box (rejects all standard gold/silver/bronze cards)
+        stats_patch = _norm_patch((x1 + 10, 830, x1 + 278, 915))
+        if stats_patch.size == 0:
+            return False, 0.0
+        hsv_s = cv2.cvtColor(stats_patch, cv2.COLOR_BGR2HSV)
+        blue_stats = float(
+            (
+                (hsv_s[:, :, 0] >= 90)
+                & (hsv_s[:, :, 0] <= 125)
+                & (hsv_s[:, :, 1] >= 80)
+                & (hsv_s[:, :, 2] >= 80)
+            ).mean()
+        )
+        if blue_stats < 0.48:
+            return False, round(blue_stats, 3)
+
+        # 2) Top-left class emblem region: static deep royal-blue Grand star arms + glowing aqua ring
+        cx = x1 + 48
+        cy = 250
+        r_out = 58
+        vx1 = max(0, cx - r_out)
+        vy1 = max(0, cy - r_out)
+        patch = _norm_patch((vx1, vy1, cx + r_out, cy + r_out))
+        if patch.size == 0:
+            return False, 0.0
+
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        royal_blue = float(
+            (
+                (hsv[:, :, 0] >= 112)
+                & (hsv[:, :, 0] <= 132)
+                & (hsv[:, :, 1] >= 170)
+                & (hsv[:, :, 2] >= 130)
+            ).mean()
+        )
+        if royal_blue >= 0.0045:
+            score = min(1.0, round(0.75 + royal_blue * 15.0, 3))
+            return True, score
+
+        # Fallback: 4-quadrant radiant aqua-cyan halo ring
+        ph, pw = patch.shape[:2]
+        yy, xx = np.ogrid[:ph, :pw]
+        pcx = cx - vx1
+        pcy = cy - vy1
+        d2 = (xx - pcx) ** 2 + (yy - pcy) ** 2
+        ring = (d2 >= 36**2) & (d2 <= 55**2)
+        glow = (
+            (hsv[:, :, 0] >= 82)
+            & (hsv[:, :, 0] <= 97)
+            & (hsv[:, :, 1] >= 55)
+            & (hsv[:, :, 2] >= 215)
+        )
+        quads = (
+            ring & (xx < pcx) & (yy < pcy),
+            ring & (xx >= pcx) & (yy < pcy),
+            ring & (xx < pcx) & (yy >= pcy),
+            ring & (xx >= pcx) & (yy >= pcy),
+        )
+        q_scores = [float(glow[q].mean()) if q.any() else 0.0 for q in quads]
+        mean_aqua = sum(q_scores) / 4.0
+        quads_pass = sum(q >= 0.10 for q in q_scores)
+        return (quads_pass >= 2 and mean_aqua >= 0.085), round(mean_aqua, 3)
+
+    def detect_top_left_close(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Detect top-left '< 閉じる / < 关闭' button (e.g. Bond 10 CE obtain / detail popup)."""
+        close_tpl = self._ui_tpl("close.png")
+        if close_tpl is None:
+            return None
+        roi_rect = self.mapper.get_roi("top_left_close")
+        roi = crop_roi(frame, roi_rect)
+        base_scale = self.mapper.metrics.scale
+        best_hit: tuple[float, Rect] | None = None
+        for mul in (0.95, 1.0, 1.07):
+            hit = match_template(roi, close_tpl, threshold=0.80, scale=base_scale * mul)
+            if hit is not None and (best_hit is None or hit[0] > best_hit[0]):
+                best_hit = hit
+        if best_hit is None:
+            return None
+        _, local_rect = best_hit
+        abs_rect = _offset_rect(roi_rect, local_rect)
+        return ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
 
     def detect_stray_popup_close(self, frame: np.ndarray) -> tuple[int, int] | None:
         """Detect an accidental servant/enemy status popup close 'X' button and return tap point."""
@@ -385,9 +517,9 @@ class BattleVision:
         if not narrow_paths and not face_paths:
             return True, 1.0
 
-        # 6 Team Formation cards span x = 45..1875 (stride 305px, portrait y = 210..620 at 1080p)
-        vx1 = 45 + slot * 305
-        vx2 = vx1 + 300
+        # 6 Team Formation cards (exact 3 Starting + 3 Sub X anchors; portrait y = 210..620 at 1080p)
+        vx1 = max(0, self.TEAM_SLOT_X[slot] - 12)
+        vx2 = min(1920, self.TEAM_SLOT_X[slot] + 298)
         roi_rect = self.mapper.map_rect((vx1, 210, vx2, 620), "center")
         roi_raw = crop_roi(frame, roi_rect)
         scale = self.mapper.metrics.scale
@@ -439,9 +571,9 @@ class BattleVision:
         if not ce_paths:
             return True, 1.0
 
-        # 6 Team Formation cards span x = 45..1875 (stride 305px); CE box sits at y = 665..885 (1080p)
-        vx1 = max(0, 40 + slot * 305)
-        vx2 = min(1920, vx1 + 310)
+        # 6 Team Formation cards (exact 3 Starting + 3 Sub X anchors); CE box sits at y = 665..885 (1080p)
+        vx1 = max(0, self.TEAM_SLOT_X[slot] - 15)
+        vx2 = min(1920, self.TEAM_SLOT_X[slot] + 300)
         roi_rect = self.mapper.map_rect((vx1, 665, vx2, 885), "center")
         roi_raw = crop_roi(frame, roi_rect)
         scale = self.mapper.metrics.scale
@@ -799,7 +931,7 @@ class BattleVision:
         # Load narrow-pool cached servant templates for ONLY the 3 active frontline servants
         # Deduplicate template matching by svt_id, keeping all frontline slots that share that svt_id
         svt_slots_map: dict[int, list[int]] = {}
-        svt_pool: list[tuple[int, list[tuple[np.ndarray, float]]]] = []
+        svt_pool: list[tuple[int, list[tuple[np.ndarray, np.ndarray | None, float]]]] = []
         if frontline_svt_ids and self.atlas_cache is not None:
             for slot_idx, sid in enumerate(frontline_svt_ids[:3]):
                 if sid is None:
@@ -856,15 +988,63 @@ class BattleVision:
             crit_rate = self.detect_card_crit_rate(frame, idx)
 
             # 6) Narrow-pool Servant Owner + Duplicate-Servant Support Disambiguation
+            # Normalize upper-middle card portrait strip (above Buster/Arts/Quick text) to 1080p scale
+            # and use alpha-masked TM_SQDIFF_NORMED to ignore red/blue/green card backgrounds!
             best_slot: int | None = None
             best_svt_id: int | None = None
             best_svt_score = -1.0
-            for sid, tpls in svt_pool:
-                for tpl, tpl_scale_mul in tpls:
-                    hit = match_template(card_roi, tpl, threshold=0.45, scale=scale * tpl_scale_mul)
-                    if hit is not None and hit[0] > best_svt_score:
-                        best_svt_score = hit[0]
-                        best_svt_id = sid
+            if svt_pool and scale > 0:
+                card_cfg = self.mapper.layout["rois"]["command_cards"][idx]
+                vx1, vy1, vx2, _ = card_cfg["rect"]
+                anchor = card_cfg.get("anchor", "cmdCard")
+                art_raw = crop_roi(
+                    frame, self.mapper.map_rect((vx1, vy1 + 45, vx2, vy1 + 260), anchor)
+                )
+                art_1080 = (
+                    cv2.resize(
+                        art_raw,
+                        (
+                            max(16, round(art_raw.shape[1] / scale)),
+                            max(16, round(art_raw.shape[0] / scale)),
+                        ),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                    if (art_raw.size > 0 and abs(scale - 1.0) > 1e-3)
+                    else art_raw
+                )
+                for sid, tpls in svt_pool:
+                    for tpl_bgr, tpl_msk, orig_w in tpls:
+                        if tpl_msk is not None and art_1080.size > 0:
+                            for target_w in (260.0, 290.0, 320.0):
+                                sc = target_w / orig_w
+                                tw = max(8, round(tpl_bgr.shape[1] * sc))
+                                th = max(8, round(tpl_bgr.shape[0] * sc))
+                                if th > art_1080.shape[0] or tw > art_1080.shape[1]:
+                                    continue
+                                rb = cv2.resize(tpl_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+                                rm = cv2.resize(
+                                    tpl_msk, (tw, th), interpolation=cv2.INTER_NEAREST
+                                )
+                                res = cv2.matchTemplate(
+                                    art_1080, rb, cv2.TM_SQDIFF_NORMED, mask=rm
+                                )
+                                if not np.all(np.isfinite(res)):
+                                    res = np.where(np.isfinite(res), res, 1.0)
+                                mn, _, _, _ = cv2.minMaxLoc(res)
+                                score = 1.0 - float(mn)
+                                if score >= 0.62 and score > best_svt_score:
+                                    best_svt_score = score
+                                    best_svt_id = sid
+                        else:
+                            hit = match_template(
+                                card_roi,
+                                tpl_bgr,
+                                threshold=0.45,
+                                scale=scale * (290.0 / orig_w if orig_w >= 220 else 1.0),
+                            )
+                            if hit is not None and hit[0] > best_svt_score:
+                                best_svt_score = hit[0]
+                                best_svt_id = sid
 
             if best_svt_id is not None:
                 candidate_slots = svt_slots_map.get(best_svt_id, [])
@@ -925,24 +1105,40 @@ class BattleVision:
 
         return cards, boxes
 
-    def _load_servant_card_templates(self, svt_id: int) -> list[tuple[np.ndarray, float]]:
+    def _load_servant_card_templates(
+        self, svt_id: int
+    ) -> list[tuple[np.ndarray, np.ndarray | None, float]]:
         if self.atlas_cache is None:
             return []
         paths = self.atlas_cache.list_entity_assets("servant", svt_id, "commands")
         if not paths:
             paths = self.atlas_cache.list_entity_assets("servant", svt_id, "faces")
-        loaded: list[tuple[np.ndarray, float]] = []
+        loaded: list[tuple[np.ndarray, np.ndarray | None, float]] = []
         for path in paths.values():
-            img = load_image(path)
-            if img is None:
+            if not path.is_file():
+                continue
+            raw = np.fromfile(str(path), dtype=np.uint8)
+            if raw.size == 0:
+                continue
+            img = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
+            if img is None or img.ndim != 3:
                 continue
             h, w = img.shape[:2]
             if h >= 220 and w >= 220:
-                # Atlas 256x256 command artwork renders at ~290x290 (1.13x) on 1920x1080
-                crop = img[int(h * 0.14) : int(h * 0.62), int(w * 0.18) : int(w * 0.82)]
-                loaded.append((crop, 290.0 / w))
+                # Atlas 256x256 command sprites have alpha backgrounds; crop torso/head & extract opaque mask
+                y1, y2 = int(h * 0.22), int(h * 0.64)
+                x1, x2 = int(w * 0.20), int(w * 0.80)
+                bgr = img[y1:y2, x1:x2, :3]
+                if img.shape[2] == 4:
+                    msk = (img[y1:y2, x1:x2, 3] > 210).astype(np.uint8) * 255
+                    msk = cv2.erode(msk, np.ones((3, 3), np.uint8), iterations=1)
+                    if int((msk > 0).sum()) < 40:
+                        msk = None
+                else:
+                    msk = None
+                loaded.append((bgr, msk, float(w)))
             else:
-                loaded.append((img, 1.0))
+                loaded.append((img[:, :, :3], None, float(w)))
         return loaded
 
     # ------------------------------------------------------------------

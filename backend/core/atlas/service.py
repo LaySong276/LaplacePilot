@@ -225,9 +225,13 @@ class AtlasService:
                 continue
             if svt.svtId not in svt_ids:
                 svt_ids.append(svt.svtId)
-            ce_id = svt.resolved_ce_id
-            if ce_id is not None and ce_id not in ce_ids:
-                ce_ids.append(ce_id)
+            for cid in (
+                svt.resolved_ce_id,
+                svt.resolved_bond_ce_id,
+                svt.resolved_reward_ce_id,
+            ):
+                if cid is not None and cid not in ce_ids:
+                    ce_ids.append(cid)
 
         mc_id = share.team.mysticCode.mysticCodeId if share.team.mysticCode else None
         quest_pair = (share.quest.id, share.quest.phase) if share.quest else None

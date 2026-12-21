@@ -145,3 +145,119 @@ def test_runner_unknown_stage_still_taps_skip_after_settlement(tmp_path: Path) -
 
     # After settlement, unknown transition frame SHOULD tap settle_skip_tap!
     assert len(dev.taps) >= 1
+
+
+def test_assist_matcher_require_grand_and_bond_np50(tmp_path: Path) -> None:
+    from backend.config import PROJECT_ROOT
+    from backend.core.vision.matcher import load_image
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP")
+    mapper.update_screen_size(1920, 1080)
+    matcher = AssistMatcher(mapper, cache)
+
+    # Synthetic 1080p Assist list: Row 1 is normal (no grand_gnlz), Row 2 is Grand with NP50 icon
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    gnlz = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "grand_gnlz.png")
+    np50 = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "shared" / "grand_bond_np50.png")
+    assert gnlz is not None and np50 is not None
+
+    gh, gw = gnlz.shape[:2]
+    frame[550 : 550 + gh, 330 : 330 + gw] = gnlz
+    nh, nw = np50.shape[:2]
+    frame[660 : 660 + nh, 332 : 332 + nw] = np50
+
+    # Row 1 (y=260) is normal -> detect_grand_row must return False
+    is_g1, _ = matcher.detect_grand_row(frame, (80, 260, 300, 480))
+    assert is_g1 is False
+
+    # Row 2 (y=550) has grand_gnlz -> detect_grand_row must return True with exact header Y
+    is_g2, gnlz_y = matcher.detect_grand_row(frame, (80, 550, 300, 770))
+    assert is_g2 is True
+    assert gnlz_y == 550
+
+    # Mode "any" + require_grand + require_bond_np50 must select Row 2!
+    hit = matcher.find_match(
+        frame,
+        AssistFilter(mode="any", require_grand=True, require_bond_np50=True),
+    )
+    assert hit is not None
+    assert hit.is_grand is True
+    assert 600 <= hit.click_pos[1] <= 750
+
+    # Removing the NP50 sword icon must cause require_bond_np50=True to reject Row 2
+    frame[660 : 660 + nh, 332 : 332 + nw] = 0
+    miss = matcher.find_match(
+        frame,
+        AssistFilter(mode="any", require_grand=True, require_bond_np50=True),
+    )
+    assert miss is None
+
+
+def test_grand_assist_three_ce_order_independent_and_independent_toggles(tmp_path: Path) -> None:
+    import cv2
+
+    from backend.config import PROJECT_ROOT
+    from backend.core.vision.matcher import load_image
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP")
+    mapper.update_screen_size(1920, 1080)
+    matcher = AssistMatcher(mapper, cache)
+
+    rng = np.random.default_rng(2026)
+    ce1 = rng.integers(30, 225, size=(68, 150, 3), dtype=np.uint8)
+    ce2 = rng.integers(30, 225, size=(68, 150, 3), dtype=np.uint8)
+    ce3 = rng.integers(30, 225, size=(68, 150, 3), dtype=np.uint8)
+    for cid, img in ((9403520, ce1), (9309100, ce2), (9408800, ce3)):
+        p = cache.asset_file_path("equip", cid, "equip_face", f"equip_{cid}")
+        cv2.imwrite(str(p), img)
+        cache.upsert_asset("equip", cid, "equip_face", f"equip_{cid}", f"https://local/{cid}", p)
+
+    gnlz = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "grand_gnlz.png")
+    assert gnlz is not None
+    gh, gw = gnlz.shape[:2]
+
+    # Build a synthetic Grand Support row at y=300 where:
+    # - Slot 0 (top) holds ce3 (9408800)
+    # - Slot 1 (middle) holds ce2 (9309100)
+    # - Slot 2 (bottom) holds ce1 (9403520)  <-- SWAPPED relative to Chaldea equip1/equip3!
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    gnlz_y = 300
+    frame[gnlz_y : gnlz_y + gh, 330 : 330 + gw] = gnlz
+    for slot_y, img in ((gnlz_y + 32, ce3), (gnlz_y + 104, ce2), (gnlz_y + 176, ce1)):
+        crop = img[int(68 * 0.20) : int(68 * 0.80), int(150 * 0.08) : int(150 * 0.78)]
+        rz = cv2.resize(crop, (round(crop.shape[1] * 1.56), round(crop.shape[0] * 1.56)))
+        rh, rw = rz.shape[:2]
+        frame[slot_y : slot_y + rh, 345 : 345 + rw] = rz
+
+    # All 3 CEs enabled in swapped slots -> MUST MATCH (order-independent!)
+    filt_all3 = AssistFilter(
+        mode="ce_only",
+        require_grand=True,
+        require_full_ce=False,
+        ce_id=9403520,
+        check_ce=True,
+        bond_ce_id=9309100,
+        check_bond_ce=True,
+        reward_ce_id=9408800,
+        check_reward_ce=True,
+    )
+    hit = matcher.find_match(frame, filt_all3)
+    assert hit is not None and hit.is_grand is True
+
+    # If reward_ce is changed to a different CE with check_reward_ce=True -> MUST REJECT
+    ce_other = rng.integers(30, 225, size=(68, 150, 3), dtype=np.uint8)
+    p_other = cache.asset_file_path("equip", 9409999, "equip_face", "equip_9409999")
+    cv2.imwrite(str(p_other), ce_other)
+    cache.upsert_asset("equip", 9409999, "equip_face", "equip_9409999", "https://local/9999", p_other)
+
+    filt_miss = filt_all3.model_copy(update={"reward_ce_id": 9409999, "check_reward_ce": True})
+    assert matcher.find_match(frame, filt_miss) is None
+
+    # Disabling check_reward_ce independently -> ce1 + ce2 still match!
+    filt_skip_rw = filt_miss.model_copy(update={"check_reward_ce": False})
+    hit2 = matcher.find_match(frame, filt_skip_rw)
+    assert hit2 is not None and hit2.is_grand is True
+
+

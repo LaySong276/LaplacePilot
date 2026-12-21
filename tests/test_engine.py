@@ -495,5 +495,213 @@ def test_own_team_ce_check_toggle_and_policies(tmp_path: Path) -> None:
     assert any(e.get("reason") == "own_ce_mismatch" for e in events_always)
 
 
+def test_grand_duel_stage_confirm_modal_and_grand_verification(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+
+    # 1. detect_stage recognizes Storm Pod / Grand Duel 'quest_confirm' (grantrwks.png)
+    f_confirm = _make_screen_with_template(mapper, "quest_confirm_btn", "grantrwks.png")
+    d_confirm = _FakeDriver([f_confirm])
+    r_confirm = BattleRunner(d_confirm, cache, logs_dir=tmp_path)
+    st, _ = r_confirm.vision.detect_stage(f_confirm)
+    assert st == "quest_confirm"
+    r_confirm._handle_quest_confirm(f_confirm)
+    assert len(d_confirm.taps) == 1
+
+    # 2. detect_team_modal_close auto-dismisses '編成制限' popup before verifying team
+    f_team_modal = _make_screen_with_template(mapper, "start_task_btn", "start_task.png")
+    dlg_close = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "dialog_close.png")
+    assert dlg_close is not None
+    dh, dw = dlg_close.shape[:2]
+    f_team_modal[866 : 866 + dh, 870 : 870 + dw] = dlg_close
+
+    d_modal = _FakeDriver([f_team_modal])
+    r_modal = BattleRunner(d_modal, cache, logs_dir=tmp_path)
+    plan_modal = LaplaceCompiler().compile(decode_laplace_share(SAMPLE_SHARE_URL), server="JP")
+    stopped_modal = r_modal._handle_team(f_team_modal, plan_modal)
+    assert stopped_modal is False
+    assert len(d_modal.taps) == 1
+    assert 850 <= d_modal.taps[0][0] <= 1070
+    assert 850 <= d_modal.taps[0][1] <= 940
+
+    # 3. Self Grand mismatch pauses safely with own_grand_mismatch (without tapping start_quest)
+    f_team_plain = _make_screen_with_template(mapper, "start_task_btn", "start_task.png")
+    plan_grand = LaplaceCompiler().compile(decode_laplace_share(SAMPLE_SHARE_URL), server="JP")
+    plan_grand.team_check.check_mystic_code = "never"
+    plan_grand.team_check.check_support_servant = "never"
+    plan_grand.team_check.check_own_servants = "auto"
+    for m in plan_grand.team:
+        m.is_support = False
+        m.is_grand = m.slot == 1
+
+    events_g: list[dict] = []
+    d_g = _FakeDriver([f_team_plain])
+    r_g = BattleRunner(d_g, cache, logs_dir=tmp_path, on_event=events_g.append)
+    with patch.object(r_g, "_sleep", return_value=None):
+        stopped_g = r_g._handle_team(f_team_plain, plan_grand)
+    assert stopped_g is True
+    assert r_g.status().state == "paused_alert"
+    assert len(d_g.taps) == 0
+    assert any(e.get("reason") == "own_grand_mismatch" and e.get("slot") == 1 for e in events_g)
+
+    # 4. Support Grand mismatch pauses safely with support_grand_mismatch
+    plan_sup_g = LaplaceCompiler().compile(decode_laplace_share(SAMPLE_SHARE_URL), server="JP")
+    plan_sup_g.team_check.check_mystic_code = "never"
+    plan_sup_g.team_check.check_own_servants = "never"
+    plan_sup_g.team_check.check_support_servant = "always"
+    plan_sup_g.assist.slot = 0
+    plan_sup_g.assist.svt_id = plan_sup_g.team[0].svt_id
+    plan_sup_g.assist.require_grand = True
+
+    events_sg: list[dict] = []
+    d_sg = _FakeDriver([f_team_plain])
+    r_sg = BattleRunner(d_sg, cache, logs_dir=tmp_path, on_event=events_sg.append)
+    with (
+        patch.object(r_sg, "_sleep", return_value=None),
+        patch.object(r_sg.vision, "is_team_slot_loaded", return_value=True),
+        patch.object(r_sg.vision, "verify_team_servant", return_value=(True, 0.95)),
+    ):
+        stopped_sg = r_sg._handle_team(f_team_plain, plan_sup_g)
+    assert stopped_sg is True
+    assert r_sg.status().state == "paused_alert"
+    assert len(d_sg.taps) == 0
+    assert any(e.get("reason") == "support_grand_mismatch" for e in events_sg)
+
+
+def test_self_grand_three_ce_carousel_and_independent_toggles(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    import cv2
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    rng = np.random.default_rng(4242)
+
+    ce1 = rng.integers(25, 230, size=(68, 150, 3), dtype=np.uint8)
+    ce2 = rng.integers(25, 230, size=(68, 150, 3), dtype=np.uint8)
+    ce3 = rng.integers(25, 230, size=(68, 150, 3), dtype=np.uint8)
+    for cid, img in ((9403990, ce1), (9309100, ce2), (9408800, ce3)):
+        p = cache.asset_file_path("equip", cid, "equip_face", f"equip_{cid}")
+        cv2.imwrite(str(p), img)
+        cache.upsert_asset("equip", cid, "equip_face", f"equip_{cid}", f"https://local/{cid}", p)
+
+    def _frame_with_slot1_ce(ce_img: np.ndarray) -> np.ndarray:
+        f = _make_screen_with_template(mapper, "start_task_btn", "start_task.png")
+        rz = cv2.resize(ce_img, (round(150 * 1.65), round(68 * 1.65)), interpolation=cv2.INTER_LINEAR)
+        rh, rw = rz.shape[:2]
+        f[710 : 710 + rh, 365 : 365 + rw] = rz
+        return f
+
+    # Simulate Grand 3-CE carousel rotating in swapped order: reward -> bond -> normal
+    f_rot = [_frame_with_slot1_ce(ce3), _frame_with_slot1_ce(ce2), _frame_with_slot1_ce(ce1)]
+
+    class _CarouselDriver(_FakeDriver):
+        def __init__(self, seq: list[np.ndarray]) -> None:
+            super().__init__(seq)
+            self.idx = 0
+
+        def capture(self) -> np.ndarray:
+            self.idx = (self.idx + 1) % len(self._frames)
+            return self._frames[self.idx]
+
+    plan = LaplaceCompiler().compile(decode_laplace_share(SAMPLE_SHARE_URL), server="JP")
+    plan.team_check.check_mystic_code = "never"
+    plan.team_check.check_support_servant = "never"
+    plan.team_check.check_own_servants = "always"
+    for m in plan.team:
+        m.is_support = False
+        m.check_ce = False
+        m.is_grand = False
+        if m.slot == 1:
+            m.is_grand = True
+            m.ce_id = 9403990
+            m.ce_name_cn = "名侦探芙尔摩斯"
+            m.check_ce = True
+            m.bond_ce_id = 9309100
+            m.bond_ce_name_cn = "无常果实"
+            m.check_bond_ce = True
+            m.reward_ce_id = 9408800
+            m.reward_ce_name_cn = "异星之神"
+            m.check_reward_ce = True
+
+    # 1. All 3 CEs present across carousel rotation (in swapped order) -> PASSES!
+    d1 = _CarouselDriver(f_rot)
+    r1 = BattleRunner(d1, cache, logs_dir=tmp_path)
+    with (
+        patch.object(r1, "_sleep", return_value=None),
+        patch.object(r1.vision, "verify_team_grand", return_value=(True, 0.91)),
+    ):
+        assert r1._handle_team(f_rot[0], plan) is False
+    assert len(d1.taps) == 1
+
+    # 2. Reward CE missing from carousel with check_reward_ce=True -> PAUSES with own_ce_mismatch!
+    f_rot_no_ce3 = [_frame_with_slot1_ce(ce1), _frame_with_slot1_ce(ce2)]
+    events2: list[dict] = []
+    d2 = _CarouselDriver(f_rot_no_ce3)
+    r2 = BattleRunner(d2, cache, logs_dir=tmp_path, on_event=events2.append)
+    with (
+        patch.object(r2, "_sleep", return_value=None),
+        patch.object(r2.vision, "verify_team_grand", return_value=(True, 0.91)),
+    ):
+        assert r2._handle_team(f_rot_no_ce3[0], plan) is True
+    assert len(d2.taps) == 0
+    assert any(e.get("reason") == "own_ce_mismatch" and e.get("expected_ce_id") == 9408800 for e in events2)
+
+    # 3. Independently disabling check_reward_ce on Slot 1 -> ce1 + ce2 PASS cleanly!
+    for m in plan.team:
+        if m.slot == 1:
+            m.check_reward_ce = False
+    d3 = _CarouselDriver(f_rot_no_ce3)
+    r3 = BattleRunner(d3, cache, logs_dir=tmp_path)
+    with (
+        patch.object(r3, "_sleep", return_value=None),
+        patch.object(r3.vision, "verify_team_grand", return_value=(True, 0.91)),
+    ):
+        assert r3._handle_team(f_rot_no_ce3[0], plan) is False
+    assert len(d3.taps) == 1
+
+
+def test_connecting_reconnect_taps_exact_retry_button_and_resets_watchdog(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    f_reconn = _make_screen_with_template(mapper, "reconnect", "reconnect.png")
+    drv = _FakeDriver([f_reconn])
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path)
+    runner._last_change_ts = 0.0
+
+    st, _ = runner.vision.detect_stage(f_reconn)
+    assert st == "connecting"
+    with patch.object(runner, "_sleep", return_value=None):
+        runner._handle_connecting(f_reconn)
+
+    assert len(drv.taps) == 1
+    # Must tap the right-side 'やり直す' button (x ~ 1170..1350), NOT dead center (960)!
+    assert 1170 <= drv.taps[0][0] <= 1350
+    assert 795 <= drv.taps[0][1] <= 895
+    assert runner._last_change_ts > 0.0
+
+
+def test_bond10_ce_popup_top_left_close_button(tmp_path: Path) -> None:
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    f_bond10 = _make_screen_with_template(mapper, "top_left_close", "close.png")
+    drv = _FakeDriver([f_bond10])
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path)
+
+    st, _ = runner.vision.detect_stage(f_bond10)
+    assert st == "unknown"
+    pt = runner.vision.detect_top_left_close(f_bond10)
+    assert pt is not None
+    assert 0 <= pt[0] <= 180 and 0 <= pt[1] <= 160
+
+
+
+
+
+
 
 

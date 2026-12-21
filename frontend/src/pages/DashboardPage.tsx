@@ -290,11 +290,15 @@ export function DashboardPage({
     setPlanDirty(false);
   };
 
-  const handleToggleCheckCe = (slot: number, enabled: boolean) => {
+  const handleToggleCheckCe = (
+    slot: number,
+    enabled: boolean,
+    field: "check_ce" | "check_bond_ce" | "check_reward_ce" = "check_ce",
+  ) => {
     if (!activePlan) return;
     onSelectPlan({
       ...activePlan,
-      team: activePlan.team.map((m) => (m.slot === slot ? { ...m, check_ce: enabled } : m)),
+      team: activePlan.team.map((m) => (m.slot === slot ? { ...m, [field]: enabled } : m)),
     });
     setPlanDirty(true);
   };

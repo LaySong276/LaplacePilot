@@ -65,7 +65,11 @@ class LaplaceServant(BaseModel):
     ceLimitBreak: bool = False
     ceLv: int = 0
     equip1: LaplaceEquip | None = None
+    equip2: LaplaceEquip | None = None
+    equip3: LaplaceEquip | None = None
     supportType: str = "none"
+    grandSvt: bool = False
+    classBoardData: dict[str, Any] | None = None
 
     @property
     def resolved_ce_id(self) -> int | None:
@@ -82,6 +86,24 @@ class LaplaceServant(BaseModel):
         if self.equip1 is not None:
             return self.equip1.limitBreak
         return False
+
+    @property
+    def resolved_bond_ce_id(self) -> int | None:
+        return self.equip2.id if self.equip2 is not None else None
+
+    @property
+    def resolved_reward_ce_id(self) -> int | None:
+        return self.equip3.id if self.equip3 is not None else None
+
+    @property
+    def resolved_reward_ce_limit_break(self) -> bool:
+        return bool(self.equip3.limitBreak) if self.equip3 is not None else False
+
+    @property
+    def resolved_grand_bond_np50(self) -> bool:
+        if not self.grandSvt or not isinstance(self.classBoardData, dict):
+            return False
+        return bool(self.classBoardData.get("grandBondEquipSkillChange"))
 
 
 class LaplaceTeam(BaseModel):
@@ -171,6 +193,19 @@ class TeamMember(BaseModel):
     ce_name_cn: str | None = None
     ce_limit_break: bool = False
     check_ce: bool = True
+    is_grand: bool = False
+    bond_ce_id: int | None = None
+    bond_ce_name: str | None = None
+    bond_ce_name_cn: str | None = None
+    bond_ce_asset: str | None = None
+    check_bond_ce: bool = True
+    grand_bond_np50: bool = False
+    reward_ce_id: int | None = None
+    reward_ce_name: str | None = None
+    reward_ce_name_cn: str | None = None
+    reward_ce_limit_break: bool = False
+    reward_ce_asset: str | None = None
+    check_reward_ce: bool = True
     is_support: bool = False
     support_type: str = "none"
     face_asset: str | None = None
@@ -218,7 +253,16 @@ class AssistFilter(BaseModel):
     class_name: str | None = None
     ce_id: int | None = None
     ce_name: str | None = None
+    check_ce: bool = True
     require_full_ce: bool = True
+    require_grand: bool = False
+    bond_ce_id: int | None = None
+    bond_ce_name: str | None = None
+    check_bond_ce: bool = False
+    require_bond_np50: bool = False
+    reward_ce_id: int | None = None
+    reward_ce_name: str | None = None
+    check_reward_ce: bool = False
     # 0 means "ignore this skill level"; skills actually cast by the support default to 10
     min_skill_lvs: list[int] = Field(default_factory=lambda: [0, 0, 0])
     used_skill_indices: list[int] = Field(default_factory=list)

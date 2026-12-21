@@ -74,6 +74,7 @@ class AssistMatch:
     boxes: list[DetectionBox] = field(default_factory=list)
     ocr_text: str | None = None
     ocr_score: float | None = None
+    is_grand: bool = False
 
 
 class AssistMatcher:
@@ -83,6 +84,8 @@ class AssistMatcher:
     ASSIST_LIST_RECT = (80, 235, 1840, 1050)
     # Left column containing servant faces & CE thumbnails (prevents spurious full-row hits)
     FACE_COL_RECT = (60, 235, 340, 1050)
+    # Column immediately right of face containing Grand Servant '概念礼装' header & 3 CE slots
+    GRAND_HEADER_COL_RECT = (310, 230, 495, 1020)
 
     def __init__(
         self,
@@ -142,11 +145,95 @@ class AssistMatcher:
 
         return best_tab if best_ratio >= 0.08 else None
 
+    def detect_grand_row(self, frame: np.ndarray, face_abs_rect: Rect) -> tuple[bool, int | None]:
+        """Detect whether the Assist row at `face_abs_rect` is a Grand Servant row.
+
+        Returns `(is_grand, header_y_abs)` where `header_y_abs` is the top Y of the Grand 3-CE
+        '概念礼装' label (used to locate Top / Bond / Reward CE slots accurately).
+        """
+        scale = self.mapper.metrics.scale
+        dx = self.mapper.metrics.dx
+        h, w = frame.shape[:2]
+
+        # Primary cue: static '概念礼装' header immediately right of a Grand portrait
+        gnlz_tpl = load_image(self.ui_dir / "grand_gnlz.png")
+        if gnlz_tpl is not None:
+            gx1 = max(0, round(310 * scale + dx))
+            gx2 = min(w, round(495 * scale + dx))
+            gy1 = max(0, face_abs_rect[1] - round(55 * scale))
+            gy2 = min(h, face_abs_rect[1] + round(70 * scale))
+            if gx2 > gx1 + 4 and gy2 > gy1 + 4:
+                hit = match_template(
+                    crop_roi(frame, (gx1, gy1, gx2, gy2)),
+                    gnlz_tpl,
+                    threshold=0.66,
+                    scale=scale,
+                )
+                if hit is not None:
+                    return True, gy1 + hit[1][1]
+
+        # Secondary cue: 'Grand Servant' cyan bar below the portrait (grayscale-matched for animation resilience)
+        badge_tpl = load_image(self.shared_dir / "grand_servant_badge.png", gray=True)
+        if badge_tpl is not None:
+            bx1 = max(0, face_abs_rect[0] - round(35 * scale))
+            bx2 = min(w, face_abs_rect[2] + round(35 * scale))
+            by1 = max(0, face_abs_rect[3] - round(35 * scale))
+            by2 = min(h, face_abs_rect[3] + round(115 * scale))
+            if bx2 > bx1 + 4 and by2 > by1 + 4:
+                hit = match_template(
+                    crop_roi(frame, (bx1, by1, bx2, by2)),
+                    badge_tpl,
+                    threshold=0.68,
+                    scale=scale,
+                    gray=True,
+                )
+                if hit is not None:
+                    return True, max(0, face_abs_rect[1] - round(12 * scale))
+
+        return False, None
+
+    def _find_grand_headers(self, frame: np.ndarray) -> list[tuple[float, Rect]]:
+        """Locate all visible Grand Servant '概念礼装' headers sorted top-to-bottom."""
+        gnlz_tpl = load_image(self.ui_dir / "grand_gnlz.png")
+        if gnlz_tpl is None:
+            return []
+        scale = self.mapper.metrics.scale
+        col_rect = self.mapper.map_rect(self.GRAND_HEADER_COL_RECT, "assistHead")
+        hits = match_template_all(
+            crop_roi(frame, col_rect),
+            gnlz_tpl,
+            threshold=0.66,
+            scale=scale,
+            max_hits=6,
+        )
+        abs_hits = [(sc, self._offset(col_rect, r)) for sc, r in hits]
+        abs_hits.sort(key=lambda item: item[1][1])
+        return abs_hits
+
     def find_match(self, frame: np.ndarray, filt: AssistFilter) -> AssistMatch | None:
         scale = self.mapper.metrics.scale
 
-        # Mode 1: "any" -> click first support row immediately
+        # Mode 1: "any" -> click first support row (or first matching Grand row if require_grand)
         if filt.mode == "any":
+            if filt.require_grand:
+                for score, hdr_rect in self._find_grand_headers(frame):
+                    gnlz_y = hdr_rect[1]
+                    row_y1 = max(0, gnlz_y - round(20 * scale))
+                    row_y2 = min(frame.shape[0], gnlz_y + round(265 * scale))
+                    if filt.only_friend and not self._check_friend_row(frame, row_y1, row_y2):
+                        continue
+                    if filt.require_bond_np50 and not self._check_grand_bond_np50(frame, gnlz_y):
+                        continue
+                    cx = round(650 * scale + self.mapper.metrics.dx)
+                    cy = min(frame.shape[0] - 10, gnlz_y + round(120 * scale))
+                    return AssistMatch(
+                        click_pos=(cx, cy),
+                        score=score,
+                        boxes=[DetectionBox("Assist Grand(Any)", hdr_rect, score, category="assist")],
+                        is_grand=True,
+                    )
+                return None
+
             pos = self.mapper.map_point((650, 360), "assistHead")
             return AssistMatch(
                 click_pos=pos,
@@ -164,28 +251,51 @@ class AssistMatcher:
         list_rect = self.mapper.map_rect(self.FACE_COL_RECT, "assistHead")
         list_roi = crop_roi(frame, list_rect)
 
-        # Mode 2: "ce_only" -> search CE thumbnails directly (Atlas equip_face 150x68 -> ~242x110 on 1080p)
+        # Mode 2: "ce_only" -> search CE thumbnails (both normal below-face & Grand 3-CE column)
         if filt.mode == "ce_only":
-            if filt.ce_id is None:
-                return None
-            ce_tpls = self._load_ce_templates(filt.ce_id)
-            ce_scale = scale * (242.0 / 150.0)
-            for tpl in ce_tpls:
-                hits = match_template_all(list_roi, tpl, threshold=0.70, scale=ce_scale, max_hits=6)
-                for score, local_rect in hits:
-                    abs_rect = self._offset(list_rect, local_rect)
-                    if filt.require_full_ce and not self._check_mlb_star(frame, abs_rect):
-                        continue
-                    row_y1 = max(0, abs_rect[1] - round(150 * scale))
-                    row_y2 = min(frame.shape[0], abs_rect[3] + round(40 * scale))
+            grand_req_ces = self._resolve_grand_required_ces(filt)
+            if not filt.require_grand and filt.check_ce and filt.ce_id is not None and len(grand_req_ces) <= 1:
+                ce_tpls = self._load_ce_templates(filt.ce_id)
+                ce_scale = scale * (242.0 / 150.0)
+                for tpl in ce_tpls:
+                    hits = match_template_all(list_roi, tpl, threshold=0.70, scale=ce_scale, max_hits=6)
+                    for score, local_rect in hits:
+                        abs_rect = self._offset(list_rect, local_rect)
+                        if filt.require_full_ce and not self._check_mlb_star(frame, abs_rect):
+                            continue
+                        row_y1 = max(0, abs_rect[1] - round(150 * scale))
+                        row_y2 = min(frame.shape[0], abs_rect[3] + round(40 * scale))
+                        if filt.only_friend and not self._check_friend_row(frame, row_y1, row_y2):
+                            continue
+                        cx = (abs_rect[0] + abs_rect[2]) // 2
+                        cy = (abs_rect[1] + abs_rect[3]) // 2
+                        return AssistMatch(
+                            click_pos=(cx, cy),
+                            score=score,
+                            boxes=[DetectionBox("Assist CE", abs_rect, score, category="assist")],
+                        )
+
+            # Search Grand Servant rows across all 3 CE slots (order-independent!)
+            if grand_req_ces:
+                for _, hdr_rect in self._find_grand_headers(frame):
+                    gnlz_y = hdr_rect[1]
+                    row_y1 = max(0, gnlz_y - round(20 * scale))
+                    row_y2 = min(frame.shape[0], gnlz_y + round(265 * scale))
                     if filt.only_friend and not self._check_friend_row(frame, row_y1, row_y2):
                         continue
-                    cx = (abs_rect[0] + abs_rect[2]) // 2
-                    cy = (abs_rect[1] + abs_rect[3]) // 2
+                    if filt.require_bond_np50 and not self._check_grand_bond_np50(frame, gnlz_y):
+                        continue
+                    ce_hit = self._match_grand_ces_any_slot(frame, gnlz_y, grand_req_ces)
+                    if ce_hit is None:
+                        continue
+                    ce_score, ce_rect = ce_hit
+                    cx = (ce_rect[0] + ce_rect[2]) // 2
+                    cy = (ce_rect[1] + ce_rect[3]) // 2
                     return AssistMatch(
                         click_pos=(cx, cy),
-                        score=score,
-                        boxes=[DetectionBox("Assist CE", abs_rect, score, category="assist")],
+                        score=ce_score,
+                        boxes=[DetectionBox("Assist Grand CE", ce_rect, ce_score, category="assist")],
+                        is_grand=True,
                     )
             return None
 
@@ -197,8 +307,13 @@ class AssistMatcher:
         expected_names = self._resolve_expected_servant_names(filt.svt_id, filt.svt_name)
         ce_tpls = (
             self._load_ce_templates(filt.ce_id)
-            if (filt.mode == "servant_ce" and filt.ce_id is not None)
+            if (filt.mode == "servant_ce" and filt.check_ce and filt.ce_id is not None)
             else []
+        )
+        grand_req_ces = (
+            self._resolve_grand_required_ces(filt)
+            if filt.mode == "servant_ce"
+            else self._resolve_grand_extra_only_ces(filt)
         )
         face_scales = (scale * (230.0 / 128.0), scale * (242.0 / 128.0))
 
@@ -222,17 +337,26 @@ class AssistMatcher:
 
         for score, local_rect in dedup_hits:
             abs_rect = self._offset(list_rect, local_rect)
-            row_y1 = max(0, abs_rect[1] - round(35 * scale))
-            row_y2 = min(frame.shape[0], abs_rect[3] + round(150 * scale))
+            is_grand, gnlz_y = self.detect_grand_row(frame, abs_rect)
+            if filt.require_grand and not is_grand:
+                logger.info(
+                    "Assist candidate at y=%d rejected (require_grand=True, row is normal)",
+                    abs_rect[1],
+                )
+                continue
+
+            row_y1 = max(0, (gnlz_y - round(20 * scale)) if gnlz_y is not None else (abs_rect[1] - round(35 * scale)))
+            row_y2 = min(frame.shape[0], (gnlz_y + round(265 * scale)) if gnlz_y is not None else (abs_rect[3] + round(150 * scale)))
 
             # Stage 2: Offline local OCR servant-name verification (rejects look-alike servants)
             ocr_ok, ocr_text, ocr_conf = self._verify_servant_name_ocr(
-                frame, abs_rect, expected_names, score
+                frame, abs_rect, expected_names, score, is_grand=is_grand
             )
             if not ocr_ok:
                 logger.info(
-                    "Assist OCR rejected candidate at y=%d (face=%.3f, ocr=%r conf=%.2f, expected=%s)",
+                    "Assist OCR rejected candidate at y=%d (grand=%s, face=%.3f, ocr=%r conf=%.2f, expected=%s)",
                     abs_rect[1],
+                    is_grand,
                     score,
                     ocr_text,
                     ocr_conf or 0.0,
@@ -243,7 +367,12 @@ class AssistMatcher:
             if filt.only_friend and not self._check_friend_row(frame, row_y1, row_y2):
                 continue
 
-            if filt.mode == "servant_ce" and ce_tpls:
+            if is_grand and gnlz_y is not None:
+                if grand_req_ces and self._match_grand_ces_any_slot(frame, gnlz_y, grand_req_ces) is None:
+                    continue
+                if filt.require_bond_np50 and not self._check_grand_bond_np50(frame, gnlz_y):
+                    continue
+            elif filt.mode == "servant_ce" and ce_tpls:
                 ce_rect = self._find_ce_below_face(frame, abs_rect, ce_tpls)
                 if ce_rect is None:
                     continue
@@ -264,13 +393,15 @@ class AssistMatcher:
 
             cx = (abs_rect[0] + abs_rect[2]) // 2
             cy = (abs_rect[1] + abs_rect[3]) // 2
-            label = f"Assist Hit ({ocr_text})" if ocr_text else "Assist Hit"
+            prefix = "Assist Grand Hit" if is_grand else "Assist Hit"
+            label = f"{prefix} ({ocr_text})" if ocr_text else prefix
             return AssistMatch(
                 click_pos=(cx, cy),
                 score=score,
                 boxes=[DetectionBox(label, abs_rect, score, category="assist")],
                 ocr_text=ocr_text,
                 ocr_score=ocr_conf,
+                is_grand=is_grand,
             )
 
         return None
@@ -315,6 +446,144 @@ class AssistMatcher:
                 loaded.append(crop)
         return loaded
 
+    def _resolve_grand_required_ces(self, filt: AssistFilter) -> list[tuple[int, bool]]:
+        """Return `(ce_id, require_mlb)` for all independently enabled CEs on a Grand Support."""
+        reqs: list[tuple[int, bool]] = []
+        if filt.check_ce and filt.ce_id is not None:
+            reqs.append((filt.ce_id, filt.require_full_ce))
+        if filt.check_bond_ce and filt.bond_ce_id is not None:
+            reqs.append((filt.bond_ce_id, False))
+        if filt.check_reward_ce and filt.reward_ce_id is not None:
+            reqs.append((filt.reward_ce_id, filt.require_full_ce))
+        return reqs
+
+    def _resolve_grand_extra_only_ces(self, filt: AssistFilter) -> list[tuple[int, bool]]:
+        """Extra Grand CE checks explicitly enabled even if mode == 'servant_only'."""
+        reqs: list[tuple[int, bool]] = []
+        if filt.check_bond_ce and filt.bond_ce_id is not None:
+            reqs.append((filt.bond_ce_id, False))
+        if filt.check_reward_ce and filt.reward_ce_id is not None:
+            reqs.append((filt.reward_ce_id, filt.require_full_ce))
+        return reqs
+
+    def _match_grand_ces_any_slot(
+        self,
+        frame: np.ndarray,
+        gnlz_y: int,
+        required_ces: list[tuple[int, bool]],
+    ) -> tuple[float, Rect] | None:
+        """Match 1..3 required CEs against ANY distinct slots `(0, 1, 2)` of a Grand Assist row.
+
+        Allows Grand CEs to appear in any slot order (e.g. Teatime in Slot 1 or Slot 3).
+        """
+        if not required_ces:
+            return None
+
+        # Gather valid (slot_idx, score, rect) candidates per required CE
+        per_ce_candidates: list[list[tuple[int, float, Rect]]] = []
+        for ce_id, need_mlb in required_ces:
+            tpls = self._load_grand_ce_templates(ce_id)
+            if not tpls:
+                continue
+            slot_hits: list[tuple[int, float, Rect]] = []
+            for slot_idx in (0, 1, 2):
+                hit = self._find_ce_in_grand_column(frame, gnlz_y, tpls, slot_index=slot_idx)
+                if hit is None:
+                    continue
+                sc, rect = hit
+                if need_mlb and not self._check_mlb_star(frame, rect):
+                    continue
+                slot_hits.append((slot_idx, sc, rect))
+            if not slot_hits:
+                return None
+            per_ce_candidates.append(slot_hits)
+
+        if not per_ce_candidates:
+            return None
+
+        # Find highest-scoring distinct-slot assignment over the 3 Grand CE slots
+        best_total = -1.0
+        best_first_rect: Rect | None = None
+
+        def _backtrack(
+            idx: int, used: set[int], acc_score: float, first_rect: Rect | None
+        ) -> None:
+            nonlocal best_total, best_first_rect
+            if idx == len(per_ce_candidates):
+                if acc_score > best_total:
+                    best_total = acc_score
+                    best_first_rect = first_rect
+                return
+            for slot_idx, sc, rect in per_ce_candidates[idx]:
+                if slot_idx in used:
+                    continue
+                used.add(slot_idx)
+                _backtrack(idx + 1, used, acc_score + sc, first_rect or rect)
+                used.remove(slot_idx)
+
+        _backtrack(0, set(), 0.0, None)
+        if best_first_rect is None:
+            return None
+        return best_total / len(per_ce_candidates), best_first_rect
+
+    def _load_grand_ce_templates(self, ce_id: int) -> list[np.ndarray]:
+        """Load middle-strip CE templates tailored for Grand Servant's 3-slot thin CE column."""
+        paths = self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face")
+        loaded: list[np.ndarray] = []
+        for p in paths.values():
+            img = load_image(p)
+            if img is not None:
+                h, w = img.shape[:2]
+                # Grand 3-CE strips crop top/bottom edges of equip_face; middle [0.20..0.80] matches ~0.99
+                crop = img[int(h * 0.20) : int(h * 0.80), int(w * 0.08) : int(w * 0.78)]
+                loaded.append(crop)
+        return loaded
+
+    def _find_ce_in_grand_column(
+        self,
+        frame: np.ndarray,
+        gnlz_y: int,
+        grand_ce_tpls: list[np.ndarray],
+        *,
+        slot_index: int = 0,
+    ) -> tuple[float, Rect] | None:
+        """Match a CE inside slot 0 (normal), 1 (bond), or 2 (reward) of a Grand Assist row."""
+        scale = self.mapper.metrics.scale
+        dx = self.mapper.metrics.dx
+        # Vertical offsets below '概念礼装' top edge (calibrated on 1080p: each strip ~72px tall)
+        y_bands = ((22, 114), (92, 184), (160, 258))
+        dy1, dy2 = y_bands[max(0, min(2, slot_index))]
+        search_rect: Rect = (
+            max(0, round(320 * scale + dx)),
+            max(0, gnlz_y + round(dy1 * scale)),
+            min(frame.shape[1], round(585 * scale + dx)),
+            min(frame.shape[0], gnlz_y + round(dy2 * scale)),
+        )
+        roi = crop_roi(frame, search_rect)
+        for tpl in grand_ce_tpls:
+            for ce_sc in (scale * 1.56, scale * 1.62):
+                hit = match_template(roi, tpl, threshold=0.68, scale=ce_sc)
+                if hit is not None:
+                    return hit[0], self._offset(search_rect, hit[1])
+        return None
+
+    def _check_grand_bond_np50(self, frame: np.ndarray, gnlz_y: int) -> bool:
+        """Return True if the Grand Servant's Bond CE slot shows the orange NP50% sword icon."""
+        tpl = load_image(self.shared_dir / "grand_bond_np50.png")
+        msk = load_image(self.shared_dir / "grand_bond_np50_mask.png")
+        if tpl is None:
+            return True
+        scale = self.mapper.metrics.scale
+        dx = self.mapper.metrics.dx
+        icon_rect: Rect = (
+            max(0, round(320 * scale + dx)),
+            max(0, gnlz_y + round(88 * scale)),
+            min(frame.shape[1], round(405 * scale + dx)),
+            min(frame.shape[0], gnlz_y + round(176 * scale)),
+        )
+        roi = crop_roi(frame, icon_rect)
+        return match_template(roi, tpl, mask=msk, threshold=0.68, scale=scale) is not None
+
     def _find_ce_below_face(
         self, frame: np.ndarray, face_rect: Rect, ce_tpls: list[np.ndarray]
     ) -> Rect | None:
@@ -342,8 +611,8 @@ class AssistMatcher:
         star_rect: Rect = (
             max(0, ce_rect[2] - round(60 * scale)),
             max(0, ce_rect[3] - round(55 * scale)),
-            min(frame.shape[1], ce_rect[2] + round(20 * scale)),
-            min(frame.shape[0], ce_rect[3] + round(20 * scale)),
+            min(frame.shape[1], ce_rect[2] + round(78 * scale)),
+            min(frame.shape[0], ce_rect[3] + round(35 * scale)),
         )
         roi = crop_roi(frame, star_rect)
         return match_template(roi, star_tpl, mask=star_mask, threshold=0.72, scale=scale) is not None
@@ -379,6 +648,8 @@ class AssistMatcher:
         face_abs_rect: Rect,
         expected_names: list[str],
         face_score: float,
+        *,
+        is_grand: bool = False,
     ) -> tuple[bool, str | None, float | None]:
         """Stage 2 offline local OCR confirmation on the candidate's Assist row name banner."""
         if not expected_names:
@@ -391,6 +662,7 @@ class AssistMatcher:
             scale,
             dx=dx,
             server=self.mapper.server,
+            is_grand=is_grand,
         )
         if not ocr_text:
             # No readable dark-navy name strip (e.g. clipped edge or synthetic frame without banner)
@@ -433,7 +705,7 @@ class AssistMatcher:
     ) -> bool:
         scale = self.mapper.metrics.scale
         x1 = round(380 * scale + self.mapper.metrics.dx)
-        x2 = min(frame.shape[1], round(1180 * scale + self.mapper.metrics.dx))
+        x2 = min(frame.shape[1], round(1260 * scale + self.mapper.metrics.dx))
         roi = crop_roi(frame, (max(0, x1), row_y1, max(x1 + 2, x2), row_y2))
         best_lv: int | None = None
         best_score = -1.0

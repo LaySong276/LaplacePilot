@@ -44,7 +44,7 @@ class RunConfig:
     on_card_miss: CardMissPolicy | None = None
     action_delay_sec: float = 0.25
     stuck_timeout_sec: float = 45.0
-    max_assist_scrolls: int = 6
+    max_assist_scrolls: int = 20
 
 
 @dataclass(slots=True)
@@ -104,6 +104,7 @@ class BattleRunner:
         self._live_backline_support_idx: int | None = None
         self._last_np_gauges: list[int | None] = [None, None, None]
         self._assist_scroll_count = 0
+        self._assist_tab_checked_extra = False
         self._assist_tab_checked_all = False
         self._team_checked_once = False
         self._saw_settlement = False
@@ -163,6 +164,7 @@ class BattleRunner:
     def _reset_battle_state(self, plan: BattlePlan) -> None:
         self._turn_counter = 0
         self._assist_scroll_count = 0
+        self._assist_tab_checked_extra = False
         self._assist_tab_checked_all = False
         self._saw_settlement = False
         self._last_known_stage = "unknown"
@@ -245,6 +247,8 @@ class BattleRunner:
                 elif stage == "apple":
                     if self._handle_apple(frame, cfg):
                         break
+                elif stage == "quest_confirm":
+                    self._handle_quest_confirm(frame)
                 elif stage == "assist":
                     if self._saw_settlement and self._record_completed_run(plan, cfg):
                         break
@@ -263,9 +267,16 @@ class BattleRunner:
                 elif stage == "loading":
                     self._sleep(0.6)
                 else:
-                    # Check for accidental status/detail popup ('X' close button) first!
-                    close_pt = self.vision.detect_stray_popup_close(frame)
-                    if close_pt is not None:
+                    # Check for Bond 10 CE obtain / detail screen ('< 閉じる') or stray popup ('X') first!
+                    top_close_pt = self.vision.detect_top_left_close(frame)
+                    close_pt = (
+                        None if top_close_pt is not None else self.vision.detect_stray_popup_close(frame)
+                    )
+                    if top_close_pt is not None:
+                        self._emit("log", "检测到详情/羁绊10礼装弹窗（閉じる），已自动点击左上角关闭")
+                        self.device.tap(*top_close_pt)
+                        self._sleep(0.8)
+                    elif close_pt is not None:
                         self._emit("log", "检测到意外详情弹窗，已自动点击关闭")
                         self.device.tap(*close_pt)
                         self._sleep(0.5)
@@ -344,12 +355,31 @@ class BattleRunner:
         )
 
     def _handle_connecting(self, frame: np.ndarray) -> None:
-        # Tap reconnect if reconnect dialog is visible; otherwise wait for network
-        if self.vision._match_in_roi(frame, "reconnect", "reconnect.png", threshold=0.74):
-            x, y = self.device.mapper.get_point("reconnect_btn")
+        # Tap exact matched 'やり直す / 重试' button repeatedly until reconnected;
+        # reset stuck watchdog timer so prolonged JP network retries don't force-restart the app.
+        hit = self.vision._match_in_roi(frame, "reconnect", "reconnect.png", threshold=0.74)
+        if hit is not None:
+            _, rect = hit
+            x, y = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
             self.device.tap(x, y)
-            self._emit("log", "检测到网络重连提示，已点击重试")
-        self._sleep(1.2)
+            self._last_change_ts = time.monotonic()
+            self._emit("log", "检测到网络重连提示，已点击「やり直す / 重试」")
+        else:
+            self._last_change_ts = time.monotonic()
+        self._sleep(1.5)
+
+    def _handle_quest_confirm(self, frame: np.ndarray) -> None:
+        hit = self.vision._match_in_roi(
+            frame, "quest_confirm_btn", "grantrwks.png", threshold=0.76
+        )
+        if hit is not None:
+            _, rect = hit
+            x, y = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+        else:
+            x, y = self.device.mapper.map_point((1258, 845), "center")
+        self._emit("log", "检测到冠位战/风暴罐出击确认弹窗，已自动点击确认")
+        self.device.tap(x, y)
+        self._sleep(1.5)
 
     def _handle_assist(self, frame: np.ndarray, plan: BattlePlan, cfg: RunConfig) -> None:
         # 0. Ensure we are on the right Assist class filter tab before searching!
@@ -363,7 +393,14 @@ class BattleRunner:
         )
         if desired_tab is not None:
             active_tab = self.assist_matcher.detect_active_class_tab(frame)
-            if active_tab is not None and active_tab != desired_tab:
+            # In Grand Duel Extra I/II, MIX is the default tab and already lists Extra servants;
+            # search MIX first before switching to Extra -> ALL.
+            mix_compatible = (
+                desired_tab == "extra"
+                and active_tab == "mix"
+                and not self._assist_tab_checked_extra
+            )
+            if active_tab is not None and active_tab != desired_tab and not mix_compatible:
                 tx, ty = self.assist_matcher.get_class_tab_point(desired_tab)
                 cur_lbl = CLASS_TAB_LABELS_CN.get(active_tab, active_tab)
                 tgt_lbl = CLASS_TAB_LABELS_CN.get(desired_tab, desired_tab)
@@ -379,9 +416,11 @@ class BattleRunner:
                 ocr_part = f" / OCR「{match.ocr_text}」{match.ocr_score or 0.0:.2f}"
             else:
                 ocr_part = ""
-            self._emit("log", f"命中目标助战（图像 {match.score:.2f}{ocr_part}），点击选择")
+            grand_tag = "冠位" if match.is_grand else ""
+            self._emit("log", f"命中目标{grand_tag}助战（图像 {match.score:.2f}{ocr_part}），点击选择")
             self.device.tap(*match.click_pos)
             self._assist_scroll_count = 0
+            self._assist_tab_checked_extra = False
             self._assist_tab_checked_all = False
             self._sleep(0.9)
             return
@@ -390,6 +429,20 @@ class BattleRunner:
             self._assist_scroll_count >= cfg.max_assist_scrolls
             or self.assist_matcher.is_scrolled_to_bottom(frame)
         ):
+            # If we searched MIX first for an Extra-class servant, switch to Extra tab next
+            if (
+                target_tab == "extra"
+                and not self._assist_tab_checked_extra
+                and self.assist_matcher.detect_active_class_tab(frame) == "mix"
+            ):
+                self._assist_tab_checked_extra = True
+                self._assist_scroll_count = 0
+                tx, ty = self.assist_matcher.get_class_tab_point("extra")
+                self._emit("log", "【MIX】栏未找到目标助战，切换至【Extra】栏继续查找")
+                self.device.tap(tx, ty)
+                self._sleep(0.75)
+                return
+
             # Before refreshing list, also check the 'ALL' tab once if primary tab wasn't 'all'
             if target_tab is not None and target_tab != "all" and not self._assist_tab_checked_all:
                 self._assist_tab_checked_all = True
@@ -430,6 +483,7 @@ class BattleRunner:
                 cy = confirm_rect[1] + (lrect[1] + lrect[3]) // 2
                 self.device.tap(cx, cy)
                 self._assist_scroll_count = 0
+                self._assist_tab_checked_extra = False
                 self._assist_tab_checked_all = False
                 self._sleep(1.5)
                 return
@@ -455,14 +509,22 @@ class BattleRunner:
                 self._sleep(1.5)
             return
 
-        # Scroll down smoothly to inspect next support rows
-        sx, sy1 = self.device.mapper.map_point((960, 860), "center")
-        _, sy2 = self.device.mapper.map_point((960, 320), "center")
-        self.device.swipe(sx, sy1, sx, sy2, duration_ms=420)
+        # Scroll down smoothly (~1.5 rows per swipe with minimal inertia) so no edge row is skipped
+        sx, sy1 = self.device.mapper.map_point((960, 820), "center")
+        _, sy2 = self.device.mapper.map_point((960, 410), "center")
+        self.device.swipe(sx, sy1, sx, sy2, duration_ms=520)
         self._assist_scroll_count += 1
         self._sleep(0.55)
 
     def _handle_team(self, frame: np.ndarray, plan: BattlePlan) -> bool:
+        # 0. Dismiss any centered modal overlay (e.g. Grand Duel '編成制限' popup) before checking cards
+        modal_close_pt = self.vision.detect_team_modal_close(frame)
+        if modal_close_pt is not None:
+            self._emit("log", "检测到编队界面提示弹窗（如编成限制），已自动关闭")
+            self.device.tap(*modal_close_pt)
+            self._sleep(0.9)
+            return False
+
         tc = plan.team_check
         first_visit = not self._team_checked_once
         check_mc = tc.check_mystic_code == "always" or (
@@ -607,6 +669,56 @@ class BattleRunner:
                     return True
                 self._emit("log", f"助战从者校验通过：{sup_name}（匹配度 {sup_score:.2f}）")
 
+                sup_member = next(
+                    (m for m in plan.team if m.slot == plan.assist.slot), None
+                )
+                need_sup_grand = bool(
+                    plan.assist.require_grand or (sup_member is not None and sup_member.is_grand)
+                )
+                if need_sup_grand:
+                    grand_ok, grand_score = self.vision.verify_team_grand(frame, plan.assist.slot)
+                    if not grand_ok:
+                        for _ in range(3):
+                            if self._stop_event.is_set():
+                                return True
+                            self._sleep(0.45)
+                            frame = self.device.capture()
+                            grand_ok, grand_score = self.vision.verify_team_grand(
+                                frame, plan.assist.slot
+                            )
+                            if grand_ok:
+                                break
+                    if not grand_ok:
+                        title = "助战从者未设为冠位，已自动停机"
+                        detail = (
+                            f"剧本要求 {plan.assist.slot + 1} 号位助战「{sup_name}」为冠位从者，"
+                            f"但当前编队界面未检测到冠位徽章光环（光环度 {grand_score:.2f}）。\n"
+                            "已在开战前安全拦截（未消耗体力），请返回助战页选择冠位助战，"
+                            "或在主控台关闭「仅限冠位」/将「助战从者校验」切换为「跳过」。"
+                        )
+                        self._alert_triggered = True
+                        self._stop_event.set()
+                        self._update_status(
+                            state="paused_alert",
+                            last_message=title,
+                            last_error=f"助战非冠位（需要 {sup_name} 冠位，光环度 {grand_score:.2f}）",
+                            alert_title=title,
+                            alert_detail=detail,
+                        )
+                        self._emit(
+                            "alert",
+                            title,
+                            extra={
+                                "title": title,
+                                "detail": detail,
+                                "reason": "support_grand_mismatch",
+                                "expected_svt_id": plan.assist.svt_id,
+                                "score": grand_score,
+                            },
+                        )
+                        return True
+                    self._emit("log", f"助战冠位校验通过：{sup_name}（光环度 {grand_score:.2f}）")
+
             if check_own:
                 own_members = sorted(
                     (m for m in plan.team if not m.is_support and 0 <= m.slot < 6),
@@ -616,12 +728,45 @@ class BattleRunner:
                 checked_ce_count = 0
                 for member in own_members:
                     need_svt = self.vision.has_team_servant_templates(member.svt_id)
-                    need_ce = bool(
+                    required_ces: list[tuple[int, str]] = []
+                    if (
                         member.check_ce
                         and member.ce_id is not None
                         and self.vision.has_team_ce_templates(member.ce_id)
-                    )
-                    if not need_svt and not need_ce:
+                    ):
+                        required_ces.append(
+                            (member.ce_id, member.ce_name_cn or member.ce_name or f"ID {member.ce_id}")
+                        )
+                    if (
+                        member.is_grand
+                        and member.check_bond_ce
+                        and member.bond_ce_id is not None
+                        and self.vision.has_team_ce_templates(member.bond_ce_id)
+                    ):
+                        required_ces.append(
+                            (
+                                member.bond_ce_id,
+                                member.bond_ce_name_cn
+                                or member.bond_ce_name
+                                or f"ID {member.bond_ce_id}",
+                            )
+                        )
+                    if (
+                        member.is_grand
+                        and member.check_reward_ce
+                        and member.reward_ce_id is not None
+                        and self.vision.has_team_ce_templates(member.reward_ce_id)
+                    ):
+                        required_ces.append(
+                            (
+                                member.reward_ce_id,
+                                member.reward_ce_name_cn
+                                or member.reward_ce_name
+                                or f"ID {member.reward_ce_id}",
+                            )
+                        )
+                    need_grand = bool(member.is_grand)
+                    if not need_svt and not required_ces and not need_grand:
                         continue
 
                     slot_label = (
@@ -698,30 +843,26 @@ class BattleRunner:
                             return True
                         checked_svt_count += 1
 
-                    if need_ce and member.ce_id is not None:
-                        ce_ok, ce_score = self.vision.verify_team_ce(
-                            frame, member.slot, member.ce_id
-                        )
-                        if not ce_ok:
+                    if member.is_grand:
+                        grand_ok, grand_score = self.vision.verify_team_grand(frame, member.slot)
+                        if not grand_ok:
                             for _ in range(3):
                                 if self._stop_event.is_set():
                                     return True
                                 self._sleep(0.45)
                                 frame = self.device.capture()
-                                ce_ok, ce_score = self.vision.verify_team_ce(
-                                    frame, member.slot, member.ce_id
+                                grand_ok, grand_score = self.vision.verify_team_grand(
+                                    frame, member.slot
                                 )
-                                if ce_ok:
+                                if grand_ok:
                                     break
-
-                        if not ce_ok:
-                            ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
-                            title = "己方编队礼装与剧本不匹配，已自动停机"
+                        if not grand_ok:
+                            title = "己方编队从者未设为冠位，已自动停机"
                             detail = (
-                                f"剧本要求 {slot_label}「{svt_name}」携带礼装「{ce_name}」，"
-                                f"但当前编队界面识别匹配度仅 {ce_score:.2f}。\n"
-                                "已在开战前安全拦截（未消耗体力），请更换对应礼装后再开始刷本，"
-                                "或在该角色礼装栏右侧关闭校验开关（也可将「己方编队校验」切换为「跳过」）。"
+                                f"剧本要求 {slot_label}「{svt_name}」为自出冠位从者，"
+                                f"但当前编队界面未检测到冠位徽章光环（光环度 {grand_score:.2f}）。\n"
+                                "已在开战前安全拦截（未消耗体力），请确认该角色已在冠位编成中戴冠，"
+                                "或在主控台将「己方编队校验」切换为「跳过」。"
                             )
                             self._alert_triggered = True
                             self._stop_event.set()
@@ -729,8 +870,73 @@ class BattleRunner:
                                 state="paused_alert",
                                 last_message=title,
                                 last_error=(
-                                    f"己方礼装不匹配（{slot_label} {svt_name} 需要 {ce_name}，"
-                                    f"匹配度 {ce_score:.2f}）"
+                                    f"己方非冠位（{slot_label} {svt_name} 需要冠位，"
+                                    f"光环度 {grand_score:.2f}）"
+                                ),
+                                alert_title=title,
+                                alert_detail=detail,
+                            )
+                            self._emit(
+                                "alert",
+                                title,
+                                extra={
+                                    "title": title,
+                                    "detail": detail,
+                                    "reason": "own_grand_mismatch",
+                                    "slot": member.slot,
+                                    "expected_svt_id": member.svt_id,
+                                    "score": grand_score,
+                                },
+                            )
+                            return True
+                        self._emit(
+                            "log",
+                            f"自出冠位校验通过：{slot_label} {svt_name}（光环度 {grand_score:.2f}）",
+                        )
+
+                    if required_ces:
+                        # Single-pass verification across all enabled CEs (order-independent!).
+                        # For Grand servants, sample across one full 3-CE carousel rotation (~7s).
+                        remaining = list(required_ces)
+                        best_scores: dict[int, float] = {}
+                        max_ce_retries = 14 if member.is_grand else 3
+                        retry_wait = 0.50 if member.is_grand else 0.45
+                        for attempt in range(max_ce_retries + 1):
+                            if attempt > 0:
+                                if self._stop_event.is_set() or not remaining:
+                                    break
+                                self._sleep(retry_wait)
+                                frame = self.device.capture()
+                            still: list[tuple[int, str]] = []
+                            for cid, cname in remaining:
+                                ok, sc = self.vision.verify_team_ce(frame, member.slot, cid)
+                                best_scores[cid] = max(best_scores.get(cid, 0.0), sc)
+                                if not ok:
+                                    still.append((cid, cname))
+                            remaining = still
+                            if not remaining:
+                                break
+
+                        if remaining:
+                            miss_id, miss_name = remaining[0]
+                            miss_score = best_scores.get(miss_id, 0.0)
+                            miss_list = "、".join(f"「{name}」" for _, name in remaining)
+                            title = "己方编队礼装与剧本不匹配，已自动停机"
+                            detail = (
+                                f"剧本要求 {slot_label}「{svt_name}」携带礼装{miss_list}"
+                                f"{'（不限三槽位置）' if member.is_grand else ''}，"
+                                f"但当前编队界面未识别到（最高匹配度 {miss_score:.2f}）。\n"
+                                "已在开战前安全拦截（未消耗体力），请更换对应礼装后再开始刷本，"
+                                "或在该角色对应礼装右侧单独关闭校验开关（也可将「己方编队校验」切换为「跳过」）。"
+                            )
+                            self._alert_triggered = True
+                            self._stop_event.set()
+                            self._update_status(
+                                state="paused_alert",
+                                last_message=title,
+                                last_error=(
+                                    f"己方礼装不匹配（{slot_label} {svt_name} 缺少 {miss_name}，"
+                                    f"匹配度 {miss_score:.2f}）"
                                 ),
                                 alert_title=title,
                                 alert_detail=detail,
@@ -744,12 +950,13 @@ class BattleRunner:
                                     "reason": "own_ce_mismatch",
                                     "slot": member.slot,
                                     "expected_svt_id": member.svt_id,
-                                    "expected_ce_id": member.ce_id,
-                                    "score": ce_score,
+                                    "expected_ce_id": miss_id,
+                                    "missing_ce_ids": [cid for cid, _ in remaining],
+                                    "score": miss_score,
                                 },
                             )
                             return True
-                        checked_ce_count += 1
+                        checked_ce_count += len(required_ces)
 
                 if checked_svt_count > 0 or checked_ce_count > 0:
                     self._emit(

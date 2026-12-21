@@ -147,6 +147,8 @@ class AppContext:
         for member in cloned.team:
             member.face_asset = self.to_asset_url(member.face_asset)
             member.ce_asset = self.to_asset_url(member.ce_asset)
+            member.bond_ce_asset = self.to_asset_url(member.bond_ce_asset)
+            member.reward_ce_asset = self.to_asset_url(member.reward_ce_asset)
         for turn in cloned.turns:
             for action in turn.actions:
                 if isinstance(action, (SkillAction, OrderChangeAction)):

@@ -145,19 +145,24 @@ class LaplaceCompiler:
             )
 
         # 3. Team members (slots 0..2 frontline, 3..5 backline)
+        is_grand_quest = self._is_grand_duel_quest(quest_info)
         team_members: list[TeamMember] = []
         slot_svts: list[LaplaceServant | None] = [None] * 6
 
         for idx, svt in enumerate(share.team.onFieldSvts[:3]):
             if svt is not None:
                 slot_svts[idx] = svt
-                team_members.append(self._build_team_member(idx, svt, metadata))
+                team_members.append(
+                    self._build_team_member(idx, svt, metadata, is_grand_quest=is_grand_quest)
+                )
 
         for idx, svt in enumerate(share.team.backupSvts[:3]):
             abs_slot = idx + 3
             if svt is not None:
                 slot_svts[abs_slot] = svt
-                team_members.append(self._build_team_member(abs_slot, svt, metadata))
+                team_members.append(
+                    self._build_team_member(abs_slot, svt, metadata, is_grand_quest=is_grand_quest)
+                )
 
         # 4. Walk actions and split into turns on each "attack" action
         turns: list[TurnPlan] = []
@@ -283,16 +288,46 @@ class LaplaceCompiler:
         )
         return recompute_assist_and_team_check(plan, inferred_from_share=True)
 
+    @staticmethod
+    def _is_grand_duel_quest(quest: QuestInfo | None) -> bool:
+        if quest is None:
+            return False
+        haystack = " ".join(
+            part for part in (quest.war_name, quest.name, quest.name_cn) if part
+        )
+        return any(tok in haystack for tok in ("冠位", "グランド", "Grand Duel"))
+
     def _build_team_member(
         self,
         slot: int,
         svt: LaplaceServant,
         metadata: SkillMetadataProvider | None,
+        *,
+        is_grand_quest: bool = False,
     ) -> TeamMember:
         svt_hint = metadata.get_servant_display(svt.svtId) if metadata else None
         ce_id = svt.resolved_ce_id
         ce_hint = metadata.get_equip_display(ce_id) if (metadata and ce_id) else None
+        bond_ce_id = svt.resolved_bond_ce_id
+        bond_ce_hint = (
+            metadata.get_equip_display(bond_ce_id) if (metadata and bond_ce_id) else None
+        )
+        reward_ce_id = svt.resolved_reward_ce_id
+        reward_ce_hint = (
+            metadata.get_equip_display(reward_ce_id) if (metadata and reward_ce_id) else None
+        )
         is_support = (svt.supportType or "none").lower() != "none"
+        has_grand_loadout = bool(
+            bond_ce_id is not None
+            or reward_ce_id is not None
+            or (
+                isinstance(svt.classBoardData, dict)
+                and bool(svt.classBoardData.get("grandClassBoardSquares"))
+            )
+        )
+        # Chaldea exports grandSvt=True even on ordinary 90++ quests where Grand frame/3-CE is inactive.
+        # Only activate Grand checks when the quest is a Grand Duel or Grand loadout (equip2/3/score) is present.
+        effective_grand = bool(svt.grandSvt and (is_grand_quest or has_grand_loadout))
 
         return TeamMember(
             slot=slot,
@@ -310,6 +345,17 @@ class LaplaceCompiler:
             ce_name=ce_hint.name if ce_hint else None,
             ce_name_cn=ce_hint.name_cn if ce_hint else None,
             ce_limit_break=svt.resolved_ce_limit_break,
+            is_grand=effective_grand,
+            bond_ce_id=bond_ce_id,
+            bond_ce_name=bond_ce_hint.name if bond_ce_hint else None,
+            bond_ce_name_cn=bond_ce_hint.name_cn if bond_ce_hint else None,
+            bond_ce_asset=bond_ce_hint.icon_or_face if bond_ce_hint else None,
+            grand_bond_np50=bool(effective_grand and svt.resolved_grand_bond_np50),
+            reward_ce_id=reward_ce_id,
+            reward_ce_name=reward_ce_hint.name if reward_ce_hint else None,
+            reward_ce_name_cn=reward_ce_hint.name_cn if reward_ce_hint else None,
+            reward_ce_limit_break=svt.resolved_reward_ce_limit_break,
+            reward_ce_asset=reward_ce_hint.icon_or_face if reward_ce_hint else None,
             is_support=is_support,
             support_type=svt.supportType,
             face_asset=svt_hint.icon_or_face if svt_hint else None,
@@ -639,12 +685,22 @@ def recompute_assist_and_team_check(
         return plan
 
     used_in_battle = uses_support_skill or uses_support_np or uses_support_cards
+    has_any_ce = bool(
+        support_member.ce_id is not None
+        or (
+            support_member.is_grand
+            and (
+                support_member.bond_ce_id is not None
+                or support_member.reward_ce_id is not None
+            )
+        )
+    )
     if mode_override in ("servant_ce", "ce_only", "servant_only", "any"):
         mode = mode_override
-    elif not used_in_battle and support_member.ce_id is not None:
+    elif not used_in_battle and has_any_ce:
         # Support servant's skills/NP/cards are never used -> default to CE-only matching
         mode = "ce_only"
-    elif support_member.ce_id is not None:
+    elif has_any_ce:
         mode = "servant_ce"
     else:
         mode = "servant_only"
@@ -662,7 +718,24 @@ def recompute_assist_and_team_check(
         class_name=support_member.class_name,
         ce_id=support_member.ce_id,
         ce_name=support_member.ce_name_cn or support_member.ce_name,
+        check_ce=support_member.ce_id is not None and mode in ("servant_ce", "ce_only"),
         require_full_ce=support_member.ce_limit_break,
+        require_grand=bool(support_member.is_grand),
+        bond_ce_id=support_member.bond_ce_id,
+        bond_ce_name=support_member.bond_ce_name_cn or support_member.bond_ce_name,
+        check_bond_ce=bool(
+            support_member.is_grand
+            and support_member.bond_ce_id is not None
+            and mode in ("servant_ce", "ce_only")
+        ),
+        require_bond_np50=bool(support_member.is_grand and support_member.grand_bond_np50),
+        reward_ce_id=support_member.reward_ce_id,
+        reward_ce_name=support_member.reward_ce_name_cn or support_member.reward_ce_name,
+        check_reward_ce=bool(
+            support_member.is_grand
+            and support_member.reward_ce_id is not None
+            and mode in ("servant_ce", "ce_only")
+        ),
         min_skill_lvs=min_skill_lvs,
         used_skill_indices=sorted(used_support_skills),
         min_append_lvs=list(support_member.append_lvs),

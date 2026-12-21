@@ -12,12 +12,14 @@ import {
 import { ClassIcon, MysticCodePortrait } from "./GameIcons";
 import type { CheckPolicy, MysticCodePlan, TeamMember } from "../types/api";
 
+export type TeamCeCheckField = "check_ce" | "check_bond_ce" | "check_reward_ce";
+
 interface TeamGridProps {
   team: TeamMember[];
   mysticCode: MysticCodePlan | null;
   checkOwnPolicy?: CheckPolicy;
   onToggleSupport: (slot: number | null) => void;
-  onToggleCheckCe?: (slot: number, enabled: boolean) => void;
+  onToggleCheckCe?: (slot: number, enabled: boolean, field?: TeamCeCheckField) => void;
 }
 
 export function TeamGrid({
@@ -112,6 +114,8 @@ export function TeamGrid({
 
           const displayName = member.name_cn || member.name || `#${member.svt_id}`;
           const ceName = member.ce_name_cn || member.ce_name;
+          const bondCeName = member.bond_ce_name_cn || member.bond_ce_name;
+          const rewardCeName = member.reward_ce_name_cn || member.reward_ce_name;
 
           return (
             <div
@@ -119,14 +123,26 @@ export function TeamGrid({
               className={`group relative flex w-[228px] shrink-0 flex-col justify-between rounded-2xl border p-3 transition-all ${
                 member.is_support
                   ? "border-amber-400/60 bg-gradient-to-b from-amber-500/15 to-slate-900/90 shadow-lg shadow-amber-500/10"
-                  : "border-slate-800/90 bg-slate-900/70 hover:border-sky-500/40"
+                  : member.is_grand
+                    ? "border-cyan-400/55 bg-gradient-to-b from-cyan-500/12 to-slate-900/90 shadow-lg shadow-cyan-500/10"
+                    : "border-slate-800/90 bg-slate-900/70 hover:border-sky-500/40"
               }`}
             >
-              {/* Top Row: Slot badge + Support toggle */}
-              <div className="flex items-center justify-between gap-2">
-                <span className="rounded-md bg-slate-800/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-300">
-                  {idx < 3 ? `前排 ${idx + 1}` : `后排 ${idx + 1}`}
-                </span>
+              {/* Top Row: Slot badge + Grand badge + Support toggle */}
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded-md bg-slate-800/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-300">
+                    {idx < 3 ? `前排 ${idx + 1}` : `后排 ${idx + 1}`}
+                  </span>
+                  {member.is_grand && (
+                    <span
+                      className="inline-flex items-center gap-0.5 rounded-md border border-cyan-400/50 bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200"
+                      title="冠位从者（Grand Servant）：进本前将校验冠位状态"
+                    >
+                      <Sparkles className="h-2.5 w-2.5" /> 冠位
+                    </span>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={() => onToggleSupport(member.is_support ? null : member.slot)}
@@ -266,6 +282,120 @@ export function TeamGrid({
                     );
                   })()}
               </div>
+
+              {/* Grand Extra CE Slots (Bond CE / NP50% & Reward CE) with independent check toggles */}
+              {member.is_grand &&
+                (member.bond_ce_id || member.grand_bond_np50 || member.reward_ce_id) && (
+                  <div className="mt-1.5 space-y-1">
+                    {(member.bond_ce_id || member.grand_bond_np50) && (
+                      <div className="flex items-center gap-1.5 rounded-lg border border-cyan-500/25 bg-cyan-950/30 px-2 py-1 text-[11px]">
+                        {member.bond_ce_asset ? (
+                          <img
+                            src={member.bond_ce_asset}
+                            alt={bondCeName ?? "羁绊礼装"}
+                            className="h-5 w-5 shrink-0 rounded object-cover"
+                          />
+                        ) : (
+                          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-cyan-900/60 text-[9px] text-cyan-200">
+                            绊
+                          </span>
+                        )}
+                        <span className="min-w-0 flex-1 truncate text-slate-300" title={bondCeName ?? "羁绊礼装"}>
+                          {bondCeName || "羁绊礼装"}
+                        </span>
+                        {member.grand_bond_np50 && (
+                          <span
+                            className="shrink-0 rounded bg-amber-500/25 px-1 py-0.5 font-mono text-[9px] font-bold text-amber-200"
+                            title="冠位羁绊礼装已切换为初始 NP 50% 充能"
+                          >
+                            NP50%
+                          </span>
+                        )}
+                        {!member.is_support && member.bond_ce_id != null && (() => {
+                          const enabled = member.check_bond_ce ?? true;
+                          const ownCheckSkipped = checkOwnPolicy === "never";
+                          return (
+                            <button
+                              type="button"
+                              aria-pressed={enabled}
+                              onClick={() => onToggleCheckCe?.(member.slot, !enabled, "check_bond_ce")}
+                              className={`inline-flex shrink-0 items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                                enabled
+                                  ? ownCheckSkipped
+                                    ? "border-slate-700/80 bg-slate-800/70 text-slate-400 hover:text-slate-200"
+                                    : "border-emerald-400/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                                  : "border-slate-800 bg-slate-900/80 text-slate-500 hover:text-slate-300"
+                              }`}
+                              title="独立控制是否校验该冠位从者的羁绊礼装（不限三槽位置）"
+                            >
+                              {enabled ? (
+                                <>
+                                  <ShieldCheck className="h-3 w-3" /> 校验
+                                </>
+                              ) : (
+                                <>
+                                  <ShieldOff className="h-3 w-3" /> 跳过
+                                </>
+                              )}
+                            </button>
+                          );
+                        })()}
+                      </div>
+                    )}
+                    {member.reward_ce_id && (
+                      <div className="flex items-center gap-1.5 rounded-lg border border-slate-800/80 bg-slate-950/50 px-2 py-1 text-[11px]">
+                        {member.reward_ce_asset ? (
+                          <img
+                            src={member.reward_ce_asset}
+                            alt={rewardCeName ?? "奖励礼装"}
+                            className="h-5 w-5 shrink-0 rounded object-cover"
+                          />
+                        ) : (
+                          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-slate-800 text-[9px] text-slate-400">
+                            奖
+                          </span>
+                        )}
+                        <span className="min-w-0 flex-1 truncate text-slate-300" title={rewardCeName ?? "奖励礼装"}>
+                          {rewardCeName || `#${member.reward_ce_id}`}
+                        </span>
+                        {member.reward_ce_limit_break && (
+                          <span className="shrink-0 rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-semibold text-amber-300">
+                            满
+                          </span>
+                        )}
+                        {!member.is_support && (() => {
+                          const enabled = member.check_reward_ce ?? true;
+                          const ownCheckSkipped = checkOwnPolicy === "never";
+                          return (
+                            <button
+                              type="button"
+                              aria-pressed={enabled}
+                              onClick={() => onToggleCheckCe?.(member.slot, !enabled, "check_reward_ce")}
+                              className={`inline-flex shrink-0 items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                                enabled
+                                  ? ownCheckSkipped
+                                    ? "border-slate-700/80 bg-slate-800/70 text-slate-400 hover:text-slate-200"
+                                    : "border-emerald-400/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                                  : "border-slate-800 bg-slate-900/80 text-slate-500 hover:text-slate-300"
+                              }`}
+                              title="独立控制是否校验该冠位从者的奖励礼装（不限三槽位置）"
+                            >
+                              {enabled ? (
+                                <>
+                                  <ShieldCheck className="h-3 w-3" /> 校验
+                                </>
+                              ) : (
+                                <>
+                                  <ShieldOff className="h-3 w-3" /> 跳过
+                                </>
+                              )}
+                            </button>
+                          );
+                        })()}
+                      </div>
+                    )}
+                  </div>
+                )}
             </div>
           );
         })}
