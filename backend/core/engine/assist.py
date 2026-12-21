@@ -222,7 +222,11 @@ class AssistMatcher:
                     row_y2 = min(frame.shape[0], gnlz_y + round(265 * scale))
                     if filt.only_friend and not self._check_friend_row(frame, row_y1, row_y2):
                         continue
-                    if filt.require_bond_np50 and not self._check_grand_bond_np50(frame, gnlz_y):
+                    if (
+                        filt.require_grand
+                        and filt.require_bond_np50
+                        and not self._check_grand_bond_np50(frame, gnlz_y)
+                    ):
                         continue
                     cx = round(650 * scale + self.mapper.metrics.dx)
                     cy = min(frame.shape[0] - 10, gnlz_y + round(120 * scale))
@@ -283,7 +287,11 @@ class AssistMatcher:
                     row_y2 = min(frame.shape[0], gnlz_y + round(265 * scale))
                     if filt.only_friend and not self._check_friend_row(frame, row_y1, row_y2):
                         continue
-                    if filt.require_bond_np50 and not self._check_grand_bond_np50(frame, gnlz_y):
+                    if (
+                        filt.require_grand
+                        and filt.require_bond_np50
+                        and not self._check_grand_bond_np50(frame, gnlz_y)
+                    ):
                         continue
                     ce_hit = self._match_grand_ces_any_slot(frame, gnlz_y, grand_req_ces)
                     if ce_hit is None:
@@ -370,7 +378,11 @@ class AssistMatcher:
             if is_grand and gnlz_y is not None:
                 if grand_req_ces and self._match_grand_ces_any_slot(frame, gnlz_y, grand_req_ces) is None:
                     continue
-                if filt.require_bond_np50 and not self._check_grand_bond_np50(frame, gnlz_y):
+                if (
+                    filt.require_grand
+                    and filt.require_bond_np50
+                    and not self._check_grand_bond_np50(frame, gnlz_y)
+                ):
                     continue
             elif filt.mode == "servant_ce" and ce_tpls:
                 ce_rect = self._find_ce_below_face(frame, abs_rect, ce_tpls)
@@ -451,14 +463,16 @@ class AssistMatcher:
         reqs: list[tuple[int, bool]] = []
         if filt.check_ce and filt.ce_id is not None:
             reqs.append((filt.ce_id, filt.require_full_ce))
-        if filt.check_bond_ce and filt.bond_ce_id is not None:
+        if filt.require_grand and filt.check_bond_ce and filt.bond_ce_id is not None:
             reqs.append((filt.bond_ce_id, False))
-        if filt.check_reward_ce and filt.reward_ce_id is not None:
+        if filt.require_grand and filt.check_reward_ce and filt.reward_ce_id is not None:
             reqs.append((filt.reward_ce_id, filt.require_full_ce))
         return reqs
 
     def _resolve_grand_extra_only_ces(self, filt: AssistFilter) -> list[tuple[int, bool]]:
         """Extra Grand CE checks explicitly enabled even if mode == 'servant_only'."""
+        if not filt.require_grand:
+            return []
         reqs: list[tuple[int, bool]] = []
         if filt.check_bond_ce and filt.bond_ce_id is not None:
             reqs.append((filt.bond_ce_id, False))

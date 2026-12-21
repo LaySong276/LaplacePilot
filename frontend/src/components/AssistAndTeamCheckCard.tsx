@@ -203,6 +203,7 @@ export function AssistAndTeamCheckCard({
               onChangeAssist({
                 ...assist,
                 require_grand: nextGrand,
+                check_bond_ce: nextGrand ? assist.check_bond_ce : false,
                 require_bond_np50: nextGrand ? assist.require_bond_np50 : false,
                 check_reward_ce: nextGrand ? assist.check_reward_ce : false,
               });

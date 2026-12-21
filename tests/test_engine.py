@@ -569,6 +569,30 @@ def test_grand_duel_stage_confirm_modal_and_grand_verification(tmp_path: Path) -
     assert len(d_sg.taps) == 0
     assert any(e.get("reason") == "support_grand_mismatch" for e in events_sg)
 
+    # 5. Disabling assist.require_grand skips support Grand check even if support member.is_grand=True
+    plan_sup_off = LaplaceCompiler().compile(decode_laplace_share(SAMPLE_SHARE_URL), server="JP")
+    plan_sup_off.team_check.check_mystic_code = "never"
+    plan_sup_off.team_check.check_own_servants = "never"
+    plan_sup_off.team_check.check_support_servant = "always"
+    plan_sup_off.team[0].is_support = True
+    plan_sup_off.team[0].is_grand = True
+    plan_sup_off.assist.slot = 0
+    plan_sup_off.assist.svt_id = plan_sup_off.team[0].svt_id
+    plan_sup_off.assist.require_grand = False
+
+    events_so: list[dict] = []
+    d_so = _FakeDriver([f_team_plain])
+    r_so = BattleRunner(d_so, cache, logs_dir=tmp_path, on_event=events_so.append)
+    with (
+        patch.object(r_so, "_sleep", return_value=None),
+        patch.object(r_so.vision, "is_team_slot_loaded", return_value=True),
+        patch.object(r_so.vision, "verify_team_servant", return_value=(True, 0.95)),
+    ):
+        stopped_so = r_so._handle_team(f_team_plain, plan_sup_off)
+    assert stopped_so is False
+    assert len(d_so.taps) == 1
+    assert not any(e.get("reason") == "support_grand_mismatch" for e in events_so)
+
 
 def test_self_grand_three_ce_carousel_and_independent_toggles(tmp_path: Path) -> None:
     from unittest.mock import patch

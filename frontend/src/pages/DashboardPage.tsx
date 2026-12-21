@@ -587,6 +587,7 @@ export function DashboardPage({
                 team={activePlan.team}
                 mysticCode={activePlan.mystic_code}
                 checkOwnPolicy={activePlan.team_check.check_own_servants}
+                supportRequireGrand={Boolean(activePlan.assist.require_grand)}
                 onToggleSupport={(slot) => void handleToggleSupport(slot)}
                 onToggleCheckCe={handleToggleCheckCe}
               />

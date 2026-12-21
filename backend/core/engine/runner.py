@@ -669,12 +669,7 @@ class BattleRunner:
                     return True
                 self._emit("log", f"助战从者校验通过：{sup_name}（匹配度 {sup_score:.2f}）")
 
-                sup_member = next(
-                    (m for m in plan.team if m.slot == plan.assist.slot), None
-                )
-                need_sup_grand = bool(
-                    plan.assist.require_grand or (sup_member is not None and sup_member.is_grand)
-                )
+                need_sup_grand = bool(plan.assist.require_grand)
                 if need_sup_grand:
                     grand_ok, grand_score = self.vision.verify_team_grand(frame, plan.assist.slot)
                     if not grand_ok:

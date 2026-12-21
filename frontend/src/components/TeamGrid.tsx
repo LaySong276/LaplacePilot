@@ -18,6 +18,7 @@ interface TeamGridProps {
   team: TeamMember[];
   mysticCode: MysticCodePlan | null;
   checkOwnPolicy?: CheckPolicy;
+  supportRequireGrand?: boolean;
   onToggleSupport: (slot: number | null) => void;
   onToggleCheckCe?: (slot: number, enabled: boolean, field?: TeamCeCheckField) => void;
 }
@@ -26,6 +27,7 @@ export function TeamGrid({
   team,
   mysticCode,
   checkOwnPolicy = "auto",
+  supportRequireGrand,
   onToggleSupport,
   onToggleCheckCe,
 }: TeamGridProps) {
@@ -116,6 +118,9 @@ export function TeamGrid({
           const ceName = member.ce_name_cn || member.ce_name;
           const bondCeName = member.bond_ce_name_cn || member.bond_ce_name;
           const rewardCeName = member.reward_ce_name_cn || member.reward_ce_name;
+          const isEffectiveGrand = member.is_support
+            ? (supportRequireGrand ?? member.is_grand)
+            : member.is_grand;
 
           return (
             <div
@@ -123,7 +128,7 @@ export function TeamGrid({
               className={`group relative flex w-[228px] shrink-0 flex-col justify-between rounded-2xl border p-3 transition-all ${
                 member.is_support
                   ? "border-amber-400/60 bg-gradient-to-b from-amber-500/15 to-slate-900/90 shadow-lg shadow-amber-500/10"
-                  : member.is_grand
+                  : isEffectiveGrand
                     ? "border-cyan-400/55 bg-gradient-to-b from-cyan-500/12 to-slate-900/90 shadow-lg shadow-cyan-500/10"
                     : "border-slate-800/90 bg-slate-900/70 hover:border-sky-500/40"
               }`}
@@ -134,10 +139,14 @@ export function TeamGrid({
                   <span className="rounded-md bg-slate-800/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-300">
                     {idx < 3 ? `前排 ${idx + 1}` : `后排 ${idx + 1}`}
                   </span>
-                  {member.is_grand && (
+                  {isEffectiveGrand && (
                     <span
                       className="inline-flex items-center gap-0.5 rounded-md border border-cyan-400/50 bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200"
-                      title="冠位从者（Grand Servant）：进本前将校验冠位状态"
+                      title={
+                        member.is_support
+                          ? "冠位助战（Grand Servant）：助战筛选与进本前将校验冠位状态"
+                          : "冠位从者（Grand Servant）：进本前将校验冠位状态"
+                      }
                     >
                       <Sparkles className="h-2.5 w-2.5" /> 冠位
                     </span>
@@ -284,7 +293,7 @@ export function TeamGrid({
               </div>
 
               {/* Grand Extra CE Slots (Bond CE / NP50% & Reward CE) with independent check toggles */}
-              {member.is_grand &&
+              {isEffectiveGrand &&
                 (member.bond_ce_id || member.grand_bond_np50 || member.reward_ce_id) && (
                   <div className="mt-1.5 space-y-1">
                     {(member.bond_ce_id || member.grand_bond_np50) && (

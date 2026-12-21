@@ -260,4 +260,18 @@ def test_grand_assist_three_ce_order_independent_and_independent_toggles(tmp_pat
     hit2 = matcher.find_match(frame, filt_skip_rw)
     assert hit2 is not None and hit2.is_grand is True
 
+    # Disabling require_grand ignores stale Grand-only bond/reward CE & NP50 flags
+    filt_grand_off = filt_miss.model_copy(
+        update={
+            "require_grand": False,
+            "require_bond_np50": True,
+            "check_bond_ce": True,
+            "check_reward_ce": True,
+        }
+    )
+    assert matcher._resolve_grand_required_ces(filt_grand_off) == [(9403520, False)]
+    assert matcher._resolve_grand_extra_only_ces(filt_grand_off) == []
+    hit3 = matcher.find_match(frame, filt_grand_off)
+    assert hit3 is not None and hit3.is_grand is True
+
 
