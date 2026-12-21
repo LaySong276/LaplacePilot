@@ -63,6 +63,17 @@ export function AssistAndTeamCheckCard({
     (teamCheck.check_support_servant === "auto" &&
       (supportUsedInScript || assist.mode === "servant_ce" || assist.mode === "servant_only"));
 
+  const effectiveCheckOwn = teamCheck.check_own_servants !== "never";
+  const ownCeCandidates = team.filter((m) => !m.is_support && m.ce_id != null);
+  const ownCeEnabledCount = ownCeCandidates.filter((m) => m.check_ce ?? true).length;
+  const ownStatusLabel = !effectiveCheckOwn
+    ? "跳过"
+    : `${teamCheck.check_own_servants === "always" ? "每局核对" : "首局核对"}${
+        ownCeCandidates.length > 0
+          ? ` · 礼装 ${ownCeEnabledCount}/${ownCeCandidates.length}`
+          : ""
+      }`;
+
   const skillLvs = [
     assist.min_skill_lvs[0] ?? 0,
     assist.min_skill_lvs[1] ?? 0,
@@ -362,7 +373,18 @@ export function AssistAndTeamCheckCard({
               </span>
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-slate-200">己方编队</div>
-                <span className="text-[10px] text-slate-500">首局核对</span>
+                <span
+                  className={`inline-flex items-center gap-1 text-[10px] ${
+                    effectiveCheckOwn ? "text-emerald-300" : "text-slate-500"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      effectiveCheckOwn ? "bg-emerald-400" : "bg-slate-600"
+                    }`}
+                  />
+                  {ownStatusLabel}
+                </span>
               </div>
             </div>
             <div className="inline-flex shrink-0 rounded-lg border border-slate-800 bg-slate-900 p-0.5">

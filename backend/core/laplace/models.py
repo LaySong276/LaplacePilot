@@ -170,6 +170,7 @@ class TeamMember(BaseModel):
     ce_name: str | None = None
     ce_name_cn: str | None = None
     ce_limit_break: bool = False
+    check_ce: bool = True
     is_support: bool = False
     support_type: str = "none"
     face_asset: str | None = None
@@ -192,6 +193,8 @@ class TeamCheckConfig(BaseModel):
     """Pre-battle team verification rules.
 
     In `"auto"` mode:
+    - `check_own_servants` checks non-support servants and enabled CEs on the first Team screen visit
+      (`"always"` checks every Team screen visit; `"never"` skips all own-party checks).
     - `check_mystic_code` is active only if the script actually casts a Master skill / Order Change.
     - `check_support_servant` is active only if the script uses the support servant's skills/NP/cards
       (or assist mode explicitly requires servant matching).

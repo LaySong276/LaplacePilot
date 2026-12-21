@@ -15,6 +15,8 @@ import type { UpdateCheckResult, UpdateProgress } from "../types/api";
 interface UpdateModalProps {
   open: boolean;
   info: UpdateCheckResult | null;
+  progress: UpdateProgress | null;
+  onProgressChange: (next: UpdateProgress | null) => void;
   onClose: () => void;
 }
 
@@ -24,54 +26,42 @@ function formatBytes(bytes: number): string {
   return `${Math.round(bytes / 1024)} KB`;
 }
 
-export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
-  const [progress, setProgress] = useState<UpdateProgress | null>(null);
+export function UpdateModal({
+  open,
+  info,
+  progress,
+  onProgressChange,
+  onClose,
+}: UpdateModalProps) {
   const [starting, setStarting] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
-  const isBusy =
-    starting ||
+  const isActiveTransfer =
     progress?.state === "downloading" ||
     progress?.state === "verifying" ||
-    progress?.state === "extracting" ||
-    progress?.state === "restarting";
+    progress?.state === "extracting";
+
+  const isBackgroundDownloading = Boolean(isActiveTransfer && !progress?.auto_install);
+
+  const isInstalling = Boolean(
+    starting ||
+      progress?.state === "restarting" ||
+      (isActiveTransfer && progress?.auto_install),
+  );
+
+  const isDownloaded = Boolean(
+    info &&
+      progress?.state === "downloaded" &&
+      progress.latest_version === info.latest_version,
+  );
+
+  const isManualReady = progress?.state === "ready_manual";
 
   useEffect(() => {
     if (!open) {
       setErrMsg(null);
-      return;
     }
   }, [open]);
-
-  useEffect(() => {
-    if (!open || !progress) return;
-    if (
-      progress.state !== "downloading" &&
-      progress.state !== "verifying" &&
-      progress.state !== "extracting"
-    ) {
-      return;
-    }
-    const timer = window.setInterval(() => {
-      void api
-        .getUpdateProgress()
-        .then(setProgress)
-        .catch(() => {
-          // If the backend already exited for self-replace restart, show restarting state
-          setProgress((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  state: "restarting",
-                  percent: 100,
-                  message: "正在替换程序文件并重启 LaplacePilot...",
-                }
-              : prev,
-          );
-        });
-    }, 350);
-    return () => window.clearInterval(timer);
-  }, [open, progress]);
 
   if (!open || !info) return null;
 
@@ -84,7 +74,7 @@ export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
         download_url: info.download_url,
         latest_version: info.latest_version,
       });
-      setProgress(next);
+      onProgressChange(next);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -92,11 +82,24 @@ export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
     }
   };
 
+  const primaryButtonLabel =
+    progress?.state === "restarting"
+      ? "正在重启..."
+      : isInstalling
+        ? "更新中..."
+        : isDownloaded
+          ? "立即安装并重启"
+          : isBackgroundDownloading
+            ? "下载完成后立即重启更新"
+            : progress?.state === "error"
+              ? "重试下载并重启更新"
+              : "立即下载并重启更新";
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
       onClick={() => {
-        if (!isBusy) onClose();
+        if (!isInstalling) onClose();
       }}
     >
       <div
@@ -126,7 +129,7 @@ export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
             </div>
           </div>
 
-          {!isBusy && (
+          {!isInstalling && (
             <button
               type="button"
               onClick={onClose}
@@ -151,21 +154,23 @@ export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
             目录（已保存剧本、缓存与设置均不会丢失），更新完成后自动重启。
           </div>
 
-          {/* Live Download / Extract / Restart Progress */}
+          {/* Live Download / Extract / Downloaded / Restart Progress */}
           {progress && progress.state !== "idle" && (
             <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/75 p-3">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="flex items-center gap-1.5 font-medium text-slate-200">
                   {progress.state === "error" ? (
-                    <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
-                  ) : progress.state === "ready_manual" || progress.state === "restarting" ? (
-                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                  ) : progress.state === "downloaded" ||
+                    progress.state === "ready_manual" ||
+                    progress.state === "restarting" ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                   ) : (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
                   )}
-                  {progress.message}
+                  <span>{progress.message}</span>
                 </span>
-                <span className="font-mono text-[11px] text-sky-300">
+                <span className="shrink-0 font-mono text-[11px] text-sky-300">
                   {Math.round(progress.percent)}%
                 </span>
               </div>
@@ -174,7 +179,9 @@ export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
                   className={`h-full rounded-full transition-all duration-300 ${
                     progress.state === "error"
                       ? "bg-rose-500"
-                      : progress.state === "restarting" || progress.state === "ready_manual"
+                      : progress.state === "downloaded" ||
+                          progress.state === "restarting" ||
+                          progress.state === "ready_manual"
                         ? "bg-emerald-500"
                         : "bg-gradient-to-r from-sky-500 to-cyan-400"
                   }`}
@@ -214,33 +221,35 @@ export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
           )}
 
           <div className="flex items-center gap-2">
-            {!isBusy && (
+            {!isInstalling && (
               <button
                 type="button"
                 onClick={onClose}
                 className="rounded-xl border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs text-slate-200 transition hover:bg-slate-700"
               >
-                {progress?.state === "ready_manual" ? "关闭" : "稍后提醒"}
+                {isManualReady
+                  ? "关闭"
+                  : isBackgroundDownloading
+                    ? "后台继续下载"
+                    : "稍后更新"}
               </button>
             )}
 
-            {info.has_update && info.download_url && progress?.state !== "ready_manual" && (
+            {info.has_update && info.download_url && !isManualReady && (
               <button
                 type="button"
-                disabled={isBusy}
+                disabled={isInstalling}
                 onClick={() => void handleStartAutoUpdate()}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white shadow-md shadow-emerald-500/20 transition hover:bg-emerald-500 disabled:opacity-50"
               >
-                {isBusy ? (
+                {isInstalling ? (
                   <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : isDownloaded ? (
+                  <ArrowUpCircle className="h-3.5 w-3.5" />
                 ) : (
                   <Download className="h-3.5 w-3.5" />
                 )}
-                {progress?.state === "restarting"
-                  ? "正在重启..."
-                  : isBusy
-                    ? "更新中..."
-                    : "立即下载并重启更新"}
+                {primaryButtonLabel}
               </button>
             )}
           </div>

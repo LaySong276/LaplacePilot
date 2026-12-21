@@ -41,6 +41,7 @@ export interface TeamMember {
   ce_name: string | null;
   ce_name_cn: string | null;
   ce_limit_break: boolean;
+  check_ce?: boolean;
   is_support: boolean;
   support_type: string;
   face_asset: string | null;
@@ -190,6 +191,8 @@ export interface PersistedSettings {
   stop_on_full_bond: boolean;
   on_card_miss: CardMissPolicy;
   tutorial_seen?: boolean;
+  auto_check_update: boolean;
+  auto_download_update: boolean;
 }
 
 export interface CachedEntityRow {
@@ -287,7 +290,15 @@ export interface UpdateCheckResult {
 }
 
 export interface UpdateProgress {
-  state: "idle" | "downloading" | "verifying" | "extracting" | "restarting" | "ready_manual" | "error";
+  state:
+    | "idle"
+    | "downloading"
+    | "verifying"
+    | "extracting"
+    | "downloaded"
+    | "restarting"
+    | "ready_manual"
+    | "error";
   latest_version: string | null;
   downloaded_bytes: number;
   total_bytes: number;
@@ -295,6 +306,12 @@ export interface UpdateProgress {
   message: string;
   error: string | null;
   download_path: string | null;
+  auto_install?: boolean;
+}
+
+export interface UpdateStatusResponse {
+  check: UpdateCheckResult | null;
+  progress: UpdateProgress;
 }
 
 

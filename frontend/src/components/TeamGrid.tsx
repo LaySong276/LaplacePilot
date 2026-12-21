@@ -1,15 +1,32 @@
 import { useRef } from "react";
-import { ChevronLeft, ChevronRight, Crown, Shield, Sparkles, UserCheck } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Crown,
+  Shield,
+  ShieldCheck,
+  ShieldOff,
+  Sparkles,
+  UserCheck,
+} from "lucide-react";
 import { ClassIcon, MysticCodePortrait } from "./GameIcons";
-import type { MysticCodePlan, TeamMember } from "../types/api";
+import type { CheckPolicy, MysticCodePlan, TeamMember } from "../types/api";
 
 interface TeamGridProps {
   team: TeamMember[];
   mysticCode: MysticCodePlan | null;
+  checkOwnPolicy?: CheckPolicy;
   onToggleSupport: (slot: number | null) => void;
+  onToggleCheckCe?: (slot: number, enabled: boolean) => void;
 }
 
-export function TeamGrid({ team, mysticCode, onToggleSupport }: TeamGridProps) {
+export function TeamGrid({
+  team,
+  mysticCode,
+  checkOwnPolicy = "auto",
+  onToggleSupport,
+  onToggleCheckCe,
+}: TeamGridProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const slots = [0, 1, 2, 3, 4, 5].map((idx) => team.find((m) => m.slot === idx) ?? null);
 
@@ -172,7 +189,7 @@ export function TeamGrid({ team, mysticCode, onToggleSupport }: TeamGridProps) {
               </div>
 
               {/* Craft Essence Bar */}
-              <div className="mt-3 flex items-center gap-2 rounded-xl border border-slate-800/90 bg-slate-950/65 px-2.5 py-1.5">
+              <div className="mt-3 flex items-center gap-1.5 rounded-xl border border-slate-800/90 bg-slate-950/65 px-2.5 py-1.5">
                 {member.ce_asset ? (
                   <img
                     src={member.ce_asset}
@@ -197,6 +214,57 @@ export function TeamGrid({ team, mysticCode, onToggleSupport }: TeamGridProps) {
                     <Sparkles className="h-3 w-3" /> 满
                   </span>
                 )}
+                {!member.is_support &&
+                  (() => {
+                    const hasCe = member.ce_id != null;
+                    const checkCe = member.check_ce ?? true;
+                    const ownCheckSkipped = checkOwnPolicy === "never";
+
+                    if (!hasCe) {
+                      return (
+                        <button
+                          type="button"
+                          disabled
+                          className="inline-flex shrink-0 cursor-not-allowed items-center gap-0.5 rounded-md border border-slate-800/80 bg-slate-900/50 px-1.5 py-0.5 text-[10px] font-medium text-slate-500"
+                          title="剧本未指定礼装，进本时视为不限礼装，不会拦截"
+                        >
+                          <ShieldOff className="h-3 w-3" /> 不限
+                        </button>
+                      );
+                    }
+
+                    return (
+                      <button
+                        type="button"
+                        aria-pressed={checkCe}
+                        onClick={() => onToggleCheckCe?.(member.slot, !checkCe)}
+                        className={`inline-flex shrink-0 items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                          checkCe
+                            ? ownCheckSkipped
+                              ? "border-slate-700/80 bg-slate-800/70 text-slate-400 hover:border-slate-600 hover:text-slate-200"
+                              : "border-emerald-400/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                            : "border-slate-800 bg-slate-900/80 text-slate-500 hover:border-slate-700 hover:text-slate-300"
+                        }`}
+                        title={
+                          checkCe
+                            ? ownCheckSkipped
+                              ? "该礼装进本校验已开启，但「进本校验 → 己方编队」当前设为跳过（点击关闭）"
+                              : "进本前校验该角色礼装是否匹配（点击关闭）"
+                            : "已关闭：进本前不校验该角色礼装（点击开启）"
+                        }
+                      >
+                        {checkCe ? (
+                          <>
+                            <ShieldCheck className="h-3 w-3" /> 校验
+                          </>
+                        ) : (
+                          <>
+                            <ShieldOff className="h-3 w-3" /> 跳过
+                          </>
+                        )}
+                      </button>
+                    );
+                  })()}
               </div>
             </div>
           );

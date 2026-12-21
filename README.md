@@ -34,6 +34,8 @@ npm --prefix frontend run build
 .\.venv\Scripts\python scripts/build_standalone.py
 ```
 
+更多项目规范、本地校验与 GitHub 两阶段发布流程，参见 [AGENTS.md](./AGENTS.md) 与 [docs/RELEASE.md](./docs/RELEASE.md)。
+
 ## 致谢
 
 - [Chaldea / Laplace](https://chaldea.center/) 提供的战斗模拟与分享编码格式

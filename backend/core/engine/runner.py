@@ -463,22 +463,30 @@ class BattleRunner:
         self._sleep(0.55)
 
     def _handle_team(self, frame: np.ndarray, plan: BattlePlan) -> bool:
-        if not self._team_checked_once:
-            tc = plan.team_check
-            check_mc = tc.check_mystic_code == "always" or (
-                tc.check_mystic_code == "auto" and tc.script_uses_master_skill
+        tc = plan.team_check
+        first_visit = not self._team_checked_once
+        check_mc = tc.check_mystic_code == "always" or (
+            first_visit and tc.check_mystic_code == "auto" and tc.script_uses_master_skill
+        )
+        check_sup = tc.check_support_servant == "always" or (
+            first_visit
+            and tc.check_support_servant == "auto"
+            and (
+                tc.script_uses_support_skill
+                or tc.script_uses_support_np
+                or tc.script_uses_support_cards
             )
-            check_sup = tc.check_support_servant == "always" or (
-                tc.check_support_servant == "auto"
-                and (
-                    tc.script_uses_support_skill
-                    or tc.script_uses_support_np
-                    or tc.script_uses_support_cards
-                )
-            )
+        )
+        check_own = tc.check_own_servants == "always" or (
+            first_visit and tc.check_own_servants == "auto"
+        )
+
+        if first_visit or check_mc or check_sup or check_own:
             self._emit(
                 "log",
-                f"编队确认（御主校验:{'开' if check_mc else '跳过'} / 助战校验:{'开' if check_sup else '跳过'}）",
+                f"编队确认（御主校验:{'开' if check_mc else '跳过'} / "
+                f"助战校验:{'开' if check_sup else '跳过'} / "
+                f"己方编队:{'开' if check_own else '跳过'}）",
             )
 
             if check_mc and plan.mystic_code is not None:
@@ -598,6 +606,157 @@ class BattleRunner:
                     )
                     return True
                 self._emit("log", f"助战从者校验通过：{sup_name}（匹配度 {sup_score:.2f}）")
+
+            if check_own:
+                own_members = sorted(
+                    (m for m in plan.team if not m.is_support and 0 <= m.slot < 6),
+                    key=lambda m: m.slot,
+                )
+                checked_svt_count = 0
+                checked_ce_count = 0
+                for member in own_members:
+                    need_svt = self.vision.has_team_servant_templates(member.svt_id)
+                    need_ce = bool(
+                        member.check_ce
+                        and member.ce_id is not None
+                        and self.vision.has_team_ce_templates(member.ce_id)
+                    )
+                    if not need_svt and not need_ce:
+                        continue
+
+                    slot_label = (
+                        f"前排 {member.slot + 1} 号位"
+                        if member.slot < 3
+                        else f"后排 {member.slot + 1} 号位"
+                    )
+                    svt_name = member.name_cn or member.name or f"ID {member.svt_id}"
+
+                    if need_svt:
+                        logged_wait = False
+                        load_deadline = time.monotonic() + 4.5
+                        while (
+                            not self._stop_event.is_set()
+                            and not self.vision.is_team_slot_loaded(frame, member.slot)
+                            and time.monotonic() < load_deadline
+                        ):
+                            if not logged_wait:
+                                self._emit(
+                                    "log",
+                                    f"编队界面 {slot_label} 立绘加载中，等待渲染完成后再校验...",
+                                )
+                                logged_wait = True
+                            self._sleep(0.4)
+                            frame = self.device.capture()
+
+                        svt_ok, svt_score = self.vision.verify_team_servant(
+                            frame, member.slot, member.svt_id
+                        )
+                        if not svt_ok:
+                            for _ in range(3):
+                                if self._stop_event.is_set():
+                                    return True
+                                self._sleep(0.45)
+                                frame = self.device.capture()
+                                svt_ok, svt_score = self.vision.verify_team_servant(
+                                    frame, member.slot, member.svt_id
+                                )
+                                if svt_ok:
+                                    break
+
+                        if not svt_ok:
+                            title = "己方编队从者与剧本不匹配，已自动停机"
+                            detail = (
+                                f"剧本要求 {slot_label} 为「{svt_name}」，"
+                                f"但当前编队界面识别匹配度仅 {svt_score:.2f}。\n"
+                                "已在开战前安全拦截（未消耗体力），请检查编队后再开始刷本，"
+                                "或在主控台将「己方编队校验」切换为「跳过」。"
+                            )
+                            self._alert_triggered = True
+                            self._stop_event.set()
+                            self._update_status(
+                                state="paused_alert",
+                                last_message=title,
+                                last_error=(
+                                    f"己方从者不匹配（{slot_label} 需要 {svt_name}，"
+                                    f"匹配度 {svt_score:.2f}）"
+                                ),
+                                alert_title=title,
+                                alert_detail=detail,
+                            )
+                            self._emit(
+                                "alert",
+                                title,
+                                extra={
+                                    "title": title,
+                                    "detail": detail,
+                                    "reason": "own_servant_mismatch",
+                                    "slot": member.slot,
+                                    "expected_svt_id": member.svt_id,
+                                    "score": svt_score,
+                                },
+                            )
+                            return True
+                        checked_svt_count += 1
+
+                    if need_ce and member.ce_id is not None:
+                        ce_ok, ce_score = self.vision.verify_team_ce(
+                            frame, member.slot, member.ce_id
+                        )
+                        if not ce_ok:
+                            for _ in range(3):
+                                if self._stop_event.is_set():
+                                    return True
+                                self._sleep(0.45)
+                                frame = self.device.capture()
+                                ce_ok, ce_score = self.vision.verify_team_ce(
+                                    frame, member.slot, member.ce_id
+                                )
+                                if ce_ok:
+                                    break
+
+                        if not ce_ok:
+                            ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
+                            title = "己方编队礼装与剧本不匹配，已自动停机"
+                            detail = (
+                                f"剧本要求 {slot_label}「{svt_name}」携带礼装「{ce_name}」，"
+                                f"但当前编队界面识别匹配度仅 {ce_score:.2f}。\n"
+                                "已在开战前安全拦截（未消耗体力），请更换对应礼装后再开始刷本，"
+                                "或在该角色礼装栏右侧关闭校验开关（也可将「己方编队校验」切换为「跳过」）。"
+                            )
+                            self._alert_triggered = True
+                            self._stop_event.set()
+                            self._update_status(
+                                state="paused_alert",
+                                last_message=title,
+                                last_error=(
+                                    f"己方礼装不匹配（{slot_label} {svt_name} 需要 {ce_name}，"
+                                    f"匹配度 {ce_score:.2f}）"
+                                ),
+                                alert_title=title,
+                                alert_detail=detail,
+                            )
+                            self._emit(
+                                "alert",
+                                title,
+                                extra={
+                                    "title": title,
+                                    "detail": detail,
+                                    "reason": "own_ce_mismatch",
+                                    "slot": member.slot,
+                                    "expected_svt_id": member.svt_id,
+                                    "expected_ce_id": member.ce_id,
+                                    "score": ce_score,
+                                },
+                            )
+                            return True
+                        checked_ce_count += 1
+
+                if checked_svt_count > 0 or checked_ce_count > 0:
+                    self._emit(
+                        "log",
+                        f"己方编队校验通过（已核对 {checked_svt_count} 名从者 / "
+                        f"{checked_ce_count} 张礼装）",
+                    )
 
             self._team_checked_once = True
 

@@ -1,6 +1,5 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ArrowUpCircle,
   Database,
   HelpCircle,
   LayoutDashboard,
@@ -23,6 +22,7 @@ import type {
   PersistedSettings,
   PlanSummary,
   UpdateCheckResult,
+  UpdateProgress,
 } from "./types/api";
 
 type NavKey = "dashboard" | "workbench" | "devices" | "cache";
@@ -60,14 +60,50 @@ export default function App() {
     stop_on_full_bond: true,
     on_card_miss: "max_damage",
     tutorial_seen: true,
+    auto_check_update: true,
+    auto_download_update: true,
   });
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [tourOpen, setTourOpen] = useState(false);
   const [appVersion, setAppVersion] = useState("0.1.0");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateNotice, setUpdateNotice] = useState<string | null>(null);
+  const autoCheckedRef = useRef(false);
+  const autoDownloadRequestedVersionRef = useRef<string | null>(null);
+
+  const startBackgroundDownloadIfNeeded = useCallback(
+    (res: UpdateCheckResult, currentProg: UpdateProgress | null) => {
+      if (!res.has_update || !res.download_url) return;
+      if (autoDownloadRequestedVersionRef.current === res.latest_version) return;
+      if (
+        currentProg &&
+        currentProg.latest_version === res.latest_version &&
+        (currentProg.state === "downloading" ||
+          currentProg.state === "verifying" ||
+          currentProg.state === "extracting" ||
+          currentProg.state === "downloaded" ||
+          currentProg.state === "restarting")
+      ) {
+        autoDownloadRequestedVersionRef.current = res.latest_version;
+        return;
+      }
+      autoDownloadRequestedVersionRef.current = res.latest_version;
+      void api
+        .downloadUpdate({
+          download_url: res.download_url,
+          latest_version: res.latest_version,
+        })
+        .then(setUpdateProgress)
+        .catch(() => {
+          autoDownloadRequestedVersionRef.current = null;
+        });
+    },
+    [],
+  );
 
   const refreshPlans = async () => {
     try {
@@ -87,29 +123,28 @@ export default function App() {
       .getHealth()
       .then((h) => setAppVersion(h.version))
       .catch(() => undefined);
-    void api
-      .getSettings()
-      .then((loaded) => {
+    void Promise.all([
+      api.getSettings().catch(() => null),
+      api.getUpdateStatus().catch(() => null),
+    ]).then(([loaded, cachedUpdate]) => {
+      if (cachedUpdate) {
+        if (cachedUpdate.check) {
+          setUpdateInfo(cachedUpdate.check);
+          autoCheckedRef.current = true;
+        }
+        if (cachedUpdate.progress && cachedUpdate.progress.state !== "idle") {
+          setUpdateProgress(cachedUpdate.progress);
+        }
+      }
+      if (loaded) {
         setSettings(loaded);
         if (!loaded.tutorial_seen) {
           setNav("dashboard");
           setTourOpen(true);
-        } else {
-          // Silent background update check on startup when not in first-time tour
-          window.setTimeout(() => {
-            void api
-              .checkUpdate()
-              .then((res) => {
-                setUpdateInfo(res);
-                if (res.has_update) {
-                  setUpdateOpen(true);
-                }
-              })
-              .catch(() => undefined);
-          }, 1800);
         }
-      })
-      .catch(() => undefined);
+      }
+      setSettingsLoaded(true);
+    });
     void api
       .getDeviceStatus()
       .then(setDeviceStatus)
@@ -117,14 +152,95 @@ export default function App() {
     void refreshPlans();
   }, []);
 
+  // Silent background update check on startup (or when enabled in settings)
+  useEffect(() => {
+    if (!settingsLoaded || !settings.auto_check_update || autoCheckedRef.current) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      autoCheckedRef.current = true;
+      void api
+        .checkUpdate()
+        .then((res) => {
+          if (cancelled) return;
+          setUpdateInfo(res);
+        })
+        .catch(() => undefined);
+    }, 1200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [settingsLoaded, settings.auto_check_update]);
+
+  // If update is already known and user enables background download, start downloading silently
+  useEffect(() => {
+    if (
+      settingsLoaded &&
+      settings.auto_check_update &&
+      settings.auto_download_update &&
+      updateInfo?.has_update &&
+      (!updateProgress || updateProgress.state === "idle")
+    ) {
+      startBackgroundDownloadIfNeeded(updateInfo, updateProgress);
+    }
+  }, [
+    settingsLoaded,
+    settings.auto_check_update,
+    settings.auto_download_update,
+    updateInfo,
+    updateProgress,
+    startBackgroundDownloadIfNeeded,
+  ]);
+
+  // Poll updater progress while downloading / verifying / extracting
+  useEffect(() => {
+    if (!updateProgress) return;
+    if (
+      updateProgress.state !== "downloading" &&
+      updateProgress.state !== "verifying" &&
+      updateProgress.state !== "extracting"
+    ) {
+      return;
+    }
+    const intervalMs = updateOpen ? 350 : 900;
+    const timer = window.setInterval(() => {
+      void api
+        .getUpdateProgress()
+        .then(setUpdateProgress)
+        .catch(() => {
+          setUpdateProgress((prev) =>
+            prev && prev.auto_install
+              ? {
+                  ...prev,
+                  state: "restarting",
+                  percent: 100,
+                  message: "正在替换程序文件并重启 LaplacePilot...",
+                }
+              : prev,
+          );
+        });
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [updateProgress, updateOpen]);
+
   const handleManualCheckUpdate = async () => {
+    if (updateInfo?.has_update) {
+      setUpdateOpen(true);
+      return;
+    }
     setCheckingUpdate(true);
     setUpdateNotice(null);
     try {
       const res = await api.checkUpdate();
       setUpdateInfo(res);
+      autoCheckedRef.current = true;
       if (res.has_update) {
         setUpdateOpen(true);
+        if (settings.auto_download_update) {
+          startBackgroundDownloadIfNeeded(res, updateProgress);
+        }
       } else {
         setUpdateNotice(res.message || `已是最新 v${res.current_version}`);
         window.setTimeout(() => setUpdateNotice(null), 3500);
@@ -219,28 +335,74 @@ export default function App() {
               <span>已存剧本</span>
               <span className="font-mono text-slate-300">{plans.length} 套</span>
             </div>
-            <div className="mt-2 flex items-center justify-between border-t border-slate-800/80 pt-2">
+            <div className="mt-2 flex items-center justify-between gap-1 border-t border-slate-800/80 pt-2">
               <span className="font-mono text-[10px] text-slate-500">v{appVersion}</span>
               <button
                 type="button"
                 disabled={checkingUpdate}
                 onClick={() => void handleManualCheckUpdate()}
-                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${
+                title={
                   updateInfo?.has_update
-                    ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40 hover:bg-emerald-500/30"
+                    ? `发现新版本 v${updateInfo.latest_version}${
+                        updateProgress?.state === "downloaded"
+                          ? "（已在后台下载就绪，点击安装）"
+                          : updateProgress?.state === "downloading" ||
+                              updateProgress?.state === "verifying" ||
+                              updateProgress?.state === "extracting"
+                            ? `（后台下载中 ${Math.round(updateProgress.percent)}%）`
+                            : "（点击查看更新详情）"
+                      }`
+                    : "检查 GitHub 最新版本"
+                }
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${
+                  updateInfo?.has_update
+                    ? "bg-gradient-to-r from-emerald-500/30 to-sky-500/30 font-semibold text-emerald-200 ring-1 ring-emerald-400/75 shadow-sm shadow-emerald-500/30 hover:from-emerald-500/40 hover:to-sky-500/40"
                     : "text-slate-400 hover:bg-slate-800 hover:text-sky-200"
                 }`}
               >
                 {checkingUpdate ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
                 ) : updateInfo?.has_update ? (
-                  <ArrowUpCircle className="h-3 w-3" />
+                  <span className="relative flex h-2 w-2 items-center justify-center">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                    <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-300" />
+                  </span>
                 ) : (
                   <RefreshCw className="h-3 w-3" />
                 )}
-                {updateInfo?.has_update ? `v${updateInfo.latest_version}` : "检查更新"}
+                {updateInfo?.has_update ? "发现新版本" : "检查更新"}
               </button>
             </div>
+            {updateInfo?.has_update &&
+              updateProgress &&
+              (updateProgress.state === "downloading" ||
+                updateProgress.state === "verifying" ||
+                updateProgress.state === "extracting") && (
+                <div className="mt-1.5 space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-sky-300">
+                    <span className="truncate">
+                      {updateProgress.state === "downloading" ? "后台下载中" : "正在校验解压"}
+                    </span>
+                    <span className="font-mono">{Math.round(updateProgress.percent)}%</span>
+                  </div>
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-sky-400 transition-all duration-300"
+                      style={{ width: `${Math.min(100, Math.max(6, updateProgress.percent))}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+            {updateInfo?.has_update && updateProgress?.state === "downloaded" && (
+              <button
+                type="button"
+                onClick={() => setUpdateOpen(true)}
+                className="mt-1.5 block w-full truncate text-left text-[10px] text-emerald-300 hover:underline"
+                title={`v${updateInfo.latest_version} 已在后台下载就绪，点击安装并重启`}
+              >
+                v{updateInfo.latest_version} 已下载就绪
+              </button>
+            )}
             {updateNotice && (
               <div className="mt-1.5 truncate text-[10px] text-sky-300" title={updateNotice}>
                 {updateNotice}
@@ -282,7 +444,13 @@ export default function App() {
           />
         )}
         {nav === "cache" && (
-          <CacheSettingsPage settings={settings} onSettingsSaved={setSettings} />
+          <CacheSettingsPage
+            settings={settings}
+            onSettingsSaved={setSettings}
+            updateInfo={updateInfo}
+            updateProgress={updateProgress}
+            onOpenUpdateModal={() => setUpdateOpen(true)}
+          />
         )}
       </main>
 
@@ -295,6 +463,8 @@ export default function App() {
       <UpdateModal
         open={updateOpen}
         info={updateInfo}
+        progress={updateProgress}
+        onProgressChange={setUpdateProgress}
         onClose={() => setUpdateOpen(false)}
       />
     </div>

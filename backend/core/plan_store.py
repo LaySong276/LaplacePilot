@@ -31,6 +31,8 @@ class PersistedSettings(BaseModel):
     stop_on_full_bond: bool = True
     on_card_miss: CardMissPolicy = "max_damage"
     tutorial_seen: bool = False
+    auto_check_update: bool = True
+    auto_download_update: bool = True
 
 
 class PlanSummary(BaseModel):

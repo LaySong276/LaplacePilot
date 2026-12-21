@@ -282,9 +282,21 @@ export function DashboardPage({
 
   const handleToggleSupport = async (slot: number | null) => {
     if (!activePlan?.plan_id) return;
+    if (planDirty) {
+      await api.savePlan(activePlan.plan_id, activePlan);
+    }
     const updated = await api.setPlanSupport(activePlan.plan_id, slot, null);
     onSelectPlan(updated);
     setPlanDirty(false);
+  };
+
+  const handleToggleCheckCe = (slot: number, enabled: boolean) => {
+    if (!activePlan) return;
+    onSelectPlan({
+      ...activePlan,
+      team: activePlan.team.map((m) => (m.slot === slot ? { ...m, check_ce: enabled } : m)),
+    });
+    setPlanDirty(true);
   };
 
   const handleChangeAssist = (next: AssistFilter) => {
@@ -528,7 +540,9 @@ export function DashboardPage({
               <TeamGrid
                 team={activePlan.team}
                 mysticCode={activePlan.mystic_code}
+                checkOwnPolicy={activePlan.team_check.check_own_servants}
                 onToggleSupport={(slot) => void handleToggleSupport(slot)}
+                onToggleCheckCe={handleToggleCheckCe}
               />
 
               {/* Assist Filter + Pre-battle Team Check Rules */}

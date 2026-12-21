@@ -1,23 +1,44 @@
 import { useEffect, useState } from "react";
-import { Check, Database, Globe, RefreshCw, Save, Trash2 } from "lucide-react";
+import { ArrowUpCircle, Check, Database, Globe, RefreshCw, Save, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
-import type { CachedEntityRow, PersistedSettings, ServerRegion } from "../types/api";
+import { ToggleSwitch } from "../components/GameIcons";
+import type {
+  CachedEntityRow,
+  PersistedSettings,
+  ServerRegion,
+  UpdateCheckResult,
+  UpdateProgress,
+} from "../types/api";
 
 interface CacheSettingsPageProps {
   settings: PersistedSettings;
   onSettingsSaved: (next: PersistedSettings) => void;
+  updateInfo?: UpdateCheckResult | null;
+  updateProgress?: UpdateProgress | null;
+  onOpenUpdateModal?: () => void;
 }
 
-export function CacheSettingsPage({ settings, onSettingsSaved }: CacheSettingsPageProps) {
+export function CacheSettingsPage({
+  settings,
+  onSettingsSaved,
+  updateInfo,
+  updateProgress,
+  onOpenUpdateModal,
+}: CacheSettingsPageProps) {
   const [form, setForm] = useState<PersistedSettings>(settings);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [updateSavedNotice, setUpdateSavedNotice] = useState(false);
   const [entities, setEntities] = useState<CachedEntityRow[]>([]);
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [aliasDraft, setAliasDraft] = useState("");
 
   useEffect(() => {
-    setForm(settings);
-  }, [settings]);
+    setForm((prev) => ({
+      ...prev,
+      server: settings.server,
+      proxy: settings.proxy,
+    }));
+  }, [settings.server, settings.proxy]);
 
   const loadCache = async () => {
     try {
@@ -34,12 +55,26 @@ export function CacheSettingsPage({ settings, onSettingsSaved }: CacheSettingsPa
 
   const handleSaveSettings = async () => {
     const saved = await api.updateSettings({
-      ...form,
+      ...settings,
+      server: form.server,
       proxy: form.proxy?.trim() ? form.proxy.trim() : null,
     });
     onSettingsSaved(saved);
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2000);
+  };
+
+  const handleToggleUpdateSetting = async (
+    patch: Partial<Pick<PersistedSettings, "auto_check_update" | "auto_download_update">>,
+  ) => {
+    const saved = await api.updateSettings({
+      ...settings,
+      ...patch,
+    });
+    onSettingsSaved(saved);
+    setForm((prev) => ({ ...prev, ...patch }));
+    setUpdateSavedNotice(true);
+    setTimeout(() => setUpdateSavedNotice(false), 2000);
   };
 
   const handleSaveAlias = async (row: CachedEntityRow) => {
@@ -99,6 +134,94 @@ export function CacheSettingsPage({ settings, onSettingsSaved }: CacheSettingsPa
             <span className="inline-flex items-center gap-1 text-xs text-emerald-300">
               <Check className="h-3.5 w-3.5" /> 已保存
             </span>
+          )}
+        </div>
+      </section>
+
+      {/* Auto-Update Settings */}
+      <section className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+            <ArrowUpCircle className="h-4 w-4 text-emerald-400" />
+            <span>软件自动更新设置</span>
+          </div>
+          {updateSavedNotice && (
+            <span className="inline-flex items-center gap-1 text-xs text-emerald-300">
+              <Check className="h-3.5 w-3.5" /> 已保存
+            </span>
+          )}
+        </div>
+
+        <div className="mt-4 space-y-3">
+          <div className="flex items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-100">
+                启动时自动在后台检查更新
+              </div>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                开启后，启动软件会自动在后台检测 GitHub 新版本；若发现更新，不弹窗打断操作，而是将左下角【检查更新】替换为高亮的【发现新版本】按钮。
+              </p>
+            </div>
+            <ToggleSwitch
+              checked={settings.auto_check_update}
+              onChange={(checked) =>
+                void handleToggleUpdateSetting({ auto_check_update: checked })
+              }
+            />
+          </div>
+
+          <div
+            className={`flex items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3 transition ${
+              settings.auto_check_update ? "" : "opacity-55"
+            }`}
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
+                <span>发现新版本时默认在后台下载更新包</span>
+                {!settings.auto_check_update && (
+                  <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-normal text-slate-400">
+                    需先开启自动检查更新
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                检测到新版本后自动在后台静默下载并校验更新包（不会自动重启或影响当前刷本），点击左下角【发现新版本】即可立即安装并重启。
+              </p>
+            </div>
+            <ToggleSwitch
+              checked={settings.auto_download_update}
+              disabled={!settings.auto_check_update}
+              onChange={(checked) =>
+                void handleToggleUpdateSetting({ auto_download_update: checked })
+              }
+            />
+          </div>
+
+          {updateInfo?.has_update && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs">
+              <div className="flex items-center gap-2 text-emerald-200">
+                <ArrowUpCircle className="h-4 w-4 shrink-0 text-emerald-400" />
+                <span>
+                  已发现新版本 <strong className="font-mono">v{updateInfo.latest_version}</strong>
+                  {updateProgress?.state === "downloaded"
+                    ? "（已在后台下载完成，随时可安装）"
+                    : updateProgress?.state === "downloading" ||
+                        updateProgress?.state === "verifying" ||
+                        updateProgress?.state === "extracting"
+                      ? `（后台下载中 ${Math.round(updateProgress.percent)}%）`
+                      : ""}
+                </span>
+              </div>
+              {onOpenUpdateModal && (
+                <button
+                  type="button"
+                  onClick={onOpenUpdateModal}
+                  className="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-emerald-500"
+                >
+                  查看并安装
+                </button>
+              )}
+            </div>
           )}
         </div>
       </section>

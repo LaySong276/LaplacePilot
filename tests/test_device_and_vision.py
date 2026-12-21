@@ -237,3 +237,42 @@ def test_mystic_code_verification_and_stray_popup_close(tmp_path: Path) -> None:
     assert abs(pt[1] - (my1 + 30 + x_tpl.shape[0] // 2)) <= 3
 
 
+def test_verify_team_ce_matching_and_mismatch(tmp_path: Path) -> None:
+    import cv2
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    vision = BattleVision(mapper, atlas_cache=cache)
+
+    # Without cached equip_face, verify_team_ce returns graceful pass
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert vision.has_team_ce_templates(9408800) is False
+    ok_empty, _ = vision.verify_team_ce(blank, slot=2, ce_id=9408800)
+    assert ok_empty is True
+
+    # Seed a distinct synthetic 150x68 equip_face template in cache
+    rng = np.random.default_rng(2026)
+    ce_img = rng.integers(20, 235, size=(68, 150, 3), dtype=np.uint8)
+    ce_path = cache.asset_file_path("equip", 9408800, "equip_face", "equip_9408800")
+    cv2.imwrite(str(ce_path), ce_img)
+    cache.upsert_asset("equip", 9408800, "equip_face", "equip_9408800", "https://local/ce", ce_path)
+    assert vision.has_team_ce_templates(9408800) is True
+
+    # Render 1.65x scaled CE inside Slot 2 CE ROI (vx = 650..960, vy = 665..885)
+    frame_ok = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    scaled = cv2.resize(ce_img, (round(150 * 1.65), round(68 * 1.65)), interpolation=cv2.INTER_LINEAR)
+    sh, sw = scaled.shape[:2]
+    frame_ok[710 : 710 + sh, 675 : 675 + sw] = scaled
+
+    ok_hit, score_hit = vision.verify_team_ce(frame_ok, slot=2, ce_id=9408800)
+    assert ok_hit is True and score_hit >= 0.62
+
+    # Wrong CE in Slot 2 should fail
+    frame_bad = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    wrong_ce = rng.integers(20, 235, size=(sh, sw, 3), dtype=np.uint8)
+    frame_bad[710 : 710 + sh, 675 : 675 + sw] = wrong_ce
+
+    ok_bad, score_bad = vision.verify_team_ce(frame_bad, slot=2, ce_id=9408800)
+    assert ok_bad is False and score_bad < 0.62
+
+

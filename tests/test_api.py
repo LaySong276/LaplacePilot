@@ -70,11 +70,16 @@ def test_settings_and_plans_crud_api(tmp_path: Path) -> None:
     assert body["assist"]["check_td_lv"] is True
     assert body["assist"]["min_td_lv"] == 5
 
-    # Update plan name via PUT
+    # Update plan name & non-support check_ce flag via PUT
     body["name"] = "测试速刷剧本"
+    assert all(m["check_ce"] is True for m in body["team"])
+    for m in body["team"]:
+        if m["slot"] == 2:
+            m["check_ce"] = False
     r = client.put(f"/api/plans/{saved.plan_id}", json=body)
     assert r.status_code == 200
     assert r.json()["name"] == "测试速刷剧本"
+    assert any(m["slot"] == 2 and m["check_ce"] is False for m in r.json()["team"])
 
     # Delete plan
     r = client.delete(f"/api/plans/{saved.plan_id}")

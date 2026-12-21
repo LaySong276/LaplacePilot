@@ -358,6 +358,21 @@ class BattleVision:
         edge_mean = float(cv2.Canny(gray, 50, 150).mean())
         return sat_mean >= 18.0 and edge_mean >= 14.0
 
+    def has_team_servant_templates(self, svt_id: int) -> bool:
+        """Return True if Atlas cache contains narrow/face templates for `svt_id`."""
+        if self.atlas_cache is None:
+            return False
+        return bool(
+            self.atlas_cache.list_entity_assets("servant", svt_id, "narrow")
+            or self.atlas_cache.list_entity_assets("servant", svt_id, "faces")
+        )
+
+    def has_team_ce_templates(self, ce_id: int) -> bool:
+        """Return True if Atlas cache contains `equip_face` templates for `ce_id`."""
+        if self.atlas_cache is None:
+            return False
+        return bool(self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face"))
+
     def verify_team_servant(
         self, frame: np.ndarray, slot: int, svt_id: int
     ) -> tuple[bool, float]:
@@ -410,6 +425,49 @@ class BattleVision:
                     hit = match_template(roi, crop, threshold=0.25, scale=sc)
                     if hit is not None:
                         best_score = max(best_score, float(hit[0]))
+
+        return best_score >= 0.62, round(best_score, 3)
+
+    def verify_team_ce(
+        self, frame: np.ndarray, slot: int, ce_id: int
+    ) -> tuple[bool, float]:
+        """Verify Craft Essence thumbnail in slot 0..5 on the Team Formation screen."""
+        if self.atlas_cache is None or not (0 <= slot < 6):
+            return True, 1.0
+
+        ce_paths = self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face")
+        if not ce_paths:
+            return True, 1.0
+
+        # 6 Team Formation cards span x = 45..1875 (stride 305px); CE box sits at y = 665..885 (1080p)
+        vx1 = max(0, 40 + slot * 305)
+        vx2 = min(1920, vx1 + 310)
+        roi_rect = self.mapper.map_rect((vx1, 665, vx2, 885), "center")
+        roi_raw = crop_roi(frame, roi_rect)
+        scale = self.mapper.metrics.scale
+        if roi_raw.size == 0 or scale <= 0:
+            return True, 1.0
+        if abs(scale - 1.0) > 1e-3:
+            roi = cv2.resize(
+                roi_raw,
+                (max(8, round(roi_raw.shape[1] / scale)), max(8, round(roi_raw.shape[0] / scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            roi = roi_raw
+
+        best_score = 0.0
+        for p in ce_paths.values():
+            tpl = load_image(p)
+            if tpl is None:
+                continue
+            h, w = tpl.shape[:2]
+            # Crop unobstructed central CE art (avoids Lv badge & bottom-right MLB star)
+            crop = tpl[int(h * 0.12) : int(h * 0.82), int(w * 0.10) : int(w * 0.78)]
+            for sc in (1.35, 1.50, 1.65, 1.80, 1.95):
+                hit = match_template(roi, crop, threshold=0.25, scale=sc)
+                if hit is not None:
+                    best_score = max(best_score, float(hit[0]))
 
         return best_score >= 0.62, round(best_score, 3)
 

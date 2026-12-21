@@ -443,9 +443,31 @@ def create_app(
                 current_version=__version__,
                 proxy=rt.proxy,
             )
+            ctx.updater.set_last_check(res)
             return res.to_dict()
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"检查更新失败：{exc}") from exc
+
+    @app.get("/api/updater/status")
+    async def updater_status() -> dict[str, Any]:
+        last = ctx.updater.last_check()
+        return {
+            "check": last.to_dict() if last is not None else None,
+            "progress": ctx.updater.progress().to_dict(),
+        }
+
+    @app.post("/api/updater/download")
+    async def updater_download(req: ApplyUpdateRequest) -> dict[str, Any]:
+        rt = ctx.runtime_settings()
+        try:
+            prog = ctx.updater.start_download(
+                req.download_url,
+                req.latest_version,
+                proxy=rt.proxy,
+            )
+            return prog.to_dict()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/updater/apply")
     async def updater_apply(req: ApplyUpdateRequest) -> dict[str, Any]:

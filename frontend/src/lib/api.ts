@@ -12,6 +12,7 @@ import type {
   ServerRegion,
   UpdateCheckResult,
   UpdateProgress,
+  UpdateStatusResponse,
 } from "../types/api";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -136,6 +137,14 @@ export const api = {
     request<{ status: string; version: string; server: ServerRegion }>("/api/health"),
 
   checkUpdate: () => request<UpdateCheckResult>("/api/updater/check"),
+
+  getUpdateStatus: () => request<UpdateStatusResponse>("/api/updater/status"),
+
+  downloadUpdate: (payload: { download_url: string; latest_version: string }) =>
+    request<UpdateProgress>("/api/updater/download", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   applyUpdate: (payload: { download_url: string; latest_version: string }) =>
     request<UpdateProgress>("/api/updater/apply", {

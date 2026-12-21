@@ -1,6 +1,6 @@
 # 现代 FGO 自动化刷本框架 — 架构设计文档与模块规范
 
-> 暂定项目代号：**LaplacePilot**（工作目录：`d:\GPTWorkspace`）  
+> 项目名称：**LaplacePilot**（工作目录：`d:\GPTWorkspace\LaplacePilot`）  
 > 目标：参考并升级 BBchannel 经实战验证的刷本闭环，以 **独立桌面现代 UI + Chaldea Laplace 链接一键导入编译 + Atlas Academy DB 按需拉取 + 通用 ADB/DroidCast（支持日服 JP / 国服 CN）** 重构一套低维护、高颜值、可扩展的新一代刷本框架。
 
 ---

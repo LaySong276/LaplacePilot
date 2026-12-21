@@ -386,5 +386,114 @@ def test_assist_class_tab_switch_and_team_loading_wait(tmp_path: Path) -> None:
     assert len(ldriver.taps) == 1
 
 
+def test_own_team_ce_check_toggle_and_policies(tmp_path: Path) -> None:
+    import cv2
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    rng = np.random.default_rng(777)
+
+    # Seed equip_face for Slot 0's CE (9408800) and Support Slot 1's CE (9407480)
+    ce_slot0 = rng.integers(20, 235, size=(68, 150, 3), dtype=np.uint8)
+    p0 = cache.asset_file_path("equip", 9408800, "equip_face", "equip_9408800")
+    cv2.imwrite(str(p0), ce_slot0)
+    cache.upsert_asset("equip", 9408800, "equip_face", "equip_9408800", "https://local/ce0", p0)
+
+    ce_sup = rng.integers(20, 235, size=(68, 150, 3), dtype=np.uint8)
+    p1 = cache.asset_file_path("equip", 9407480, "equip_face", "equip_9407480")
+    cv2.imwrite(str(p1), ce_sup)
+    cache.upsert_asset("equip", 9407480, "equip_face", "equip_9407480", "https://local/ce1", p1)
+
+    scaled_ok = cv2.resize(
+        ce_slot0, (round(150 * 1.65), round(68 * 1.65)), interpolation=cv2.INTER_LINEAR
+    )
+    sh, sw = scaled_ok.shape[:2]
+
+    f_team_bad = _make_screen_with_template(mapper, "start_task_btn", "start_task.png")
+    f_team_bad[710 : 710 + sh, 65 : 65 + sw] = rng.integers(20, 235, size=(sh, sw, 3), dtype=np.uint8)
+
+    f_team_ok = _make_screen_with_template(mapper, "start_task_btn", "start_task.png")
+    f_team_ok[710 : 710 + sh, 65 : 65 + sw] = scaled_ok
+
+    def _base_plan():
+        p = LaplaceCompiler().compile(decode_laplace_share(COMPLEX_CARD_SHARE_URL), server="JP")
+        p.team_check.check_mystic_code = "never"
+        p.team_check.check_support_servant = "never"
+        return p
+
+    # Default check_ce must be True on every member
+    plan0 = _base_plan()
+    assert all(m.check_ce is True for m in plan0.team)
+
+    # 1. check_own_servants="auto" + check_ce=True + wrong CE -> pauses with own_ce_mismatch alert
+    plan1 = _base_plan()
+    plan1.team_check.check_own_servants = "auto"
+    events1: list[dict] = []
+    d1 = _FakeDriver([f_team_bad])
+    r1 = BattleRunner(d1, cache, logs_dir=tmp_path, on_event=events1.append)
+    stopped1 = r1._handle_team(f_team_bad, plan1)
+    assert stopped1 is True
+    assert r1.status().state == "paused_alert"
+    assert len(d1.taps) == 0
+    assert any(
+        e.get("reason") == "own_ce_mismatch" and e.get("expected_ce_id") == 9408800
+        for e in events1
+    )
+
+    # 2. Turning off check_ce on Slot 0 -> skips Slot 0 CE check and clicks start_quest_btn!
+    plan2 = _base_plan()
+    plan2.team_check.check_own_servants = "auto"
+    for m in plan2.team:
+        if m.slot == 0:
+            m.check_ce = False
+    d2 = _FakeDriver([f_team_bad])
+    r2 = BattleRunner(d2, cache, logs_dir=tmp_path)
+    stopped2 = r2._handle_team(f_team_bad, plan2)
+    assert stopped2 is False
+    assert len(d2.taps) == 1
+
+    # 3. check_own_servants="never" (跳过) -> skips even when check_ce=True!
+    plan3 = _base_plan()
+    plan3.team_check.check_own_servants = "never"
+    d3 = _FakeDriver([f_team_bad])
+    r3 = BattleRunner(d3, cache, logs_dir=tmp_path)
+    stopped3 = r3._handle_team(f_team_bad, plan3)
+    assert stopped3 is False
+    assert len(d3.taps) == 1
+
+    # 4. Member with ce_id=None ("无礼装") and check_ce=True -> unrestricted, never blocks!
+    plan4 = _base_plan()
+    plan4.team_check.check_own_servants = "always"
+    for m in plan4.team:
+        if m.slot == 0:
+            m.ce_id = None
+            m.check_ce = True
+    d4 = _FakeDriver([f_team_bad])
+    r4 = BattleRunner(d4, cache, logs_dir=tmp_path)
+    stopped4 = r4._handle_team(f_team_bad, plan4)
+    assert stopped4 is False
+    assert len(d4.taps) == 1
+
+    # 5. "auto" checks first team visit only, whereas "always" checks EVERY team visit!
+    # Notice Support Slot 1's CE (9407480) is NOT drawn on f_team_ok -> confirms support slot is ignored by own check!
+    plan_auto = _base_plan()
+    plan_auto.team_check.check_own_servants = "auto"
+    d_auto = _FakeDriver([f_team_ok, f_team_bad])
+    r_auto = BattleRunner(d_auto, cache, logs_dir=tmp_path)
+    assert r_auto._handle_team(f_team_ok, plan_auto) is False  # 1st visit passes
+    assert r_auto._handle_team(f_team_bad, plan_auto) is False  # 2nd visit skipped in "auto"
+    assert len(d_auto.taps) == 2
+
+    plan_always = _base_plan()
+    plan_always.team_check.check_own_servants = "always"
+    events_always: list[dict] = []
+    d_always = _FakeDriver([f_team_ok, f_team_bad])
+    r_always = BattleRunner(d_always, cache, logs_dir=tmp_path, on_event=events_always.append)
+    assert r_always._handle_team(f_team_ok, plan_always) is False  # 1st visit passes
+    assert r_always._handle_team(f_team_bad, plan_always) is True  # 2nd visit still catches mismatch!
+    assert len(d_always.taps) == 1
+    assert any(e.get("reason") == "own_ce_mismatch" for e in events_always)
+
+
 
 

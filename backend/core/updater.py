@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -27,6 +28,7 @@ UpdaterState = Literal[
     "downloading",
     "verifying",
     "extracting",
+    "downloaded",
     "restarting",
     "ready_manual",
     "error",
@@ -99,6 +101,7 @@ class UpdateProgress:
     message: str = "就绪"
     error: str | None = None
     download_path: str | None = None
+    auto_install: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -236,19 +239,120 @@ class AppUpdater:
         self.app_dir = (app_dir or WRITABLE_ROOT).resolve()
         self._lock = threading.Lock()
         self._progress = UpdateProgress()
+        self._last_check: UpdateCheckResult | None = None
         self._thread: threading.Thread | None = None
+        self._worker_active = False
+        self._install_when_ready = False
+
+    @property
+    def _staging_dir(self) -> Path:
+        return self.app_dir / ".update_staging"
+
+    @property
+    def _ready_meta_path(self) -> Path:
+        return self._staging_dir / "ready.json"
+
+    def last_check(self) -> UpdateCheckResult | None:
+        with self._lock:
+            if self._last_check is None:
+                return None
+            return UpdateCheckResult(**asdict(self._last_check))
+
+    def set_last_check(self, result: UpdateCheckResult) -> None:
+        with self._lock:
+            self._last_check = UpdateCheckResult(**asdict(result))
 
     def progress(self) -> UpdateProgress:
         with self._lock:
             return UpdateProgress(**asdict(self._progress))
 
     def is_busy(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        with self._lock:
+            return self._worker_active or (self._thread is not None and self._thread.is_alive())
 
     def _set_progress(self, **kwargs: Any) -> None:
         with self._lock:
             for k, v in kwargs.items():
                 setattr(self._progress, k, v)
+
+    @staticmethod
+    def _normalize_version(version: str) -> str:
+        return (version or "").strip().lstrip("vV")
+
+    def _resolve_ready_payload(self, latest_version: str) -> Path | None:
+        """Return the extracted payload folder if `latest_version` is already staged on disk."""
+        meta_path = self._ready_meta_path
+        if not meta_path.is_file():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if self._normalize_version(str(meta.get("version") or "")) != self._normalize_version(
+            latest_version
+        ):
+            return None
+        raw_payload = str(meta.get("payload_dir") or "").strip()
+        if not raw_payload:
+            return None
+        payload_dir = Path(raw_payload).resolve()
+        staging_resolved = self._staging_dir.resolve()
+        if staging_resolved not in payload_dir.parents and payload_dir != staging_resolved:
+            return None
+        if not (payload_dir / "LaplacePilot.exe").is_file():
+            return None
+        return payload_dir
+
+    def start_download(
+        self,
+        download_url: str,
+        latest_version: str,
+        *,
+        proxy: str | None = None,
+    ) -> UpdateProgress:
+        """Download, verify, and stage an update package in the background without restarting."""
+        clean_ver = self._normalize_version(latest_version)
+        with self._lock:
+            if self._worker_active or self._progress.state == "restarting":
+                return UpdateProgress(**asdict(self._progress))
+
+            ready_payload = self._resolve_ready_payload(clean_ver)
+            if ready_payload is not None:
+                self._progress = UpdateProgress(
+                    state="downloaded",
+                    latest_version=clean_ver,
+                    percent=100.0,
+                    message=f"v{clean_ver} 已在后台下载完成，可随时安装并重启",
+                    error=None,
+                    download_path=str(ready_payload),
+                    auto_install=False,
+                )
+                return UpdateProgress(**asdict(self._progress))
+
+            if not download_url:
+                raise RuntimeError("该版本未提供 Windows 绿色压缩包 (.zip) 下载链接")
+
+            self._install_when_ready = False
+            self._worker_active = True
+            self._progress = UpdateProgress(
+                state="downloading",
+                latest_version=clean_ver,
+                downloaded_bytes=0,
+                total_bytes=0,
+                percent=0.0,
+                message=f"正在后台下载 v{clean_ver} 更新包...",
+                error=None,
+                download_path=None,
+                auto_install=False,
+            )
+            self._thread = threading.Thread(
+                target=self._worker,
+                args=(download_url, clean_ver, proxy),
+                name="LaplaceUpdater",
+                daemon=True,
+            )
+            self._thread.start()
+            return UpdateProgress(**asdict(self._progress))
 
     def start_apply(
         self,
@@ -257,32 +361,106 @@ class AppUpdater:
         *,
         proxy: str | None = None,
     ) -> UpdateProgress:
-        if self.is_busy():
-            return self.progress()
-        if not download_url:
-            raise RuntimeError("该版本未提供 Windows 绿色压缩包 (.zip) 下载链接")
+        """Install a pre-downloaded update immediately, or download then install & restart."""
+        clean_ver = self._normalize_version(latest_version)
+        ready_to_finalize: Path | None = None
+        with self._lock:
+            if self._progress.state == "restarting":
+                return UpdateProgress(**asdict(self._progress))
 
-        self._set_progress(
-            state="downloading",
-            latest_version=latest_version,
-            downloaded_bytes=0,
-            total_bytes=0,
-            percent=0.0,
-            message=f"正在下载 v{latest_version} 更新包...",
-            error=None,
-            download_path=None,
-        )
-        self._thread = threading.Thread(
-            target=self._worker,
-            args=(download_url, latest_version, proxy),
-            name="LaplaceUpdater",
-            daemon=True,
-        )
-        self._thread.start()
+            if self._worker_active:
+                if self._normalize_version(self._progress.latest_version or "") == clean_ver:
+                    self._install_when_ready = True
+                    self._progress.auto_install = True
+                return UpdateProgress(**asdict(self._progress))
+
+            ready_payload = self._resolve_ready_payload(clean_ver)
+            if ready_payload is not None:
+                ready_to_finalize = ready_payload
+                self._install_when_ready = True
+                self._progress.latest_version = clean_ver
+                self._progress.auto_install = True
+            else:
+                if not download_url:
+                    raise RuntimeError("该版本未提供 Windows 绿色压缩包 (.zip) 下载链接")
+                self._install_when_ready = True
+                self._worker_active = True
+                self._progress = UpdateProgress(
+                    state="downloading",
+                    latest_version=clean_ver,
+                    downloaded_bytes=0,
+                    total_bytes=0,
+                    percent=0.0,
+                    message=f"正在下载 v{clean_ver} 更新包...",
+                    error=None,
+                    download_path=None,
+                    auto_install=True,
+                )
+                self._thread = threading.Thread(
+                    target=self._worker,
+                    args=(download_url, clean_ver, proxy),
+                    name="LaplaceUpdater",
+                    daemon=True,
+                )
+                self._thread.start()
+                return UpdateProgress(**asdict(self._progress))
+
+        if ready_to_finalize is not None:
+            self._finalize_install(ready_to_finalize, self._staging_dir, clean_ver)
         return self.progress()
 
+    def _finalize_install(
+        self,
+        payload_dir: Path,
+        staging_dir: Path,
+        latest_version: str,
+    ) -> None:
+        """Launch self-replacing batch script in frozen Windows mode, or mark ready_manual."""
+        if getattr(sys, "frozen", False) and os.name == "nt":
+            bat_path = staging_dir / "apply_update.bat"
+            script = _build_windows_replace_script(
+                pid=os.getpid(),
+                payload_dir=payload_dir,
+                app_dir=self.app_dir,
+                staging_dir=staging_dir,
+            )
+            bat_path.write_text(script, encoding="utf-8")
+
+            creation_flags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+            subprocess.Popen(
+                ["cmd.exe", "/c", str(bat_path)],
+                cwd=str(staging_dir),
+                creationflags=creation_flags,
+                close_fds=True,
+            )
+            self._set_progress(
+                state="restarting",
+                latest_version=latest_version,
+                percent=100.0,
+                auto_install=True,
+                message=f"更新就绪，正在覆盖安装 v{latest_version} 并自动重启...",
+            )
+            # Delay exit briefly so frontend polling receives 'restarting' state cleanly
+            threading.Timer(0.9, self._exit_for_update).start()
+        else:
+            self._set_progress(
+                state="ready_manual",
+                latest_version=latest_version,
+                percent=100.0,
+                auto_install=True,
+                download_path=str(payload_dir),
+                message=(
+                    f"源码运行模式：v{latest_version} 已下载并校验至 .update_staging/extracted"
+                    "（独立 EXE 版会自动覆盖并重启）"
+                ),
+            )
+
     def _worker(self, download_url: str, latest_version: str, proxy: str | None) -> None:
-        staging_dir = self.app_dir / ".update_staging"
+        staging_dir = self._staging_dir
         try:
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
@@ -310,13 +488,15 @@ class AppUpdater:
                         fp.write(chunk)
                         downloaded += len(chunk)
                         pct = (downloaded / total * 100.0) if total > 0 else 0.0
-                        self._set_progress(
-                            state="downloading",
-                            downloaded_bytes=downloaded,
-                            total_bytes=total,
-                            percent=round(min(99.0, pct), 1),
-                            message=f"正在下载 v{latest_version}（{downloaded / 1048576:.1f} MB）...",
-                        )
+                        with self._lock:
+                            prefix = "正在下载" if self._install_when_ready else "正在后台下载"
+                            self._progress.state = "downloading"
+                            self._progress.downloaded_bytes = downloaded
+                            self._progress.total_bytes = total
+                            self._progress.percent = round(min(99.0, pct), 1)
+                            self._progress.message = (
+                                f"{prefix} v{latest_version}（{downloaded / 1048576:.1f} MB）..."
+                            )
 
             # Step 2: Verify archive integrity and extract to staging
             self._set_progress(
@@ -326,55 +506,50 @@ class AppUpdater:
             )
             extract_dir = staging_dir / "extracted"
             extract_dir.mkdir(parents=True, exist_ok=True)
-            self._set_progress(state="extracting", message="正在解压更新包（保留 data/ 剧本与配置）...")
+            self._set_progress(
+                state="extracting",
+                message="正在解压更新包（保留 data/ 剧本与配置）...",
+            )
             payload_dir = _safe_extract_zip(zip_path, extract_dir)
 
-            # Remove downloaded zip now that payload is extracted cleanly
+            # Record staged version metadata and remove zip archive
+            self._ready_meta_path.write_text(
+                json.dumps(
+                    {
+                        "version": latest_version,
+                        "payload_dir": str(payload_dir.resolve()),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
             zip_path.unlink(missing_ok=True)
 
-            # Step 3: Self-replace & restart when running packaged EXE
-            if getattr(sys, "frozen", False) and os.name == "nt":
-                bat_path = staging_dir / "apply_update.bat"
-                script = _build_windows_replace_script(
-                    pid=os.getpid(),
-                    payload_dir=payload_dir,
-                    app_dir=self.app_dir,
-                    staging_dir=staging_dir,
-                )
-                bat_path.write_text(script, encoding="utf-8")
+            # Step 3: Either install now or stop cleanly in `downloaded` state
+            with self._lock:
+                should_install = self._install_when_ready
+                if not should_install:
+                    self._progress.state = "downloaded"
+                    self._progress.latest_version = latest_version
+                    self._progress.percent = 100.0
+                    self._progress.download_path = str(payload_dir)
+                    self._progress.auto_install = False
+                    self._progress.message = (
+                        f"v{latest_version} 已在后台下载完成，可随时安装并重启"
+                    )
+                    self._worker_active = False
+                    return
 
-                creation_flags = (
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                    | getattr(subprocess, "DETACHED_PROCESS", 0)
-                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                )
-                subprocess.Popen(
-                    ["cmd.exe", "/c", str(bat_path)],
-                    cwd=str(staging_dir),
-                    creationflags=creation_flags,
-                    close_fds=True,
-                )
-                self._set_progress(
-                    state="restarting",
-                    percent=100.0,
-                    message=f"更新就绪，正在覆盖安装 v{latest_version} 并自动重启...",
-                )
-                # Delay exit briefly so frontend polling receives 'restarting' state cleanly
-                threading.Timer(0.9, self._exit_for_update).start()
-            else:
-                self._set_progress(
-                    state="ready_manual",
-                    percent=100.0,
-                    download_path=str(payload_dir),
-                    message=f"源码运行模式：v{latest_version} 已下载并校验至 .update_staging/extracted（独立 EXE 版会自动覆盖并重启）",
-                )
+            self._finalize_install(payload_dir, staging_dir, latest_version)
+            with self._lock:
+                self._worker_active = False
         except Exception as exc:
             logger.exception("Auto-update failed")
-            self._set_progress(
-                state="error",
-                error=str(exc),
-                message=f"更新失败：{exc}",
-            )
+            with self._lock:
+                self._progress.state = "error"
+                self._progress.error = str(exc)
+                self._progress.message = f"更新失败：{exc}"
+                self._worker_active = False
 
     @staticmethod
     def _exit_for_update() -> None:

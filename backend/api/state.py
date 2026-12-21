@@ -61,7 +61,7 @@ class AppContext:
         self.device: AdbDeviceDriver | None = None
         self.runner: BattleRunner | None = None
         self.monitor_hub = MonitorHub()
-        self.updater = AppUpdater()
+        self.updater = AppUpdater(app_dir=self.base_settings.data_dir.parent)
 
     def engine_status(self) -> EngineStatus:
         if self.runner is None:

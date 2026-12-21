@@ -110,9 +110,21 @@ export function WorkbenchPage({
 
   const handleToggleSupport = async (slot: number | null) => {
     if (!activePlan?.plan_id) return;
+    if (dirty) {
+      await api.savePlan(activePlan.plan_id, activePlan);
+    }
     const updated = await api.setPlanSupport(activePlan.plan_id, slot, null);
     onSelectPlan(updated);
     setDirty(false);
+  };
+
+  const handleToggleCheckCe = (slot: number, enabled: boolean) => {
+    if (!activePlan) return;
+    onSelectPlan({
+      ...activePlan,
+      team: activePlan.team.map((m) => (m.slot === slot ? { ...m, check_ce: enabled } : m)),
+    });
+    setDirty(true);
   };
 
   const handleChangeAssist = (next: AssistFilter) => {
@@ -353,7 +365,9 @@ export function WorkbenchPage({
             <TeamGrid
               team={activePlan.team}
               mysticCode={activePlan.mystic_code}
+              checkOwnPolicy={activePlan.team_check.check_own_servants}
               onToggleSupport={(slot) => void handleToggleSupport(slot)}
+              onToggleCheckCe={handleToggleCheckCe}
             />
 
             {/* Assist Filter + Team Check Rules */}
