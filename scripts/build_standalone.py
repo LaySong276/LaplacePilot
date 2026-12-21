@@ -85,6 +85,19 @@ def build_pyinstaller() -> None:
 
     print("[build] Running PyInstaller:", " ".join(cmd))
     subprocess.run(cmd, cwd=str(ROOT), check=True)
+
+    # Write .NET Framework app config so Python.Runtime.dll loads cleanly even with Windows MOTW
+    netfx_cfg = APP_BUNDLE_DIR / "LaplacePilot.exe.config"
+    netfx_cfg.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\r\n'
+        "<configuration>\r\n"
+        "  <runtime>\r\n"
+        '    <loadFromRemoteSources enabled="true" />\r\n'
+        "  </runtime>\r\n"
+        "</configuration>\r\n",
+        encoding="utf-8",
+    )
+    print(f"[build] Wrote .NET remote-load config: {netfx_cfg}")
     print(f"\n[build] Standalone folder ready at: {APP_BUNDLE_DIR / 'LaplacePilot.exe'}")
 
 

@@ -6,17 +6,21 @@ import argparse
 import io
 import multiprocessing
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
+from pathlib import Path
 
 import uvicorn
 
 from backend.api.app import create_app
-from backend.config import PROJECT_ROOT
+from backend.config import PROJECT_ROOT, WRITABLE_ROOT
 
 
 def _find_free_port(host: str = "127.0.0.1") -> int:
@@ -49,9 +53,88 @@ def _ensure_stdio_streams() -> None:
             stream.isatty = lambda: False  # type: ignore[method-assign]
 
 
+def _unblock_windows_motw() -> None:
+    """Remove Windows Mark-of-the-Web (:Zone.Identifier) from bundled .NET/WebView DLLs.
+
+    When a portable ZIP downloaded from GitHub is extracted by Windows Explorer, NTFS
+    propagates Zone.Identifier=3 onto DLLs, causing .NET Framework (pythonnet/clr_loader)
+    to reject loading Python.Runtime.dll. Stripping the ADS before `import webview`
+    prevents that crash without requiring admin rights or user intervention.
+    """
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return
+    scan_dirs = [
+        PROJECT_ROOT / "pythonnet",
+        PROJECT_ROOT / "clr_loader",
+        PROJECT_ROOT / "webview",
+    ]
+    for folder in scan_dirs:
+        if not folder.is_dir():
+            continue
+        for path in folder.rglob("*"):
+            if not path.is_file():
+                continue
+            ads = f"{path}:Zone.Identifier"
+            try:
+                if os.path.exists(ads):
+                    os.remove(ads)
+            except OSError:
+                pass
+
+
+def _find_chromium_app_browser() -> str | None:
+    candidates = [
+        shutil.which("msedge"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        shutil.which("chrome"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return c
+    return None
+
+
+def _launch_browser_app_fallback(target_url: str, exc: Exception) -> None:
+    """Fallback to Edge/Chrome standalone --app window if pywebview/.NET fails to initialize."""
+    try:
+        log_dir = WRITABLE_ROOT / "data" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "webview_fallback.log").write_text(
+            f"pywebview failed, fell back to browser app mode:\n{exc!r}\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+    browser = _find_chromium_app_browser()
+    if browser:
+        profile_dir = WRITABLE_ROOT / "data" / "browser_profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.Popen(
+            [
+                browser,
+                f"--app={target_url}",
+                "--window-size=1360,860",
+                f"--user-data-dir={profile_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ]
+        )
+        proc.wait()
+    else:
+        webbrowser.open(target_url)
+        # Keep local server alive until user closes the process
+        while True:
+            time.sleep(1.0)
+
+
 def main() -> None:
     multiprocessing.freeze_support()
     _ensure_stdio_streams()
+    _unblock_windows_motw()
 
     parser = argparse.ArgumentParser(description="Launch LaplacePilot Desktop App")
     parser.add_argument("--host", default="127.0.0.1", help="Local API host")
@@ -105,24 +188,27 @@ def main() -> None:
     if not _wait_for_server(health_url, timeout=10.0):
         raise RuntimeError(f"Backend server failed to start at {health_url}")
 
-    import webview
-
     target_url = "http://127.0.0.1:5173" if args.dev else f"http://{args.host}:{port}"
-    webview.create_window(
-        title="LaplacePilot — FGO 现代化智能刷本终端",
-        url=target_url,
-        width=1360,
-        height=860,
-        min_size=(1080, 700),
-        background_color="#0B1020",
-    )
     icon_path = PROJECT_ROOT / "backend" / "assets" / "app_icon.ico"
     try:
-        webview.start(
-            gui="edgechromium",
-            debug=args.dev,
-            icon=str(icon_path) if icon_path.is_file() else None,
-        )
+        try:
+            import webview
+
+            webview.create_window(
+                title="LaplacePilot — FGO 现代化智能刷本终端",
+                url=target_url,
+                width=1360,
+                height=860,
+                min_size=(1080, 700),
+                background_color="#0B1020",
+            )
+            webview.start(
+                gui="edgechromium",
+                debug=args.dev,
+                icon=str(icon_path) if icon_path.is_file() else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _launch_browser_app_fallback(target_url, exc)
     finally:
         server.should_exit = True
         thread.join(timeout=3.0)
