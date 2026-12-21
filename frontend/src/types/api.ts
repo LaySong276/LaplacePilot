@@ -239,6 +239,7 @@ export interface AdbDeviceInfo {
 export interface DeviceStatus {
   connected: boolean;
   serial: string | null;
+  model?: string | null;
   server: ServerRegion;
   capture_backend: string;
   width: number;

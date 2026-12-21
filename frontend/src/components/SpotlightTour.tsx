@@ -18,7 +18,7 @@ const TOUR_STEPS: TourStepDef[] = [
     selector: '[data-tour="tour-adb"]',
     title: "1. 连接模拟器与区服",
     description:
-      "先点「调试」自动扫描本机模拟器，或手动填入设备地址后点击「连接」，并在右侧选择日服 JP 或国服 CN。",
+      "先点「扫描」自动扫描本机模拟器，或手动填入设备地址后点击「连接」，并在右侧选择日服 JP 或国服 CN。",
     placement: "bottom",
   },
   {

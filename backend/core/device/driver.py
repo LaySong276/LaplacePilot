@@ -29,6 +29,7 @@ class DeviceStats:
     height: int = 0
     last_capture_ms: float = 0.0
     error: str | None = None
+    model: str | None = None
 
 
 class DeviceDriver(Protocol):
@@ -75,7 +76,23 @@ class AdbDeviceDriver:
         self._capture_backend = "none"
         self._last_capture_ms = 0.0
         self._last_error: str | None = None
+        self._model: str | None = None
         self._last_frame: np.ndarray | None = None
+
+    def _detect_model(self) -> str | None:
+        try:
+            for dev in self.adb.list_devices():
+                if dev.serial == self.serial and dev.model:
+                    return dev.model
+        except AdbError:
+            pass
+        try:
+            raw = self.adb.shell(self.serial, "getprop ro.product.model", timeout=3.0).strip()
+            if raw:
+                return raw
+        except AdbError:
+            pass
+        return None
 
     def connect(self) -> DeviceStats:
         with self._lock:
@@ -105,6 +122,7 @@ class AdbDeviceDriver:
             frame = self._capture_unlocked()
             h, w = frame.shape[:2]
             self.mapper.update_screen_size(w, h)
+            self._model = self._detect_model()
             self._connected = True
             return self.stats()
 
@@ -115,6 +133,7 @@ class AdbDeviceDriver:
                 self._droidcast = None
             self._connected = False
             self._capture_backend = "none"
+            self._model = None
 
     def _capture_unlocked(self) -> np.ndarray:
         t0 = time.perf_counter()
@@ -196,4 +215,5 @@ class AdbDeviceDriver:
             height=self.mapper.metrics.height if self._connected else 0,
             last_capture_ms=self._last_capture_ms,
             error=self._last_error,
+            model=self._model,
         )

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Camera,
   Eye,
@@ -23,6 +23,8 @@ interface DevicesPageProps {
   activePlan: BattlePlan | null;
   deviceStatus: DeviceStatus;
   onDeviceStatusChange: (status: DeviceStatus) => void;
+  autoScanOnMount?: boolean;
+  onAutoScanConsumed?: () => void;
 }
 
 export function DevicesPage({
@@ -30,6 +32,8 @@ export function DevicesPage({
   activePlan,
   deviceStatus,
   onDeviceStatusChange,
+  autoScanOnMount = false,
+  onAutoScanConsumed,
 }: DevicesPageProps) {
   const [devices, setDevices] = useState<AdbDeviceInfo[]>([]);
   const [serialInput, setSerialInput] = useState(
@@ -44,6 +48,13 @@ export function DevicesPage({
   const [frameTick, setFrameTick] = useState(0);
   const [analysis, setAnalysis] = useState<FrameAnalysisResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const autoScanTriggeredRef = useRef(false);
+
+  useEffect(() => {
+    if (deviceStatus.connected && deviceStatus.serial) {
+      setSerialInput(deviceStatus.serial);
+    }
+  }, [deviceStatus.connected, deviceStatus.serial]);
 
   useEffect(() => {
     if (!autoRefresh || !deviceStatus.connected) return;
@@ -51,7 +62,7 @@ export function DevicesPage({
     return () => window.clearInterval(timer);
   }, [autoRefresh, deviceStatus.connected]);
 
-  const handleScan = async () => {
+  const handleScan = useCallback(async () => {
     setScanning(true);
     setError(null);
     try {
@@ -65,7 +76,14 @@ export function DevicesPage({
     } finally {
       setScanning(false);
     }
-  };
+  }, [deviceStatus.connected]);
+
+  useEffect(() => {
+    if (!autoScanOnMount || autoScanTriggeredRef.current) return;
+    autoScanTriggeredRef.current = true;
+    onAutoScanConsumed?.();
+    void handleScan();
+  }, [autoScanOnMount, onAutoScanConsumed, handleScan]);
 
   const handleConnect = async (targetSerial?: string) => {
     const serial = (targetSerial ?? serialInput).trim();
@@ -241,32 +259,53 @@ export function DevicesPage({
             已发现设备（{devices.length}）
           </div>
           <div className="mt-2.5 space-y-2">
-            {devices.length === 0 ? (
+            {scanning && devices.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-sky-500/40 bg-sky-500/5 p-4 text-xs text-sky-300">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                正在扫描本机模拟器与 USB 设备...
+              </div>
+            ) : devices.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center text-xs text-slate-500">
                 点击“扫描模拟器/真机”自动探测雷电 / MuMu / 蓝叠 / USB 设备
               </div>
             ) : (
-              devices.map((dev) => (
-                <div
-                  key={dev.serial}
-                  className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs"
-                >
-                  <div>
-                    <div className="font-mono font-semibold text-slate-100">{dev.serial}</div>
-                    <div className="text-[10px] text-slate-400">
-                      状态：{dev.state}
-                      {dev.model ? ` · ${dev.model}` : ""}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleConnect(dev.serial)}
-                    className="rounded-lg bg-sky-600/80 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
+              devices.map((dev) => {
+                const isCurrent = deviceStatus.connected && deviceStatus.serial === dev.serial;
+                return (
+                  <div
+                    key={dev.serial}
+                    className={`flex items-center justify-between rounded-xl border px-3 py-2 text-xs ${
+                      isCurrent
+                        ? "border-emerald-500/40 bg-emerald-500/10"
+                        : "border-slate-800 bg-slate-950/70"
+                    }`}
                   >
-                    连接
-                  </button>
-                </div>
-              ))
+                    <div className="min-w-0 pr-2">
+                      <div className="truncate font-mono font-semibold text-slate-100">
+                        {dev.serial}
+                      </div>
+                      <div className="truncate text-[10px] text-slate-400">
+                        状态：{dev.state}
+                        {dev.model ? ` · ${dev.model}` : ""}
+                      </div>
+                    </div>
+                    {isCurrent ? (
+                      <span className="shrink-0 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
+                        已连接
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={connecting}
+                        onClick={() => void handleConnect(dev.serial)}
+                        className="shrink-0 rounded-lg bg-sky-600/80 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+                      >
+                        连接
+                      </button>
+                    )}
+                  </div>
+                );
+              })
             )}
           </div>
         </section>

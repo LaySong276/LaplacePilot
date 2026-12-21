@@ -13,6 +13,7 @@ import {
   Loader2,
   Play,
   PlugZap,
+  Radar,
   Save,
   SlidersHorizontal,
   Square,
@@ -49,6 +50,7 @@ interface DashboardPageProps {
   onSelectPlan: (plan: BattlePlan | null) => void;
   onRefreshPlans: () => Promise<void>;
   onNavigate: (nav: "workbench" | "devices" | "cache") => void;
+  onScanDevices: () => void;
   onOpenHelp: () => void;
 }
 
@@ -84,6 +86,7 @@ export function DashboardPage({
   onSelectPlan,
   onRefreshPlans,
   onNavigate,
+  onScanDevices,
   onOpenHelp,
 }: DashboardPageProps) {
   const [shareInput, setShareInput] = useState("");
@@ -197,8 +200,16 @@ export function DashboardPage({
   };
 
   useEffect(() => {
-    setDeviceSerial(settings.last_device_serial ?? "");
-  }, [settings.last_device_serial]);
+    if (deviceStatus.connected && deviceStatus.serial) {
+      setDeviceSerial(deviceStatus.serial);
+    }
+  }, [deviceStatus.connected, deviceStatus.serial]);
+
+  useEffect(() => {
+    if (!deviceStatus.connected) {
+      setDeviceSerial(settings.last_device_serial ?? "");
+    }
+  }, [deviceStatus.connected, settings.last_device_serial]);
 
   useEffect(() => {
     const proto = window.location.protocol === "https:" ? "wss" : "ws";
@@ -347,29 +358,58 @@ export function DashboardPage({
           <div data-tour="tour-adb" className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-950/80 px-2.5 py-1.5">
               <span
-                className={`h-2 w-2 rounded-full ${
+                className={`h-2 w-2 shrink-0 rounded-full ${
                   deviceStatus.connected ? "bg-emerald-400" : "bg-amber-400"
                 }`}
                 title={
                   deviceStatus.connected
-                    ? `已连接 (${deviceStatus.capture_backend} ${deviceStatus.last_capture_ms}ms)`
+                    ? `已连接 ${deviceStatus.serial ?? ""}${
+                        deviceStatus.model ? ` · ${deviceStatus.model}` : ""
+                      } (${deviceStatus.capture_backend} ${deviceStatus.last_capture_ms}ms)`
                     : "未连接 ADB 设备"
                 }
               />
-              <PlugZap className="h-3.5 w-3.5 text-sky-400" />
-              <input
-                type="text"
-                value={deviceSerial}
-                onChange={(e) => setDeviceSerial(e.target.value)}
-                onBlur={() => void persistSettingPatch({ last_device_serial: deviceSerial.trim() || null })}
-                placeholder="输入设备地址"
-                className="w-32 bg-transparent font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none"
-              />
+              <PlugZap className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+              {deviceStatus.connected ? (
+                <div
+                  className="flex max-w-[200px] items-center gap-1.5 overflow-hidden text-xs"
+                  title={[
+                    deviceStatus.serial || deviceSerial,
+                    deviceStatus.model ? `型号：${deviceStatus.model}` : null,
+                    `${deviceStatus.capture_backend} · ${deviceStatus.width}×${deviceStatus.height} · ${deviceStatus.last_capture_ms}ms`,
+                  ]
+                    .filter(Boolean)
+                    .join(" | ")}
+                >
+                  <span className="truncate font-mono font-medium text-emerald-200">
+                    {deviceStatus.serial || deviceSerial || "已连接设备"}
+                  </span>
+                  {deviceStatus.model && (
+                    <span className="hidden shrink-0 truncate rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] text-slate-300 xl:inline-block xl:max-w-[76px]">
+                      {deviceStatus.model}
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <input
+                  type="text"
+                  value={deviceSerial}
+                  onChange={(e) => setDeviceSerial(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleQuickConnectToggle();
+                  }}
+                  onBlur={() =>
+                    void persistSettingPatch({ last_device_serial: deviceSerial.trim() || null })
+                  }
+                  placeholder="输入设备地址"
+                  className="w-36 bg-transparent font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none"
+                />
+              )}
               <button
                 type="button"
                 disabled={connectingDevice}
                 onClick={() => void handleQuickConnectToggle()}
-                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
+                className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
                   deviceStatus.connected
                     ? "bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
                     : "bg-sky-600 text-white hover:bg-sky-500"
@@ -384,10 +424,12 @@ export function DashboardPage({
               </button>
               <button
                 type="button"
-                onClick={() => onNavigate("devices")}
-                className="rounded-lg bg-slate-800 px-2 py-1 text-[11px] text-slate-300 transition hover:text-sky-200"
+                onClick={onScanDevices}
+                title="跳转到设备与调试并自动扫描模拟器/真机"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-800 px-2 py-1 text-[11px] text-slate-300 transition hover:bg-slate-700 hover:text-sky-200"
               >
-                调试
+                <Radar className="h-3 w-3 text-sky-400" />
+                扫描
               </button>
             </div>
 

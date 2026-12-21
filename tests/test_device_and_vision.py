@@ -132,9 +132,58 @@ def test_device_status_api_without_device(tmp_path: Path) -> None:
     body = r.json()
     assert body["connected"] is False
     assert body["capture_backend"] == "none"
+    assert body["model"] is None
 
     # Screenshot while disconnected returns 400
     assert client.get("/api/devices/screenshot").status_code == 400
+
+
+def test_device_connect_populates_serial_model_and_persists_setting(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import cv2
+
+    from backend.core.device.adb import AdbClient, AdbDeviceInfo
+
+    ok, encoded = cv2.imencode(".png", np.zeros((720, 1280, 3), dtype=np.uint8))
+    assert ok
+    fake_png = encoded.tobytes()
+
+    monkeypatch.setattr(AdbClient, "__init__", lambda self, adb_path=None: setattr(self, "adb_path", "adb"))
+    monkeypatch.setattr(AdbClient, "connect", lambda self, addr: f"connected to {addr}")
+    monkeypatch.setattr(AdbClient, "exec_out_screencap", lambda self, serial, timeout=10.0: fake_png)
+    monkeypatch.setattr(
+        AdbClient,
+        "list_devices",
+        lambda self: [AdbDeviceInfo(serial="127.0.0.1:16384", state="device", model="MuMu12")],
+    )
+
+    app = create_app(AppSettings(data_dir=tmp_path))
+    client = TestClient(app)
+
+    resp = client.post(
+        "/api/devices/connect",
+        json={"serial": "127.0.0.1:16384", "server": "JP", "prefer_droidcast": False},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["connected"] is True
+    assert body["serial"] == "127.0.0.1:16384"
+    assert body["model"] == "MuMu12"
+
+    # Settings should persist last_device_serial and /api/devices/status should reflect connected device
+    assert client.get("/api/settings").json()["last_device_serial"] == "127.0.0.1:16384"
+    status_body = client.get("/api/devices/status").json()
+    assert status_body["connected"] is True
+    assert status_body["serial"] == "127.0.0.1:16384"
+    assert status_body["model"] == "MuMu12"
+
+    # Disconnecting clears model and connection state
+    disc = client.post("/api/devices/disconnect")
+    assert disc.status_code == 200
+    assert disc.json()["connected"] is False
+    assert disc.json()["model"] is None
 
 
 def test_duplicate_servant_disambiguation_and_crit_assets(tmp_path: Path) -> None:

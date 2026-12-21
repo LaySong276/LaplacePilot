@@ -66,6 +66,7 @@ export default function App() {
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [tourOpen, setTourOpen] = useState(false);
+  const [autoScanDevices, setAutoScanDevices] = useState(false);
   const [appVersion, setAppVersion] = useState("0.1.0");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
@@ -253,6 +254,30 @@ export default function App() {
     }
   };
 
+  const handleDeviceStatusChange = useCallback((status: DeviceStatus) => {
+    setDeviceStatus(status);
+    if (status.connected && status.serial) {
+      setSettings((prev) =>
+        prev.last_device_serial === status.serial && prev.server === status.server
+          ? prev
+          : {
+              ...prev,
+              last_device_serial: status.serial,
+              server: status.server,
+            },
+      );
+    }
+  }, []);
+
+  const handleOpenDeviceScan = useCallback(() => {
+    setAutoScanDevices(true);
+    setNav("devices");
+  }, []);
+
+  const handleAutoScanConsumed = useCallback(() => {
+    setAutoScanDevices(false);
+  }, []);
+
   const handleOpenHelp = () => {
     setTourOpen(false);
     setHelpOpen(true);
@@ -421,10 +446,11 @@ export default function App() {
             activePlan={activePlan}
             plans={plans}
             deviceStatus={deviceStatus}
-            onDeviceStatusChange={setDeviceStatus}
+            onDeviceStatusChange={handleDeviceStatusChange}
             onSelectPlan={setActivePlan}
             onRefreshPlans={refreshPlans}
             onNavigate={(target) => setNav(target)}
+            onScanDevices={handleOpenDeviceScan}
             onOpenHelp={handleOpenHelp}
           />
         )}
@@ -440,7 +466,9 @@ export default function App() {
             settings={settings}
             activePlan={activePlan}
             deviceStatus={deviceStatus}
-            onDeviceStatusChange={setDeviceStatus}
+            onDeviceStatusChange={handleDeviceStatusChange}
+            autoScanOnMount={autoScanDevices}
+            onAutoScanConsumed={handleAutoScanConsumed}
           />
         )}
         {nav === "cache" && (
