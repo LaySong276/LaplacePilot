@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import io
+import os
+import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -50,15 +53,19 @@ def test_safe_extract_zip_and_replace_script_preserves_data(tmp_path: Path) -> N
     payload = _safe_extract_zip(zpath, out_dir)
     assert (payload / "LaplacePilot.exe").is_file()
 
-    bat = _build_windows_replace_script(
+    script = _build_windows_replace_script(
         pid=9999,
         payload_dir=payload,
         app_dir=tmp_path / "install",
         staging_dir=tmp_path / ".update_staging",
     )
-    # Must preserve user's data/ directory and relaunch LaplacePilot.exe
-    assert "/XD data" in bat
-    assert "LaplacePilot.exe" in bat
+    # Must wait natively without cmd pipes/tasklist/timeout, preserve data/, and relaunch cleanly
+    assert "Wait-Process -Id $TargetPid" in script
+    assert "tasklist" not in script.lower()
+    assert "timeout /t" not in script.lower()
+    assert "/XD data" in script
+    assert "LaplacePilot.exe" in script
+    assert "Start-Process -FilePath $ExePath -WorkingDirectory $AppDir -WindowStyle Normal" in script
 
     # Reject zip-slip traversal
     evil = tmp_path / "evil.zip"
@@ -227,3 +234,121 @@ def test_updater_download_api_endpoint_and_settings_defaults(tmp_path: Path) -> 
         assert resp.json()["state"] == "downloading"
         assert resp.json()["auto_install"] is False
         mock_dl.assert_called_once()
+
+
+def test_finalize_install_frozen_windows_avoids_detached_process_and_binds_devnull(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    staging_dir = app_dir / ".update_staging"
+    payload_dir = staging_dir / "extracted" / "LaplacePilot"
+    payload_dir.mkdir(parents=True)
+    (payload_dir / "LaplacePilot.exe").write_bytes(b"MZ-new")
+
+    updater = AppUpdater(app_dir=app_dir)
+    mock_timer = MagicMock()
+    with (
+        patch.object(sys, "frozen", True, create=True),
+        patch("backend.core.updater.os.name", "nt"),
+        patch("backend.core.updater.subprocess.Popen") as mock_popen,
+        patch("backend.core.updater.threading.Timer", return_value=mock_timer),
+    ):
+        updater._finalize_install(payload_dir, staging_dir, "0.1.4")
+
+    script_path = staging_dir / "apply_update.ps1"
+    assert script_path.is_file()
+    assert script_path.read_bytes().startswith(b"\xef\xbb\xbf")
+
+    mock_popen.assert_called_once()
+    args, kwargs = mock_popen.call_args
+    cmd = args[0]
+    assert cmd[0].lower().endswith("powershell.exe")
+    assert "-File" in cmd and str(script_path) in cmd
+    assert kwargs["cwd"] == str(app_dir.resolve())
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["stdout"] == subprocess.DEVNULL
+    assert kwargs["stderr"] == subprocess.DEVNULL
+    flags = kwargs["creationflags"]
+    assert flags & getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    assert not (flags & getattr(subprocess, "DETACHED_PROCESS", 0))
+    assert updater.progress().state == "restarting"
+    mock_timer.start.assert_called_once()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only PowerShell self-replace execution test")
+def test_windows_replace_script_runs_silently_and_preserves_data(tmp_path: Path) -> None:
+    app_dir = tmp_path / "测试's 目录" / "Laplace Pilot"
+    (app_dir / "_internal").mkdir(parents=True)
+    (app_dir / "_internal" / "old.txt").write_text("old", encoding="utf-8")
+    (app_dir / "data").mkdir(parents=True)
+    (app_dir / "data" / "settings.json").write_text('{"server":"JP"}', encoding="utf-8")
+    (app_dir / "LaplacePilot.exe").write_bytes(b"MZ-old")
+
+    staging_dir = app_dir / ".update_staging"
+    payload_dir = staging_dir / "extracted" / "LaplacePilot"
+    (payload_dir / "_internal").mkdir(parents=True)
+    (payload_dir / "_internal" / "new.txt").write_text("new", encoding="utf-8")
+    (payload_dir / "LaplacePilot.exe").write_bytes(b"MZ-new")
+
+    dummy = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.6)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    script = _build_windows_replace_script(
+        pid=dummy.pid,
+        payload_dir=payload_dir,
+        app_dir=app_dir,
+        staging_dir=staging_dir,
+    )
+    # Replace relaunch of dummy MZ bytes with a benign probe writing a marker file
+    relaunch_marker = app_dir / "data" / "relaunched.txt"
+    helper_py = tmp_path / "probe_relaunch.py"
+    helper_py.write_text(
+        "from pathlib import Path\n"
+        "(Path.cwd() / 'data' / 'relaunched.txt').write_text(str(Path.cwd()), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    script = script.replace(
+        "Start-Process -FilePath $ExePath -WorkingDirectory $AppDir -WindowStyle Normal",
+        f"Start-Process -FilePath '{sys.executable}' -ArgumentList '{helper_py}' -WorkingDirectory $AppDir -WindowStyle Hidden",
+    )
+
+    script_path = staging_dir / "apply_update.ps1"
+    script_path.write_text(script, encoding="utf-8-sig")
+
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(script_path),
+        ],
+        cwd=str(app_dir),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+        close_fds=True,
+    )
+    assert proc.wait(timeout=15) == 0
+    assert time.monotonic() - t0 >= 0.5
+    assert not (app_dir / "_internal" / "old.txt").exists()
+    assert (app_dir / "_internal" / "new.txt").read_text(encoding="utf-8") == "new"
+    assert (app_dir / "LaplacePilot.exe").read_bytes() == b"MZ-new"
+    assert (app_dir / "data" / "settings.json").read_text(encoding="utf-8") == '{"server":"JP"}'
+    assert not staging_dir.exists()
+    assert (app_dir / "data" / "logs" / "updater.log").is_file()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and not relaunch_marker.exists():
+        time.sleep(0.05)
+    assert relaunch_marker.exists()
+    assert Path(relaunch_marker.read_text(encoding="utf-8").strip()).resolve() == app_dir.resolve()

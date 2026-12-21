@@ -194,6 +194,25 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
     raise RuntimeError("更新包中未找到 LaplacePilot.exe，已取消覆盖以保护当前安装")
 
 
+def _ps_single_quote(value: str) -> str:
+    """Wrap a string as a PowerShell single-quoted literal (safe for spaces, $, %, & and quotes)."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _resolve_windows_powershell() -> str:
+    """Locate the built-in Windows PowerShell 5.1 executable reliably regardless of PATH."""
+    default_ps = (
+        Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        / "System32"
+        / "WindowsPowerShell"
+        / "v1.0"
+        / "powershell.exe"
+    )
+    if default_ps.is_file():
+        return str(default_ps)
+    return shutil.which("powershell.exe") or "powershell.exe"
+
+
 def _build_windows_replace_script(
     *,
     pid: int,
@@ -202,33 +221,81 @@ def _build_windows_replace_script(
     staging_dir: Path,
     exe_name: str = "LaplacePilot.exe",
 ) -> str:
-    """Generate a Windows batch script that waits for exit, replaces files preserving `data/`, and relaunches."""
-    p_dir = str(payload_dir.resolve())
-    a_dir = str(app_dir.resolve())
-    s_dir = str(staging_dir.resolve())
+    """Generate a silent PowerShell script that waits for exit, replaces files preserving `data/`, and relaunches."""
+    p_dir = str(payload_dir.resolve()).rstrip("\\")
+    a_dir = str(app_dir.resolve()).rstrip("\\")
+    s_dir = str(staging_dir.resolve()).rstrip("\\")
     exe_full = str((app_dir / exe_name).resolve())
+    log_dir = str((app_dir / "data" / "logs").resolve())
+    log_file = str((app_dir / "data" / "logs" / "updater.log").resolve())
     return (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        "setlocal\r\n"
-        f"set PID={pid}\r\n"
-        "set /a TRIES=0\r\n"
-        ":waitloop\r\n"
-        'tasklist /FI "PID eq %PID%" 2>nul | find "%PID%" >nul\r\n'
-        "if not errorlevel 1 (\r\n"
-        "  set /a TRIES+=1\r\n"
-        "  if %TRIES% GEQ 30 goto proceed\r\n"
-        "  timeout /t 1 /nobreak >nul\r\n"
-        "  goto waitloop\r\n"
-        ")\r\n"
-        ":proceed\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
-        f'if exist "{a_dir}\\_internal" rmdir /S /Q "{a_dir}\\_internal"\r\n'
-        f'if exist "{exe_full}" del /F /Q "{exe_full}"\r\n'
-        f'robocopy "{p_dir}" "{a_dir}" /E /MOVE /XD data /R:5 /W:1 >nul\r\n'
-        f'start "" "{exe_full}"\r\n'
-        f'start "" /B cmd /c "timeout /t 3 /nobreak >nul & rmdir /S /Q ""{s_dir}"""\r\n'
-        "exit /b 0\r\n"
+        "\r\n".join(
+            [
+                "$ErrorActionPreference = 'Continue'",
+                f"$TargetPid = {int(pid)}",
+                f"$PayloadDir = {_ps_single_quote(p_dir)}",
+                f"$AppDir = {_ps_single_quote(a_dir)}",
+                f"$StagingDir = {_ps_single_quote(s_dir)}",
+                f"$ExePath = {_ps_single_quote(exe_full)}",
+                f"$LogDir = {_ps_single_quote(log_dir)}",
+                f"$LogFile = {_ps_single_quote(log_file)}",
+                "",
+                "if (-not (Test-Path -LiteralPath $LogDir)) {",
+                "    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null",
+                "}",
+                "function Write-Log([string]$Message, [switch]$Reset) {",
+                "    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'",
+                '    $line = "[$ts] $Message"',
+                "    if ($Reset) {",
+                "        Set-Content -LiteralPath $LogFile -Value $line -Encoding UTF8",
+                "    } else {",
+                "        Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8",
+                "    }",
+                "}",
+                "",
+                'Write-Log "updater started (waiting for pid=$TargetPid)" -Reset',
+                "Wait-Process -Id $TargetPid -Timeout 30 -ErrorAction SilentlyContinue",
+                'Write-Log "target process exited"',
+                "Start-Sleep -Milliseconds 600",
+                "",
+                "$InternalDir = Join-Path $AppDir '_internal'",
+                "for ($i = 0; $i -lt 10; $i++) {",
+                "    if (-not (Test-Path -LiteralPath $InternalDir)) { break }",
+                "    Remove-Item -LiteralPath $InternalDir -Recurse -Force -ErrorAction SilentlyContinue",
+                "    if (Test-Path -LiteralPath $InternalDir) { Start-Sleep -Milliseconds 400 }",
+                "}",
+                "for ($i = 0; $i -lt 10; $i++) {",
+                "    if (-not (Test-Path -LiteralPath $ExePath)) { break }",
+                "    Remove-Item -LiteralPath $ExePath -Force -ErrorAction SilentlyContinue",
+                "    if (Test-Path -LiteralPath $ExePath) { Start-Sleep -Milliseconds 400 }",
+                "}",
+                "",
+                "$roboOut = & robocopy.exe $PayloadDir $AppDir /E /MOVE /XD data /R:5 /W:1 /NFL /NDL /NP 2>&1",
+                "$rc = $LASTEXITCODE",
+                'Write-Log "robocopy completed with exit code $rc"',
+                "if ($rc -ge 8) {",
+                '    Write-Log ("robocopy error output: " + (($roboOut | Out-String).Trim()))',
+                "}",
+                "",
+                "if (Test-Path -LiteralPath $ExePath) {",
+                "    try {",
+                "        Start-Process -FilePath $ExePath -WorkingDirectory $AppDir -WindowStyle Normal",
+                '        Write-Log "relaunched $ExePath"',
+                "    } catch {",
+                '        Write-Log ("ERROR relaunching: " + $_)',
+                "    }",
+                "} else {",
+                '    Write-Log "ERROR: executable missing after update: $ExePath"',
+                "}",
+                "",
+                "for ($i = 0; $i -lt 3; $i++) {",
+                "    Start-Sleep -Milliseconds 500",
+                "    if (-not (Test-Path -LiteralPath $StagingDir)) { break }",
+                "    Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue",
+                "}",
+            ]
+        )
+        + "\r\n"
     )
 
 
@@ -415,25 +482,40 @@ class AppUpdater:
         staging_dir: Path,
         latest_version: str,
     ) -> None:
-        """Launch self-replacing batch script in frozen Windows mode, or mark ready_manual."""
+        """Launch self-replacing PowerShell updater in frozen Windows mode, or mark ready_manual."""
         if getattr(sys, "frozen", False) and os.name == "nt":
-            bat_path = staging_dir / "apply_update.bat"
+            script_path = staging_dir / "apply_update.ps1"
             script = _build_windows_replace_script(
                 pid=os.getpid(),
                 payload_dir=payload_dir,
                 app_dir=self.app_dir,
                 staging_dir=staging_dir,
             )
-            bat_path.write_text(script, encoding="utf-8")
+            # UTF-8 with BOM ensures Windows PowerShell 5.1 parses Unicode paths accurately
+            script_path.write_text(script, encoding="utf-8-sig")
 
+            # Do NOT combine DETACHED_PROCESS with CREATE_NO_WINDOW: they are mutually exclusive
+            # and DETACHED_PROCESS forces Windows Terminal to pop open for console children.
             creation_flags = (
                 getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0)
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             )
             subprocess.Popen(
-                ["cmd.exe", "/c", str(bat_path)],
-                cwd=str(staging_dir),
+                [
+                    _resolve_windows_powershell(),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    str(script_path),
+                ],
+                cwd=str(self.app_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 creationflags=creation_flags,
                 close_fds=True,
             )
