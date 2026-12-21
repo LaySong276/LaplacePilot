@@ -1,0 +1,93 @@
+name: Publish Draft Release
+
+on:
+  push:
+    tags:
+      - "publish-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish-draft:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Promote newest Draft Release to Latest Public Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          ref_name = os.environ["REF_NAME"]  # e.g. publish-v0.1.1
+          assert ref_name.startswith("publish-v"), f"Unexpected tag: {ref_name}"
+          target_tag = ref_name[len("publish-"):]  # e.g. v0.1.1
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "LaplacePilot-Release-Promoter",
+          }
+
+          def api(method: str, path: str, payload: dict | None = None):
+              url = f"https://api.github.com/repos/{repo}{path}"
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              if data is not None:
+                  req.add_header("Content-Type", "application/json")
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  raw = resp.read().decode("utf-8")
+                  return json.loads(raw) if raw else {}
+
+          # Read annotated tag message (if present) for clean release notes
+          custom_body = ""
+          try:
+              ref_info = api("GET", f"/git/ref/tags/{ref_name}")
+              if ref_info.get("object", {}).get("type") == "tag":
+                  tag_obj = api("GET", f"/git/tags/{ref_info['object']['sha']}")
+                  custom_body = (tag_obj.get("message") or "").strip()
+          except Exception as exc:
+              print(f"Note: could not read tag message: {exc}")
+
+          releases = api("GET", "/releases?per_page=30")
+          drafts = [r for r in releases if r.get("draft") and r.get("tag_name") == target_tag]
+          if not drafts:
+              raise RuntimeError(f"No Draft release found for tag {target_tag}")
+
+          # Pick newest draft that has attached assets; delete older duplicate drafts
+          drafts.sort(key=lambda r: (len(r.get("assets") or []) > 0, r.get("id", 0)), reverse=True)
+          winner = drafts[0]
+          for dup in drafts[1:]:
+              print(f"Deleting duplicate older draft id={dup['id']}")
+              api("DELETE", f"/releases/{dup['id']}")
+
+          patch_payload = {
+              "draft": False,
+              "prerelease": False,
+              "make_latest": "true",
+              "name": f"LaplacePilot {target_tag}",
+          }
+          if custom_body:
+              patch_payload["body"] = custom_body
+
+          published = api("PATCH", f"/releases/{winner['id']}", patch_payload)
+          print(
+              f"PUBLISHED {published['tag_name']} -> {published['html_url']} "
+              f"(assets={[a['name'] for a in published.get('assets', [])]})"
+          )
+
+          # Clean up temporary trigger tag `publish-v*`
+          try:
+              api("DELETE", f"/git/refs/tags/{ref_name}")
+              print(f"Cleaned up trigger tag {ref_name}")
+          except urllib.error.HTTPError as exc:
+              print(f"Warning: failed to delete trigger tag {ref_name}: {exc}")
+          PY
