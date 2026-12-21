@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+
+# Build & Packaging
+build/
+dist/
+*.spec
+
+# Runtime user data (NEVER commit personal settings, plans, logs, or cache)
+data/
+.update_staging/
+.env
+*.log
+*.tmp
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,41 @@
+# LaplacePilot
+
+面向 Fate/Grand Order（日服 JP / 国服 CN）的现代化桌面自动化刷本终端。
+
+## 核心特性
+
+- **Chaldea 战斗模拟一键导入**：直接粘贴 [Chaldea Laplace](https://chaldea.center/laplace) 分享链接，自动还原编队、御主礼装、技能轴、换人及指令卡 / 宝具出卡策略，无需手动逐项录入。
+- **Atlas Academy 按需图源缓存**：根据导入队伍动态拉取所需从者头像（全再临阶段）、礼装、技能图标与御主礼装并本地缓存，无需打包全量图库。
+- **双重助战防误选**：左侧头像全再临图像初筛 + 本地离线 ONNX OCR（内置日/中双语轻量模型，零联网 / 零 AI 依赖）复核从者名，配合自动切换职阶栏与刷新冷却期防误触。
+- **智能进本校验与安全保护**：支持御主礼装 / 助战 / 己方编队按需校验，识别「データ更新 / 数据更新」及满羁绊自动停机弹窗，支持缺卡「伤害最大化」或「停机弹窗」策略。
+- **独立免依赖分发与自动更新**：内置 `adb`、`DroidCast` 与离线 OCR，解压绿色 `.zip` 即可运行；支持从 GitHub Releases 自动检查新版本、下载更新包并在保留 `data/` 目录的前提下覆盖重启。
+
+## 快速使用（绿色便携版）
+
+1. 前往本仓库 [Releases](https://github.com/LaySong276/LaplacePilot/releases) 页面下载最新的 `LaplacePilot-vX.Y.Z-win64.zip`。
+2. 解压到任意不含中文特殊权限限制的目录，双击 `LaplacePilot.exe` 启动。
+3. 首次打开会弹出聚光灯点击引导，按步骤连接模拟器、粘贴 Chaldea 分享链接即可开刷。
+
+## 本地开发与打包
+
+```bash
+# 后端依赖
+python -m venv .venv
+.\.venv\Scripts\pip install -e ".[dev]"
+
+# 前端依赖与构建
+npm --prefix frontend install
+npm --prefix frontend run build
+
+# 启动桌面端
+.\.venv\Scripts\python main.py
+
+# 一键构建独立文件夹与绿色便携 ZIP
+.\.venv\Scripts\python scripts/build_standalone.py
+```
+
+## 致谢
+
+- [Chaldea / Laplace](https://chaldea.center/) 提供的战斗模拟与分享编码格式
+- [Atlas Academy DB](https://apps.atlasacademy.io/db) 提供的公开游戏元数据与图源 API
+- [RapidOCR](https://github.com/RapidAI/RapidOCR) 提供的轻量离线 ONNX 文字识别引擎

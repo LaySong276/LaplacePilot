@@ -1,0 +1,50 @@
+# Data-driven registry for FGO skills that open a secondary in-battle choice modal.
+# Keeps special-servant UI interactions out of core engine code.
+# Keys are native FGO servant IDs (svtId), matching both Chaldea Laplace and Atlas Academy DB.
+
+servants:
+  # Space Ishtar (S2: NP card type choice Q / A / B)
+  1100900:
+    skills:
+      1:
+        kind: choice_modal
+        description: "Change NP card type (Quick / Arts / Buster)"
+        options: ["Q", "A", "B"]
+        default_option: "A"
+
+  # EMIYA (S3: NP card type choice A / B)
+  200100:
+    skills:
+      2:
+        kind: choice_modal
+        description: "Change NP card type (Arts / Buster)"
+        options: ["A", "B"]
+        default_option: "A"
+
+  # Kukulkan (S1/S2/S3: Consume 10 crit stars optional modal)
+  2501100:
+    skills:
+      0:
+        kind: star_consume_modal
+        description: "Consume 10 critical stars for extra effect"
+        options: ["no_consume", "consume"]
+        default_option: "consume"
+      1:
+        kind: star_consume_modal
+        description: "Consume 10 critical stars for extra effect"
+        options: ["no_consume", "consume"]
+        default_option: "consume"
+      2:
+        kind: star_consume_modal
+        description: "Consume 10 critical stars for extra effect"
+        options: ["no_consume", "consume"]
+        default_option: "consume"
+
+  # BB Dubai (S3: Protect / Destroy mode)
+  2300800:
+    skills:
+      2:
+        kind: choice_modal
+        description: "Select skill branch"
+        options: ["option_1", "option_2"]
+        default_option: "option_1"

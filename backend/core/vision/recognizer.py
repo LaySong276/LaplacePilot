@@ -1,0 +1,947 @@
+"""High-level FGO screen recognizer using generic UI templates + on-demand Atlas narrow pool."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+import cv2
+import numpy as np
+
+from backend.config import PROJECT_ROOT, ServerRegion
+from backend.core.atlas.cache import AtlasCacheStore
+from backend.core.device.mapper import CoordinateMapper, Rect
+from backend.core.vision.matcher import (
+    DetectionBox,
+    crop_roi,
+    load_image,
+    match_template,
+)
+
+BattleStage = Literal[
+    "data_update",
+    "connecting",
+    "apple",
+    "assist",
+    "team",
+    "loading",
+    "battle_main",
+    "battle_cards",
+    "settlement",
+    "unknown",
+]
+
+# BGR annotation palette for clean debug overlays
+COLOR_STAGE = (248, 189, 56)      # Sky
+COLOR_WAVE = (110, 231, 183)      # Mint
+COLOR_NP = (80, 200, 255)         # Gold
+COLOR_SKILL_OK = (129, 230, 110)  # Green
+COLOR_SKILL_CD = (110, 110, 245)  # Red
+COLOR_CARD_B = (95, 95, 245)      # Buster Red
+COLOR_CARD_A = (245, 160, 80)     # Arts Blue
+COLOR_CARD_Q = (125, 225, 115)    # Quick Green
+
+
+@dataclass(slots=True)
+class CommandCardInfo:
+    index: int  # 0..4
+    color: Literal["B", "A", "Q"] | None = None
+    servant_slot: int | None = None  # 0..2 frontline index
+    svt_id: int | None = None
+    is_support_card: bool = False
+    affinity: Literal["weak", "resist", "normal"] = "normal"
+    sealed: bool = False
+    crit_rate: int = 0
+    servant_score: float = 0.0
+
+    def to_dict(self) -> dict:
+        return {
+            "index": self.index,
+            "color": self.color,
+            "servant_slot": self.servant_slot,
+            "svt_id": self.svt_id,
+            "is_support_card": self.is_support_card,
+            "affinity": self.affinity,
+            "sealed": self.sealed,
+            "crit_rate": self.crit_rate,
+            "servant_score": round(self.servant_score, 3),
+        }
+
+
+@dataclass(slots=True)
+class FrameAnalysis:
+    stage: BattleStage
+    wave: int | None = None
+    total_waves: int | None = None
+    np_gauges: list[int | None] = field(default_factory=list)
+    skills_available: list[bool] = field(default_factory=list)
+    support_slot: int | None = None
+    cards: list[CommandCardInfo] = field(default_factory=list)
+    boxes: list[DetectionBox] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "stage": self.stage,
+            "wave": self.wave,
+            "total_waves": self.total_waves,
+            "np_gauges": self.np_gauges,
+            "skills_available": self.skills_available,
+            "support_slot": self.support_slot,
+            "cards": [c.to_dict() for c in self.cards],
+            "boxes": [b.to_dict() for b in self.boxes],
+        }
+
+
+# Native capture resolution for UI templates that were NOT captured at 1920x1080
+TEMPLATE_NATIVE_RES: dict[str, tuple[int, int]] = {
+    "start_task.png": (1788, 1006),
+    "start_battle.png": (1788, 1006),
+    "scrollbar.png": (1788, 1006),
+}
+
+
+def _offset_rect(roi_rect: Rect, local_rect: Rect) -> Rect:
+    return (
+        roi_rect[0] + local_rect[0],
+        roi_rect[1] + local_rect[1],
+        roi_rect[0] + local_rect[2],
+        roi_rect[1] + local_rect[3],
+    )
+
+
+class BattleVision:
+    """Recognizes FGO screen stages, waves, NP gauges, skill CDs, and narrow-pool command cards."""
+
+    def __init__(
+        self,
+        mapper: CoordinateMapper,
+        *,
+        atlas_cache: AtlasCacheStore | None = None,
+        ui_assets_dir: Path | None = None,
+    ) -> None:
+        self.mapper = mapper
+        self.server: ServerRegion = mapper.server
+        self.atlas_cache = atlas_cache
+        base_ui = ui_assets_dir or (PROJECT_ROOT / "backend" / "assets" / "ui")
+        self.ui_dir = base_ui / self.server.lower()
+        self.shared_dir = base_ui / "shared"
+        self._last_support_slot: int | None = None
+
+    def _ui_tpl(self, rel_path: str) -> np.ndarray | None:
+        return load_image(self.ui_dir / rel_path)
+
+    def _template_scale(self, tpl_rel: str) -> float:
+        native_w, native_h = TEMPLATE_NATIVE_RES.get(tpl_rel, (self.mapper.base_w, self.mapper.base_h))
+        return self.mapper.metrics.scale * min(
+            self.mapper.base_w / native_w,
+            self.mapper.base_h / native_h,
+        )
+
+    def _match_in_roi(
+        self,
+        frame: np.ndarray,
+        roi_name: str,
+        tpl_rel: str,
+        *,
+        mask_rel: str | None = None,
+        threshold: float = 0.78,
+        roi_index: int | None = None,
+    ) -> tuple[float, Rect] | None:
+        tpl = self._ui_tpl(tpl_rel)
+        if tpl is None:
+            return None
+        msk = self._ui_tpl(mask_rel) if mask_rel else None
+        roi_rect = self.mapper.get_roi(roi_name, roi_index)
+        roi = crop_roi(frame, roi_rect)
+        hit = match_template(
+            roi,
+            tpl,
+            mask=msk,
+            threshold=threshold,
+            scale=self._template_scale(tpl_rel),
+        )
+        if hit is None:
+            return None
+        score, local_rect = hit
+        return score, _offset_rect(roi_rect, local_rect)
+
+    # ------------------------------------------------------------------
+    # 1. Stage Detection
+    # ------------------------------------------------------------------
+
+    def detect_stage(self, frame: np.ndarray) -> tuple[BattleStage, list[DetectionBox]]:
+        boxes: list[DetectionBox] = []
+        checks: list[tuple[BattleStage, str, str, float, str]] = [
+            # Highest priority: modal "Data Update" popup can appear over Assist/Team/Battle screens
+            ("data_update", "data_update_dialog", "data_update.png", 0.78, "Data Update"),
+            ("connecting", "reconnect", "reconnect.png", 0.76, "Reconnect"),
+            ("connecting", "connecting", "connecting.png", 0.76, "Connecting"),
+            ("apple", "apple_dialog", "apple_close.png", 0.76, "AP Dialog"),
+            ("battle_main", "attack_btn", "attack.png", 0.76, "Attack"),
+            ("battle_cards", "back_btn", "back.png", 0.76, "Card Select"),
+            ("assist", "list_update_btn", "listupdatebtn.png", 0.70, "Assist List"),
+            ("assist", "assist_skill_toggle", "assist_skill_toggle.png", 0.80, "Assist List (Cooldown)"),
+            ("team", "start_task_btn", "start_task.png", 0.76, "Team Start"),
+            ("team", "start_task_btn", "start_battle.png", 0.76, "Battle Start"),
+            ("team", "start_task_btn", "teamDecide.png", 0.76, "Team Decide"),
+            ("settlement", "battle_finish", "battleFinish.png", 0.74, "Battle Finish"),
+            ("settlement", "battle_finish_1", "battleFinish1.png", 0.74, "Bond Finish"),
+            ("settlement", "next_btn", "next.png", 0.76, "Next"),
+            ("loading", "tips_loading", "tips.png", 0.75, "Loading"),
+        ]
+        for stage, roi_name, tpl_name, thresh, label in checks:
+            hit = self._match_in_roi(frame, roi_name, tpl_name, threshold=thresh)
+            if hit is not None:
+                score, rect = hit
+                boxes.append(
+                    DetectionBox(
+                        label=label,
+                        rect=rect,
+                        score=score,
+                        category="stage",
+                        color_bgr=COLOR_STAGE,
+                    )
+                )
+                return stage, boxes
+
+        # Multi-scale check for "Run Again" (連続出撃) button (handles 1080p/1440p template variance)
+        again_hit = self.detect_run_again(frame)
+        if again_hit is not None:
+            score, rect = again_hit
+            boxes.append(
+                DetectionBox(
+                    label="Run Again",
+                    rect=rect,
+                    score=score,
+                    category="stage",
+                    color_bgr=COLOR_STAGE,
+                )
+            )
+            return "settlement", boxes
+
+        return "unknown", boxes
+
+    def detect_run_again(self, frame: np.ndarray) -> tuple[float, Rect] | None:
+        """Multi-scale detection of the 'Run Again' (连续出击) button inside `run_again_btn` ROI."""
+        tpl = self._ui_tpl("run_again.png")
+        if tpl is None:
+            return None
+        roi_rect = self.mapper.get_roi("run_again_btn")
+        roi = crop_roi(frame, roi_rect)
+        base_scale = self.mapper.metrics.scale
+        best: tuple[float, Rect] | None = None
+        for mul in (0.72, 0.85, 1.0):
+            hit = match_template(roi, tpl, threshold=0.72, scale=base_scale * mul)
+            if hit is not None and (best is None or hit[0] > best[0]):
+                best = (hit[0], _offset_rect(roi_rect, hit[1]))
+        return best
+
+    def detect_stray_popup_close(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Detect an accidental servant/enemy status popup close 'X' button and return tap point."""
+        x_tpl = self._ui_tpl("x.png")
+        if x_tpl is None:
+            return None
+        roi_rect = self.mapper.get_roi("modal_close_x")
+        roi = crop_roi(frame, roi_rect)
+        base_scale = self.mapper.metrics.scale
+        best_hit: tuple[float, Rect] | None = None
+        for mul in (0.85, 1.0):
+            hit = match_template(roi, x_tpl, threshold=0.80, scale=base_scale * mul)
+            if hit is not None and (best_hit is None or hit[0] > best_hit[0]):
+                best_hit = hit
+        if best_hit is None:
+            return None
+        _, local_rect = best_hit
+        abs_rect = _offset_rect(roi_rect, local_rect)
+        return ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
+
+    def verify_mystic_code(self, frame: np.ndarray, mc_id: int) -> tuple[bool, float]:
+        """Verify bottom-left Mystic Code icon on the Team screen against Atlas `mc/{id}/item`."""
+        if self.atlas_cache is None:
+            return True, 1.0
+        item_paths = self.atlas_cache.list_entity_assets("mc", mc_id, "item")
+        if not item_paths:
+            # No cached item icons available -> do not falsely block the user
+            return True, 1.0
+
+        roi_rect = self.mapper.get_roi("team_mystic_code")
+        roi_raw = crop_roi(frame, roi_rect)
+        scale = self.mapper.metrics.scale
+        if roi_raw.size == 0 or scale <= 0:
+            return True, 1.0
+        if abs(scale - 1.0) > 1e-3:
+            roi = cv2.resize(
+                roi_raw,
+                (max(8, round(roi_raw.shape[1] / scale)), max(8, round(roi_raw.shape[0] / scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            roi = roi_raw
+
+        best_combined = 0.0
+        best_passed = False
+        for path in item_paths.values():
+            if not path.is_file():
+                continue
+            raw_bytes = np.fromfile(str(path), dtype=np.uint8)
+            if raw_bytes.size == 0:
+                continue
+            rgba = cv2.imdecode(raw_bytes, cv2.IMREAD_UNCHANGED)
+            if rgba is None or rgba.ndim != 3:
+                continue
+
+            if rgba.shape[2] == 4:
+                alpha = rgba[:, :, 3].astype(np.float32) / 255.0
+                bgr = rgba[:, :, :3].astype(np.float32)
+                comp = (bgr * alpha[:, :, None] + 245.0 * (1.0 - alpha[:, :, None])).astype(np.uint8)
+                ys, xs = np.where(rgba[:, :, 3] > 20)
+                if ys.size == 0:
+                    continue
+                y1, y2 = max(0, int(ys.min()) - 2), min(rgba.shape[0], int(ys.max()) + 3)
+                x1, x2 = max(0, int(xs.min()) - 2), min(rgba.shape[1], int(xs.max()) + 3)
+                comp = comp[y1:y2, x1:x2]
+                amask = (rgba[y1:y2, x1:x2, 3] > 180).astype(np.uint8) * 255
+                inner_mask = cv2.erode(amask, np.ones((7, 7), np.uint8), iterations=1)
+            else:
+                comp = rgba
+                inner_mask = np.full(comp.shape[:2], 255, dtype=np.uint8)
+
+            for sc in (0.52, 0.56, 0.60, 0.64, 0.68):
+                tw, th = max(8, round(comp.shape[1] * sc)), max(8, round(comp.shape[0] * sc))
+                if th > roi.shape[0] or tw > roi.shape[1]:
+                    continue
+                r = cv2.resize(comp, (tw, th), interpolation=cv2.INTER_AREA)
+                rm = cv2.resize(inner_mask, (tw, th), interpolation=cv2.INTER_NEAREST)
+                res = cv2.matchTemplate(roi, r, cv2.TM_CCOEFF_NORMED)
+                _, comp_s, _, loc = cv2.minMaxLoc(res)
+                if not np.isfinite(comp_s):
+                    continue
+                patch = roi[loc[1] : loc[1] + th, loc[0] : loc[0] + tw]
+                pts = rm > 0
+                if int(pts.sum()) > 40:
+                    mae = float(
+                        np.mean(np.abs(patch[pts].astype(np.float32) - r[pts].astype(np.float32)))
+                    )
+                    color_sim = max(0.0, 1.0 - mae / 128.0)
+                else:
+                    color_sim = float(comp_s)
+
+                combined = 0.55 * float(comp_s) + 0.45 * color_sim
+                best_combined = max(best_combined, combined)
+                if float(comp_s) >= 0.76 and color_sim >= 0.68 and combined >= 0.74:
+                    best_passed = True
+
+        return best_passed, round(best_combined, 3)
+
+    def is_team_slot_loaded(self, frame: np.ndarray, slot: int) -> bool:
+        """Return True if Team Formation slot `0..5` shows a loaded servant portrait (not empty/loading)."""
+        if not (0 <= slot < 6):
+            return True
+        vx1 = 45 + slot * 305
+        roi_rect = self.mapper.map_rect((vx1 + 25, 235, vx1 + 275, 580), "center")
+        roi_raw = crop_roi(frame, roi_rect)
+        if roi_raw.size == 0:
+            return False
+        scale = self.mapper.metrics.scale
+        if abs(scale - 1.0) > 1e-3 and scale > 0:
+            roi = cv2.resize(
+                roi_raw,
+                (max(8, round(roi_raw.shape[1] / scale)), max(8, round(roi_raw.shape[0] / scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            roi = roi_raw
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        sat_mean = float(hsv[:, :, 1].mean())
+        edge_mean = float(cv2.Canny(gray, 50, 150).mean())
+        return sat_mean >= 18.0 and edge_mean >= 14.0
+
+    def verify_team_servant(
+        self, frame: np.ndarray, slot: int, svt_id: int
+    ) -> tuple[bool, float]:
+        """Verify servant portrait in slot 0..5 on the Team Formation screen against Atlas assets."""
+        if self.atlas_cache is None or not (0 <= slot < 6):
+            return True, 1.0
+
+        narrow_paths = self.atlas_cache.list_entity_assets("servant", svt_id, "narrow")
+        face_paths = self.atlas_cache.list_entity_assets("servant", svt_id, "faces")
+        if not narrow_paths and not face_paths:
+            return True, 1.0
+
+        # 6 Team Formation cards span x = 45..1875 (stride 305px, portrait y = 210..620 at 1080p)
+        vx1 = 45 + slot * 305
+        vx2 = vx1 + 300
+        roi_rect = self.mapper.map_rect((vx1, 210, vx2, 620), "center")
+        roi_raw = crop_roi(frame, roi_rect)
+        scale = self.mapper.metrics.scale
+        if roi_raw.size == 0 or scale <= 0:
+            return True, 1.0
+        if abs(scale - 1.0) > 1e-3:
+            roi = cv2.resize(
+                roi_raw,
+                (max(8, round(roi_raw.shape[1] / scale)), max(8, round(roi_raw.shape[0] / scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            roi = roi_raw
+
+        best_score = 0.0
+        for p in narrow_paths.values():
+            tpl = load_image(p)
+            if tpl is None:
+                continue
+            h, w = tpl.shape[:2]
+            crop = tpl[int(h * 0.18) : int(h * 0.65), int(w * 0.10) : int(w * 0.90)]
+            for sc in (1.85, 2.0, 2.15):
+                hit = match_template(roi, crop, threshold=0.25, scale=sc)
+                if hit is not None:
+                    best_score = max(best_score, float(hit[0]))
+
+        if best_score < 0.62:
+            for p in face_paths.values():
+                tpl = load_image(p)
+                if tpl is None:
+                    continue
+                h, w = tpl.shape[:2]
+                crop = tpl[int(h * 0.20) : int(h * 0.80), int(w * 0.18) : int(w * 0.82)]
+                for sc in (2.1, 2.3, 2.5):
+                    hit = match_template(roi, crop, threshold=0.25, scale=sc)
+                    if hit is not None:
+                        best_score = max(best_score, float(hit[0]))
+
+        return best_score >= 0.62, round(best_score, 3)
+
+    # ------------------------------------------------------------------
+    # 2. Wave / Round Detection
+    # ------------------------------------------------------------------
+
+    def detect_wave(self, frame: np.ndarray) -> tuple[int | None, int | None, list[DetectionBox]]:
+        boxes: list[DetectionBox] = []
+        cur = self._match_best_wave_digit(frame, "wave_current")
+        tot = self._match_best_wave_digit(frame, "wave_total")
+        if cur is not None:
+            val, score, rect = cur
+            boxes.append(
+                DetectionBox(
+                    label=f"Wave {val}",
+                    rect=rect,
+                    score=score,
+                    category="wave",
+                    color_bgr=COLOR_WAVE,
+                )
+            )
+        if tot is not None:
+            val_t, score_t, rect_t = tot
+            boxes.append(
+                DetectionBox(
+                    label=f"Total {val_t}",
+                    rect=rect_t,
+                    score=score_t,
+                    category="wave",
+                    color_bgr=COLOR_WAVE,
+                )
+            )
+        return (cur[0] if cur else None), (tot[0] if tot else None), boxes
+
+    def _match_best_wave_digit(
+        self, frame: np.ndarray, roi_name: str
+    ) -> tuple[int, float, Rect] | None:
+        roi_rect = self.mapper.get_roi(roi_name)
+        roi = crop_roi(frame, roi_rect)
+        best: tuple[int, float, Rect] | None = None
+        for digit in (1, 2, 3):
+            tpl = self._ui_tpl(f"digits/round{digit}.png")
+            msk = self._ui_tpl(f"digits/round{digit}mask.png")
+            if tpl is None:
+                continue
+            hit = match_template(
+                roi,
+                tpl,
+                mask=msk,
+                threshold=0.72,
+                scale=self.mapper.metrics.scale,
+            )
+            if hit is not None and (best is None or hit[0] > best[1]):
+                best = (digit, hit[0], _offset_rect(roi_rect, hit[1]))
+        return best
+
+    # ------------------------------------------------------------------
+    # 3. Frontline Skill Availability (9 slots)
+    # ------------------------------------------------------------------
+
+    def detect_skills_available(self, frame: np.ndarray) -> tuple[list[bool], list[DetectionBox]]:
+        cd_tpl = self._ui_tpl("incd.png" if self.server == "JP" else "incd1.png")
+        freeze_tpl = self._ui_tpl("freeze1.png")
+        freeze_mask = self._ui_tpl("freeze1mask.png")
+
+        available: list[bool] = []
+        boxes: list[DetectionBox] = []
+        for idx in range(9):
+            rect = self.mapper.get_roi("skill_cd", idx)
+            roi = crop_roi(frame, rect)
+            roi_40 = cv2.resize(roi, (40, 40), interpolation=cv2.INTER_AREA)
+
+            on_cd = False
+            score = 0.0
+            if cd_tpl is not None:
+                hit = match_template(roi_40, cd_tpl, threshold=0.62, scale=1.0)
+                if hit is not None:
+                    on_cd = True
+                    score = hit[0]
+            if not on_cd and freeze_tpl is not None:
+                roi_50 = cv2.resize(roi, (50, 50), interpolation=cv2.INTER_AREA)
+                hit = match_template(
+                    roi_50, freeze_tpl, mask=freeze_mask, threshold=0.62, scale=1.0
+                )
+                if hit is not None:
+                    on_cd = True
+                    score = hit[0]
+
+            is_ok = not on_cd
+            available.append(is_ok)
+            boxes.append(
+                DetectionBox(
+                    label=f"S{idx + 1}:{'OK' if is_ok else 'CD'}",
+                    rect=rect,
+                    score=score,
+                    category="skill",
+                    color_bgr=COLOR_SKILL_OK if is_ok else COLOR_SKILL_CD,
+                )
+            )
+        return available, boxes
+
+    # ------------------------------------------------------------------
+    # 4. Frontline NP Gauge Digit Recognition (3 servants)
+    # ------------------------------------------------------------------
+
+    def detect_np_gauges(self, frame: np.ndarray) -> tuple[list[int | None], list[DetectionBox]]:
+        cfg = self.mapper.layout["rois"]["np_digits"]
+        anchor = cfg.get("anchor", "skill")
+        base_x1 = int(cfg["base_x1"])
+        base_x2 = int(cfg["base_x2"])
+        y1 = int(cfg["y1"])
+        y2 = int(cfg["y2"])
+        stride = int(cfg["servant_stride"])
+        step_dx = int(cfg["digit_step_dx"])
+        step_one = int(cfg["digit_step_one_dx"])
+        thresh = float(cfg.get("threshold", 0.65))
+
+        digit_tpls = [
+            (d, self._ui_tpl(f"digits/{d}.png"), self._ui_tpl(f"digits/mask{d}.png"))
+            for d in range(10)
+        ]
+
+        results: list[int | None] = []
+        boxes: list[DetectionBox] = []
+
+        for svt_i in range(3):
+            digits_found: list[int | None] = [None, None, None]
+            dx = 0
+            span_rect: Rect | None = None
+
+            for place in range(3):
+                vx1 = base_x1 + svt_i * stride - dx
+                vx2 = base_x2 + svt_i * stride - dx
+                rect = self.mapper.map_rect((vx1, y1, vx2, y2), anchor)
+                roi = crop_roi(frame, rect)
+                # Normalize digit crop back to 1920x1080 template scale
+                scale = self.mapper.metrics.scale
+                if abs(scale - 1.0) > 1e-3 and scale > 0:
+                    norm_w = max(2, round(roi.shape[1] / scale))
+                    norm_h = max(2, round(roi.shape[0] / scale))
+                    roi = cv2.resize(roi, (norm_w, norm_h), interpolation=cv2.INTER_CUBIC)
+
+                best_d: int | None = None
+                best_score = -1.0
+                for d, tpl, msk in digit_tpls:
+                    if tpl is None:
+                        continue
+                    hit = match_template(roi, tpl, mask=msk, threshold=thresh, scale=1.0)
+                    if hit is not None and hit[0] > best_score:
+                        best_score = hit[0]
+                        best_d = d
+
+                digits_found[place] = best_d
+                if best_d is not None:
+                    span_rect = (
+                        rect
+                        if span_rect is None
+                        else (
+                            min(span_rect[0], rect[0]),
+                            min(span_rect[1], rect[1]),
+                            max(span_rect[2], rect[2]),
+                            max(span_rect[3], rect[3]),
+                        )
+                    )
+                    dx += step_one if best_d == 1 else step_dx
+                else:
+                    break
+
+            if digits_found[0] is None:
+                results.append(None)
+            else:
+                val = (
+                    digits_found[0]
+                    + (digits_found[1] or 0) * 10
+                    + (digits_found[2] or 0) * 100
+                )
+                results.append(val)
+                if span_rect is not None:
+                    boxes.append(
+                        DetectionBox(
+                            label=f"NP{svt_i + 1}:{val}%",
+                            rect=span_rect,
+                            score=1.0,
+                            category="np",
+                            color_bgr=COLOR_NP,
+                        )
+                    )
+
+        return results, boxes
+
+    # ------------------------------------------------------------------
+    # 5. Frontline Support Badge & Command Card Recognition (5 cards)
+    # ------------------------------------------------------------------
+
+    def detect_support_slot(
+        self, frame: np.ndarray, *, stage: BattleStage = "battle_main"
+    ) -> int | None:
+        """Detect which frontline slot (0..2) carries the +SUPPORT badge."""
+        scale = self.mapper.metrics.scale
+        if stage == "battle_main":
+            tpl = self._ui_tpl("assist1.png")
+            if tpl is None:
+                return None
+            best_slot: int | None = None
+            best_score = 0.0
+            for slot in range(3):
+                rect = self.mapper.map_rect((160 + slot * 480, 560, 520 + slot * 480, 720), "skill")
+                hit = match_template(crop_roi(frame, rect), tpl, threshold=0.68, scale=scale)
+                if hit is not None and hit[0] > best_score:
+                    best_score = hit[0]
+                    best_slot = slot
+            if best_slot is not None:
+                self._last_support_slot = best_slot
+            return best_slot
+
+        if stage == "battle_cards":
+            # When directly inspecting battle_cards, check the top NP card badges if any NP is ready
+            tpl = self._ui_tpl("assist.png")
+            if tpl is None:
+                return self._last_support_slot
+            for slot in range(3):
+                cx = 618 + slot * 347
+                rect = self.mapper.map_rect((cx - 170, 120, cx + 170, 320), "cmdCard")
+                hit = match_template(crop_roi(frame, rect), tpl, threshold=0.78, scale=scale)
+                if hit is not None:
+                    self._last_support_slot = slot
+                    return slot
+            return self._last_support_slot
+
+        return self._last_support_slot
+
+    def detect_card_crit_rate(self, frame: np.ndarray, card_index: int) -> int:
+        """Recognize command card crit star percentage (0..100 in 10% steps)."""
+        crit_dir = self.shared_dir / "crit_digits"
+        crit_lbl = load_image(crit_dir / "critical.png")
+        if crit_lbl is None:
+            return 0
+
+        scale = self.mapper.metrics.scale
+        if scale <= 0:
+            return 0
+        # Use card layout virtual X directly from yaml to stay anchor-consistent across aspect ratios
+        card_cfg = self.mapper.layout["rois"]["command_cards"][card_index]
+        vx1 = int(card_cfg["rect"][0])
+        anchor = card_cfg.get("anchor", "cmdCard")
+
+        def _crop_1080(vrect: tuple[int, int, int, int]) -> np.ndarray:
+            roi = crop_roi(frame, self.mapper.map_rect(vrect, anchor))
+            if roi.size == 0:
+                return roi
+            tw = max(2, round(roi.shape[1] / scale))
+            th = max(2, round(roi.shape[0] / scale))
+            if abs(scale - 1.0) > 1e-3:
+                return cv2.resize(roi, (tw, th), interpolation=cv2.INTER_AREA)
+            return roi
+
+        # Gate 1: golden "CRITICAL" label right below the percentage digits
+        roi_lbl = _crop_1080((vx1, 582, vx1 + 160, 624))
+        if (
+            roi_lbl.size == 0
+            or roi_lbl.shape[0] < crit_lbl.shape[0]
+            or roi_lbl.shape[1] < crit_lbl.shape[1]
+        ):
+            return 0
+        lbl_res = cv2.matchTemplate(roi_lbl, crit_lbl, cv2.TM_CCOEFF_NORMED)
+        _, lbl_score, _, _ = cv2.minMaxLoc(lbl_res)
+        if not np.isfinite(lbl_score) or float(lbl_score) < 0.58:
+            return 0
+
+        # Gate 2: hundreds digit "1" -> 100%
+        h1_tpl = load_image(crit_dir / "h1.png", gray=True)
+        h1_msk = load_image(crit_dir / "mask_h1.png", gray=True)
+        roi_h_bgr = _crop_1080((vx1 + 10, 542, vx1 + 75, 604))
+        if h1_tpl is not None and roi_h_bgr.size > 0:
+            roi_h = cv2.cvtColor(roi_h_bgr, cv2.COLOR_BGR2GRAY)
+            if roi_h.shape[0] >= h1_tpl.shape[0] and roi_h.shape[1] >= h1_tpl.shape[1]:
+                res_h = cv2.matchTemplate(roi_h, h1_tpl, cv2.TM_CCOEFF_NORMED, mask=h1_msk)
+                _, h1_score, _, _ = cv2.minMaxLoc(res_h)
+                if np.isfinite(h1_score) and float(h1_score) >= 0.66:
+                    return 100
+
+        # Gate 3: tens digit "1".."9" -> 10%..90%
+        roi_t_bgr = _crop_1080((vx1 + 35, 542, vx1 + 122, 604))
+        if roi_t_bgr.size == 0:
+            return 0
+        roi_t = cv2.cvtColor(roi_t_bgr, cv2.COLOR_BGR2GRAY)
+        best_digit = 0
+        best_score = -1.0
+        for d in range(1, 10):
+            tpl = load_image(crit_dir / f"{d}.png", gray=True)
+            msk = load_image(crit_dir / f"mask{d}.png", gray=True)
+            if tpl is None or roi_t.shape[0] < tpl.shape[0] or roi_t.shape[1] < tpl.shape[1]:
+                continue
+            res_t = cv2.matchTemplate(roi_t, tpl, cv2.TM_CCOEFF_NORMED, mask=msk)
+            _, mx, _, _ = cv2.minMaxLoc(res_t)
+            if np.isfinite(mx) and float(mx) > best_score:
+                best_score = float(mx)
+                best_digit = d
+
+        return best_digit * 10 if best_score >= 0.50 else 0
+
+    def recognize_command_cards(
+        self,
+        frame: np.ndarray,
+        frontline_svt_ids: list[int | None] | None = None,
+        *,
+        support_slot: int | None = None,
+    ) -> tuple[list[CommandCardInfo], list[DetectionBox]]:
+        """Identify color, affinity, seal, crit rate, and narrow-pool servant owner for all 5 cards."""
+        color_tpls = {
+            "B": self._ui_tpl("Buster.png"),
+            "A": self._ui_tpl("Arts.png"),
+            "Q": self._ui_tpl("Quick.png"),
+        }
+        weak_tpl = self._ui_tpl("weak.png")
+        resist_tpl = self._ui_tpl("resist.png")
+        freeze_tpl = self._ui_tpl("freeze.png")
+        assist_tpl = self._ui_tpl("assist.png")
+        assist1_tpl = self._ui_tpl("assist1.png")
+
+        # Resolve which frontline slot (0..2) is the support servant (for duplicate-servant disambiguation)
+        resolved_support_slot = (
+            support_slot
+            if support_slot is not None
+            else self.detect_support_slot(frame, stage="battle_cards")
+        )
+
+        # Load narrow-pool cached servant templates for ONLY the 3 active frontline servants
+        # Deduplicate template matching by svt_id, keeping all frontline slots that share that svt_id
+        svt_slots_map: dict[int, list[int]] = {}
+        svt_pool: list[tuple[int, list[tuple[np.ndarray, float]]]] = []
+        if frontline_svt_ids and self.atlas_cache is not None:
+            for slot_idx, sid in enumerate(frontline_svt_ids[:3]):
+                if sid is None:
+                    continue
+                if sid not in svt_slots_map:
+                    tpls = self._load_servant_card_templates(sid)
+                    if tpls:
+                        svt_slots_map[sid] = [slot_idx]
+                        svt_pool.append((sid, tpls))
+                else:
+                    svt_slots_map[sid].append(slot_idx)
+
+        cards: list[CommandCardInfo] = []
+        boxes: list[DetectionBox] = []
+        scale = self.mapper.metrics.scale
+
+        for idx in range(5):
+            card_rect = self.mapper.get_roi("command_cards", idx)
+            card_roi = crop_roi(frame, card_rect)
+
+            # 1) Card Color (B/A/Q)
+            best_color: Literal["B", "A", "Q"] | None = None
+            best_color_score = -1.0
+            for c_key, tpl in color_tpls.items():
+                if tpl is None:
+                    continue
+                hit = match_template(card_roi, tpl, threshold=0.62, scale=scale)
+                if hit is not None and hit[0] > best_color_score:
+                    best_color_score = hit[0]
+                    best_color = c_key  # type: ignore[assignment]
+
+            # 2) Weak / Resist
+            wr_rect = self.mapper.get_roi("weak_resist", idx)
+            wr_roi = crop_roi(frame, wr_rect)
+            affinity: Literal["weak", "resist", "normal"] = "normal"
+            if weak_tpl is not None and match_template(wr_roi, weak_tpl, threshold=0.72, scale=scale):
+                affinity = "weak"
+            elif resist_tpl is not None and match_template(wr_roi, resist_tpl, threshold=0.72, scale=scale):
+                affinity = "resist"
+
+            # 3) Sealed / Frozen
+            sealed = bool(
+                freeze_tpl is not None
+                and match_template(card_roi, freeze_tpl, threshold=0.75, scale=scale) is not None
+            )
+
+            # 4) Support badge on card (+SUPPORT)
+            is_support_card = bool(
+                (assist_tpl is not None and match_template(card_roi, assist_tpl, threshold=0.75, scale=scale))
+                or (assist1_tpl is not None and match_template(card_roi, assist1_tpl, threshold=0.75, scale=scale))
+            )
+
+            # 5) Crit Star Percentage (0..100%)
+            crit_rate = self.detect_card_crit_rate(frame, idx)
+
+            # 6) Narrow-pool Servant Owner + Duplicate-Servant Support Disambiguation
+            best_slot: int | None = None
+            best_svt_id: int | None = None
+            best_svt_score = -1.0
+            for sid, tpls in svt_pool:
+                for tpl, tpl_scale_mul in tpls:
+                    hit = match_template(card_roi, tpl, threshold=0.45, scale=scale * tpl_scale_mul)
+                    if hit is not None and hit[0] > best_svt_score:
+                        best_svt_score = hit[0]
+                        best_svt_id = sid
+
+            if best_svt_id is not None:
+                candidate_slots = svt_slots_map.get(best_svt_id, [])
+                if len(candidate_slots) == 1:
+                    best_slot = candidate_slots[0]
+                elif len(candidate_slots) > 1:
+                    if resolved_support_slot is not None and resolved_support_slot in candidate_slots:
+                        if is_support_card:
+                            best_slot = resolved_support_slot
+                        else:
+                            non_sup = [s for s in candidate_slots if s != resolved_support_slot]
+                            best_slot = non_sup[0] if non_sup else candidate_slots[0]
+                    else:
+                        best_slot = candidate_slots[0]
+
+            # If card explicitly has +SUPPORT badge and support_slot is known, trust it as fallback
+            if best_slot is None and is_support_card and resolved_support_slot is not None:
+                best_slot = resolved_support_slot
+                if frontline_svt_ids and 0 <= resolved_support_slot < len(frontline_svt_ids):
+                    best_svt_id = frontline_svt_ids[resolved_support_slot]
+
+            info = CommandCardInfo(
+                index=idx,
+                color=best_color,
+                servant_slot=best_slot,
+                svt_id=best_svt_id,
+                is_support_card=is_support_card,
+                affinity=affinity,
+                sealed=sealed,
+                crit_rate=crit_rate,
+                servant_score=max(0.0, best_svt_score),
+            )
+            cards.append(info)
+
+            color_bgr = (
+                COLOR_CARD_B
+                if best_color == "B"
+                else COLOR_CARD_A
+                if best_color == "A"
+                else COLOR_CARD_Q
+                if best_color == "Q"
+                else COLOR_STAGE
+            )
+            slot_tag = f"S{(best_slot + 1)}" if best_slot is not None else "?"
+            sup_tag = " SUP" if is_support_card else ""
+            aff_tag = " WK" if affinity == "weak" else (" RS" if affinity == "resist" else "")
+            crit_tag = f" {crit_rate}%" if crit_rate > 0 else ""
+            boxes.append(
+                DetectionBox(
+                    label=f"C{idx + 1}:{slot_tag}{best_color or '?'}{sup_tag}{aff_tag}{crit_tag}",
+                    rect=card_rect,
+                    score=max(best_color_score, best_svt_score, 0.0),
+                    category="card",
+                    color_bgr=color_bgr,
+                    extra=info.to_dict(),
+                )
+            )
+
+        return cards, boxes
+
+    def _load_servant_card_templates(self, svt_id: int) -> list[tuple[np.ndarray, float]]:
+        if self.atlas_cache is None:
+            return []
+        paths = self.atlas_cache.list_entity_assets("servant", svt_id, "commands")
+        if not paths:
+            paths = self.atlas_cache.list_entity_assets("servant", svt_id, "faces")
+        loaded: list[tuple[np.ndarray, float]] = []
+        for path in paths.values():
+            img = load_image(path)
+            if img is None:
+                continue
+            h, w = img.shape[:2]
+            if h >= 220 and w >= 220:
+                # Atlas 256x256 command artwork renders at ~290x290 (1.13x) on 1920x1080
+                crop = img[int(h * 0.14) : int(h * 0.62), int(w * 0.18) : int(w * 0.82)]
+                loaded.append((crop, 290.0 / w))
+            else:
+                loaded.append((img, 1.0))
+        return loaded
+
+    # ------------------------------------------------------------------
+    # 6. Full Frame Analysis (used by BattleEngine & Live Debug UI)
+    # ------------------------------------------------------------------
+
+    def analyze_frame(
+        self,
+        frame: np.ndarray,
+        *,
+        frontline_svt_ids: list[int | None] | None = None,
+        support_slot: int | None = None,
+    ) -> FrameAnalysis:
+        h, w = frame.shape[:2]
+        if (w, h) != (self.mapper.metrics.width, self.mapper.metrics.height):
+            self.mapper.update_screen_size(w, h)
+
+        stage, boxes = self.detect_stage(frame)
+        analysis = FrameAnalysis(stage=stage, boxes=boxes)
+
+        if stage == "battle_main":
+            wave, total, wave_boxes = self.detect_wave(frame)
+            nps, np_boxes = self.detect_np_gauges(frame)
+            skills, skill_boxes = self.detect_skills_available(frame)
+            sup_slot = (
+                support_slot
+                if support_slot is not None
+                else self.detect_support_slot(frame, stage="battle_main")
+            )
+            analysis.wave = wave
+            analysis.total_waves = total
+            analysis.np_gauges = nps
+            analysis.skills_available = skills
+            analysis.support_slot = sup_slot
+            analysis.boxes.extend(wave_boxes)
+            analysis.boxes.extend(np_boxes)
+            analysis.boxes.extend(skill_boxes)
+        elif stage == "battle_cards":
+            wave, total, wave_boxes = self.detect_wave(frame)
+            nps, np_boxes = self.detect_np_gauges(frame)
+            sup_slot = (
+                support_slot
+                if support_slot is not None
+                else self.detect_support_slot(frame, stage="battle_cards")
+            )
+            cards, card_boxes = self.recognize_command_cards(
+                frame,
+                frontline_svt_ids,
+                support_slot=sup_slot,
+            )
+            analysis.wave = wave
+            analysis.total_waves = total
+            analysis.np_gauges = nps
+            analysis.support_slot = sup_slot
+            analysis.cards = cards
+            analysis.boxes.extend(wave_boxes)
+            analysis.boxes.extend(np_boxes)
+            analysis.boxes.extend(card_boxes)
+
+        return analysis

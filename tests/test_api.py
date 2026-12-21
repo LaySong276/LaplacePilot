@@ -1,0 +1,107 @@
+"""FastAPI REST & WebSocket endpoint tests for M2."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from backend.api.app import create_app
+from backend.config import AppSettings
+from backend.core.laplace import LaplaceCompiler, decode_laplace_share
+from tests.test_laplace_and_atlas import SAMPLE_SHARE_URL
+
+
+def test_settings_and_plans_crud_api(tmp_path: Path) -> None:
+    app = create_app(AppSettings(data_dir=tmp_path))
+    client = TestClient(app)
+
+    # Health
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+    # Update settings with proxy & server
+    r = client.put(
+        "/api/settings",
+        json={
+            "server": "CN",
+            "proxy": "http://127.0.0.1:8080",
+            "adb_path": None,
+            "last_device_serial": None,
+            "apple_priority": ["gold", "silver"],
+            "allow_other_apple": True,
+            "clear_ap_after_target": False,
+            "stop_on_full_bond": True,
+        },
+    )
+    assert r.status_code == 200
+    assert r.json()["proxy"] == "http://127.0.0.1:8080"
+    assert client.get("/api/settings").json()["server"] == "CN"
+
+    # Seed a compiled BattlePlan via PlanStore and verify CRUD + support toggle
+    share = decode_laplace_share(SAMPLE_SHARE_URL)
+    plan = LaplaceCompiler().compile(share, server="JP")
+    saved = app.state.ctx.plan_store.save(plan)
+    assert saved.plan_id is not None
+
+    r = client.get("/api/plans")
+    assert r.status_code == 200
+    assert len(r.json()) == 1
+    assert r.json()[0]["plan_id"] == saved.plan_id
+
+    # Mark slot 1 (Koyanskaya) as support -> all 3 skills used in sample replay -> [10, 10, 10]
+    r = client.post(f"/api/plans/{saved.plan_id}/support", json={"slot": 1, "mode": "servant_only"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["assist"]["slot"] == 1
+    assert body["assist"]["svt_id"] == 604200
+    assert body["assist"]["used_skill_indices"] == [0, 1, 2]
+    assert body["assist"]["min_skill_lvs"] == [10, 10, 10]
+    assert body["assist"]["check_td_lv"] is False
+    assert body["team_check"]["script_uses_master_skill"] is True
+    assert any(m["slot"] == 1 and m["is_support"] for m in body["team"])
+
+    # Mark slot 0 (Draco, NP5, casts NP in T2) as support -> auto checks NP5
+    r = client.post(f"/api/plans/{saved.plan_id}/support", json={"slot": 0})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["assist"]["mode"] == "servant_ce"
+    assert body["assist"]["check_td_lv"] is True
+    assert body["assist"]["min_td_lv"] == 5
+
+    # Update plan name via PUT
+    body["name"] = "测试速刷剧本"
+    r = client.put(f"/api/plans/{saved.plan_id}", json=body)
+    assert r.status_code == 200
+    assert r.json()["name"] == "测试速刷剧本"
+
+    # Delete plan
+    r = client.delete(f"/api/plans/{saved.plan_id}")
+    assert r.status_code == 200
+    assert r.json()["deleted"] is True
+    assert client.get(f"/api/plans/{saved.plan_id}").status_code == 404
+
+
+def test_cache_alias_and_monitor_websocket(tmp_path: Path) -> None:
+    app = create_app(AppSettings(data_dir=tmp_path))
+    atlas = app.state.ctx.atlas_service()
+    atlas.cache.upsert_entity("servant", 2801400, "JP", {"id": 2801400, "name": "卑弥呼＆壱与"})
+
+    client = TestClient(app)
+
+    r = client.post(
+        "/api/cache/alias",
+        json={"entity_type": "servant", "entity_id": 2801400, "alias_name": "卑弥呼与壹与"},
+    )
+    assert r.status_code == 200
+
+    rows = client.get("/api/cache/entities").json()
+    assert len(rows) == 1
+    assert rows[0]["alias_name"] == "卑弥呼与壹与"
+
+    with client.websocket_connect("/ws/monitor") as ws:
+        welcome = ws.receive_json()
+        assert welcome["type"] == "status"
+        ws.send_text("ping")
+        assert ws.receive_json() == {"type": "pong"}

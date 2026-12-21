@@ -1,0 +1,678 @@
+"""Compiler converting deterministic Chaldea Laplace replays into resilient BattlePlan IR."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+import yaml
+
+from backend.config import PROJECT_ROOT, ServerRegion
+from backend.core.laplace.models import (
+    CARD_TYPE_TO_COLOR,
+    AssistFilter,
+    BattlePlan,
+    CardColor,
+    CardSelectionPlan,
+    CardSlotRule,
+    EnemyTargetAction,
+    FallbackCardMode,
+    LaplaceAction,
+    LaplaceAttackCard,
+    LaplaceServant,
+    LaplaceShareData,
+    MysticCodePlan,
+    OrderChangeAction,
+    QuestInfo,
+    SkillAction,
+    TeamCheckConfig,
+    TeamMember,
+    TurnAction,
+    TurnPlan,
+)
+
+
+@dataclass(slots=True)
+class SkillMetaHint:
+    """Resolved skill behavior metadata (typically supplied by Atlas Academy)."""
+
+    skill_id: int | None = None
+    name: str | None = None
+    icon: str | None = None
+    needs_ally_target: bool = False
+    is_order_change: bool = False
+    resolved: bool = False
+
+
+@dataclass(slots=True)
+class EntityDisplayHint:
+    """Display metadata for a servant, CE, mystic code, or quest."""
+
+    name: str | None = None
+    name_cn: str | None = None
+    class_name: str | None = None
+    icon_or_face: str | None = None
+    extra_icons: list[str | None] = field(default_factory=list)
+    spot_name: str | None = None
+    war_name: str | None = None
+    waves: int | None = None
+
+
+class SkillMetadataProvider(Protocol):
+    """Protocol decoupling LaplaceCompiler from Atlas Academy I/O."""
+
+    def get_servant_display(self, svt_id: int) -> EntityDisplayHint | None: ...
+
+    def get_equip_display(self, ce_id: int) -> EntityDisplayHint | None: ...
+
+    def get_mc_display(self, mc_id: int) -> EntityDisplayHint | None: ...
+
+    def get_quest_display(self, quest_id: int, phase: int) -> EntityDisplayHint | None: ...
+
+    def get_servant_skill_hint(
+        self,
+        svt_id: int,
+        skill_index: int,
+        skill_id: int | None = None,
+    ) -> SkillMetaHint | None: ...
+
+    def get_mc_skill_hint(self, mc_id: int, skill_index: int) -> SkillMetaHint | None: ...
+
+
+class LaplaceCompiler:
+    """Compile a `LaplaceShareData` replay into a resilient, UI-editable `BattlePlan`."""
+
+    def __init__(self, special_skills_path: Path | None = None) -> None:
+        self._special_skills_path = (
+            special_skills_path or PROJECT_ROOT / "backend" / "layouts" / "special_skills.yaml"
+        )
+        self._special_skills = self._load_special_skills()
+
+    def _load_special_skills(self) -> dict[int, dict[int, dict]]:
+        if not self._special_skills_path.is_file():
+            return {}
+        raw = yaml.safe_load(self._special_skills_path.read_text(encoding="utf-8")) or {}
+        servants = raw.get("servants") or {}
+        parsed: dict[int, dict[int, dict]] = {}
+        for svt_id, cfg in servants.items():
+            skills_cfg = (cfg or {}).get("skills") or {}
+            parsed[int(svt_id)] = {int(k): v for k, v in skills_cfg.items()}
+        return parsed
+
+    def compile(
+        self,
+        share: LaplaceShareData,
+        *,
+        metadata: SkillMetadataProvider | None = None,
+        server: ServerRegion = "JP",
+        source_url: str | None = None,
+        plan_name: str | None = None,
+    ) -> BattlePlan:
+        warnings: list[str] = []
+
+        # 1. Quest metadata
+        quest_info: QuestInfo | None = None
+        if share.quest is not None:
+            q_hint = (
+                metadata.get_quest_display(share.quest.id, share.quest.phase)
+                if metadata
+                else None
+            )
+            quest_info = QuestInfo(
+                quest_id=share.quest.id,
+                phase=share.quest.phase,
+                enemy_hash=share.quest.enemyHash,
+                name=q_hint.name if q_hint else None,
+                name_cn=q_hint.name_cn if q_hint else None,
+                spot_name=q_hint.spot_name if q_hint else None,
+                war_name=q_hint.war_name if q_hint else None,
+                waves=q_hint.waves if q_hint else None,
+            )
+
+        # 2. Mystic Code
+        mc_plan: MysticCodePlan | None = None
+        if share.team.mysticCode is not None:
+            mc_id = share.team.mysticCode.mysticCodeId
+            mc_hint = metadata.get_mc_display(mc_id) if metadata else None
+            mc_plan = MysticCodePlan(
+                mc_id=mc_id,
+                level=share.team.mysticCode.level,
+                name=mc_hint.name if mc_hint else None,
+                name_cn=mc_hint.name_cn if mc_hint else None,
+                figure_asset=mc_hint.icon_or_face if mc_hint else None,
+                skill_icons=list(mc_hint.extra_icons) if mc_hint else [],
+            )
+
+        # 3. Team members (slots 0..2 frontline, 3..5 backline)
+        team_members: list[TeamMember] = []
+        slot_svts: list[LaplaceServant | None] = [None] * 6
+
+        for idx, svt in enumerate(share.team.onFieldSvts[:3]):
+            if svt is not None:
+                slot_svts[idx] = svt
+                team_members.append(self._build_team_member(idx, svt, metadata))
+
+        for idx, svt in enumerate(share.team.backupSvts[:3]):
+            abs_slot = idx + 3
+            if svt is not None:
+                slot_svts[abs_slot] = svt
+                team_members.append(self._build_team_member(abs_slot, svt, metadata))
+
+        # 4. Walk actions and split into turns on each "attack" action
+        turns: list[TurnPlan] = []
+        current_actions: list[TurnAction] = []
+        current_notes: list[str] = []
+        current_enemy_target: int = 0
+        turn_index = 1
+
+        # Track live slot mapping across order-change swaps
+        live_slots: list[LaplaceServant | None] = list(slot_svts)
+
+        def snapshot_frontline_ids() -> list[int | None]:
+            return [s.svtId if s is not None else None for s in live_slots[:3]]
+
+        turn_start_frontline = snapshot_frontline_ids()
+
+        for action in share.actions:
+            if action.type == "attack":
+                # Check if enemy target changed right before attack
+                if (
+                    action.options.enemyTarget is not None
+                    and action.options.enemyTarget != current_enemy_target
+                ):
+                    current_enemy_target = action.options.enemyTarget
+                    current_actions.append(EnemyTargetAction(enemy_index=current_enemy_target))
+
+                card_plan, card_notes = self._compile_card_plan(
+                    action.attacks,
+                    live_slots[:3],
+                )
+                current_notes.extend(card_notes)
+
+                expected_wave = turn_index
+                if quest_info and quest_info.waves and expected_wave > quest_info.waves:
+                    expected_wave = quest_info.waves
+
+                turns.append(
+                    TurnPlan(
+                        turn_index=turn_index,
+                        expected_wave=expected_wave,
+                        active_frontline_svt_ids=turn_start_frontline,
+                        actions=current_actions,
+                        cards=card_plan,
+                        notes=current_notes,
+                    )
+                )
+                turn_index += 1
+                current_actions = []
+                current_notes = []
+                turn_start_frontline = snapshot_frontline_ids()
+                continue
+
+            # Enemy target change prior to a skill
+            if (
+                action.options.enemyTarget is not None
+                and action.options.enemyTarget != current_enemy_target
+            ):
+                current_enemy_target = action.options.enemyTarget
+                current_actions.append(EnemyTargetAction(enemy_index=current_enemy_target))
+
+            if action.type == "skill":
+                compiled_action, swap_pair, note = self._compile_skill_action(
+                    action=action,
+                    live_slots=live_slots,
+                    mc_id=mc_plan.mc_id if mc_plan else None,
+                    metadata=metadata,
+                )
+                if compiled_action is not None:
+                    current_actions.append(compiled_action)
+                if note:
+                    current_notes.append(note)
+                if swap_pair is not None:
+                    f_slot, b_slot = swap_pair
+                    live_slots[f_slot], live_slots[b_slot] = live_slots[b_slot], live_slots[f_slot]
+            elif action.type in ("orderChange", "order_change", "swap"):
+                front_slot = action.options.onFieldSvt if action.options.onFieldSvt is not None else 0
+                back_slot = action.options.subSvt if action.options.subSvt is not None else 3
+                if back_slot < 3:
+                    back_slot += 3
+                current_actions.append(
+                    OrderChangeAction(
+                        master_skill_index=action.skill if action.skill is not None else 2,
+                        front_slot=front_slot,
+                        back_slot=back_slot,
+                    )
+                )
+                live_slots[front_slot], live_slots[back_slot] = (
+                    live_slots[back_slot],
+                    live_slots[front_slot],
+                )
+            else:
+                warnings.append(f"Unsupported Laplace action type '{action.type}' skipped.")
+
+        # Handle trailing skills if the replay ended without a final attack
+        if current_actions:
+            turns.append(
+                TurnPlan(
+                    turn_index=turn_index,
+                    expected_wave=turn_index,
+                    active_frontline_svt_ids=turn_start_frontline,
+                    actions=current_actions,
+                    cards=CardSelectionPlan(fallback_mode="max_damage"),
+                    notes=current_notes + ["Trailing actions without attack record"],
+                )
+            )
+
+        # Derive readable default plan name
+        resolved_name = plan_name or share.team.name or self._default_plan_name(team_members, quest_info)
+
+        has_any_crit = share.isCritTeam or any(t.cards.is_crit_turn for t in turns)
+
+        plan = BattlePlan(
+            name=resolved_name,
+            server=server,
+            source_url=source_url,
+            quest=quest_info,
+            mystic_code=mc_plan,
+            team=team_members,
+            turns=turns,
+            extra_turn_fallback="max_crit_damage" if has_any_crit else "max_damage",
+            is_crit_team=has_any_crit,
+            warnings=warnings,
+        )
+        return recompute_assist_and_team_check(plan, inferred_from_share=True)
+
+    def _build_team_member(
+        self,
+        slot: int,
+        svt: LaplaceServant,
+        metadata: SkillMetadataProvider | None,
+    ) -> TeamMember:
+        svt_hint = metadata.get_servant_display(svt.svtId) if metadata else None
+        ce_id = svt.resolved_ce_id
+        ce_hint = metadata.get_equip_display(ce_id) if (metadata and ce_id) else None
+        is_support = (svt.supportType or "none").lower() != "none"
+
+        return TeamMember(
+            slot=slot,
+            svt_id=svt.svtId,
+            name=svt_hint.name if svt_hint else None,
+            name_cn=svt_hint.name_cn if svt_hint else None,
+            class_name=svt_hint.class_name if svt_hint else None,
+            limit_count=svt.limitCount,
+            lv=svt.lv,
+            td_lv=svt.tdLv,
+            skill_ids=list(svt.skillIds),
+            skill_lvs=list(svt.skillLvs),
+            append_lvs=list(svt.appendLvs),
+            ce_id=ce_id,
+            ce_name=ce_hint.name if ce_hint else None,
+            ce_name_cn=ce_hint.name_cn if ce_hint else None,
+            ce_limit_break=svt.resolved_ce_limit_break,
+            is_support=is_support,
+            support_type=svt.supportType,
+            face_asset=svt_hint.icon_or_face if svt_hint else None,
+            ce_asset=ce_hint.icon_or_face if ce_hint else None,
+        )
+
+    def _compile_skill_action(
+        self,
+        *,
+        action: LaplaceAction,
+        live_slots: list[LaplaceServant | None],
+        mc_id: int | None,
+        metadata: SkillMetadataProvider | None,
+    ) -> tuple[TurnAction | None, tuple[int, int] | None, str | None]:
+        skill_idx = action.skill if action.skill is not None else 0
+
+        # Master skill (no `svt` field)
+        if action.svt is None:
+            hint = metadata.get_mc_skill_hint(mc_id, skill_idx) if (metadata and mc_id) else None
+            if hint and hint.is_order_change:
+                front_slot = (
+                    action.options.onFieldSvt
+                    if action.options.onFieldSvt is not None
+                    else (action.options.playerTarget or 0)
+                )
+                back_slot = action.options.subSvt if action.options.subSvt is not None else 3
+                if back_slot < 3:
+                    back_slot += 3
+                return (
+                    OrderChangeAction(
+                        master_skill_index=skill_idx,
+                        front_slot=front_slot,
+                        back_slot=back_slot,
+                        skill_name=hint.name,
+                        skill_icon=hint.icon,
+                    ),
+                    (front_slot, back_slot),
+                    None,
+                )
+
+            needs_target = hint.needs_ally_target if (hint and hint.resolved) else (
+                action.options.playerTarget is not None
+            )
+            return (
+                SkillAction(
+                    source="master",
+                    slot=None,
+                    svt_id=None,
+                    skill_index=skill_idx,
+                    skill_id=hint.skill_id if hint else None,
+                    skill_name=hint.name if hint else None,
+                    skill_icon=hint.icon if hint else None,
+                    needs_ally_target=needs_target,
+                    ally_target=action.options.playerTarget if needs_target else None,
+                    target_inferred=bool(hint and hint.resolved),
+                ),
+                None,
+                None,
+            )
+
+        # Servant skill
+        slot = action.svt
+        svt = live_slots[slot] if 0 <= slot < len(live_slots) else None
+        svt_id = svt.svtId if svt else None
+        skill_id = (
+            svt.skillIds[skill_idx]
+            if (svt and 0 <= skill_idx < len(svt.skillIds))
+            else None
+        )
+
+        hint = (
+            metadata.get_servant_skill_hint(svt_id, skill_idx, skill_id)
+            if (metadata and svt_id is not None)
+            else None
+        )
+
+        special_choice: str | None = None
+        note: str | None = None
+        if svt_id is not None and svt_id in self._special_skills:
+            special_cfg = self._special_skills[svt_id].get(skill_idx)
+            if special_cfg:
+                special_choice = special_cfg.get("default_option")
+                note = f"从者 {svt_id} 技能 {skill_idx + 1} 含二段选择弹窗，默认选择: {special_choice}"
+
+        needs_target = hint.needs_ally_target if (hint and hint.resolved) else False
+        ally_target = action.options.playerTarget if needs_target else None
+
+        return (
+            SkillAction(
+                source="servant",
+                slot=slot,
+                svt_id=svt_id,
+                skill_index=skill_idx,
+                skill_id=skill_id or (hint.skill_id if hint else None),
+                skill_name=hint.name if hint else None,
+                skill_icon=hint.icon if hint else None,
+                needs_ally_target=needs_target,
+                ally_target=ally_target,
+                special_choice=special_choice,
+                target_inferred=bool(hint and hint.resolved),
+            ),
+            None,
+            note,
+        )
+
+    def _compile_card_plan(
+        self,
+        attacks: list[LaplaceAttackCard],
+        frontline: list[LaplaceServant | None],
+    ) -> tuple[CardSelectionPlan, list[str]]:
+        rules: list[CardSlotRule] = []
+        notes: list[str] = []
+
+        turn_attacks = attacks[:3]
+        np_count = sum(1 for a in turn_attacks if a.isTD)
+        crit_count = sum(1 for a in turn_attacks if (not a.isTD and a.critical))
+        is_crit_turn = crit_count > 0
+        first_np_pos = next((i for i, a in enumerate(turn_attacks) if a.isTD), None)
+
+        svt_counts: dict[int, int] = {}
+        for a in turn_attacks:
+            svt_counts[a.svt] = svt_counts.get(a.svt, 0) + 1
+        is_same_color_chain = len(turn_attacks) == 3 and len({a.cardType for a in turn_attacks}) == 1
+
+        for pos_idx, atk in enumerate(turn_attacks):
+            color: CardColor = CARD_TYPE_TO_COLOR.get(atk.cardType, "B")
+            svt = frontline[atk.svt] if 0 <= atk.svt < len(frontline) else None
+            svt_id = svt.svtId if svt else None
+
+            if atk.isTD:
+                rules.append(
+                    CardSlotRule(
+                        kind="np",
+                        servant_slot=atk.svt,
+                        svt_id=svt_id,
+                        preferred_color=color,
+                        prefer_crit=False,
+                        required=True,
+                        priority_cards=[f"{atk.svt}NP"],
+                    )
+                )
+            else:
+                # Command card is strictly intentional/required if:
+                # - marked critical in simulation, OR
+                # - placed before an NP (e.g. pre-NP Arts/Buster card), OR
+                # - pure command-card turn (no NP), OR
+                # - same-servant multi-card combo (Brave Chain / 2x same-servant cards), OR
+                # - intentional 3-card Color Chain (BBB / AAA / QQQ)
+                is_required = bool(
+                    atk.critical
+                    or first_np_pos is None
+                    or pos_idx < first_np_pos
+                    or svt_counts.get(atk.svt, 0) >= 2
+                    or is_same_color_chain
+                )
+                priority = self._build_card_priority(atk.svt, color, atk.critical)
+                rules.append(
+                    CardSlotRule(
+                        kind="command",
+                        servant_slot=atk.svt,
+                        svt_id=svt_id,
+                        preferred_color=color,
+                        prefer_crit=atk.critical,
+                        min_crit_rate=60 if atk.critical else 0,
+                        required=is_required,
+                        priority_cards=priority,
+                    )
+                )
+
+        required_cmd_count = sum(1 for r in rules if r.kind == "command" and r.required)
+        has_intentional_chain = any(c >= 2 for c in svt_counts.values()) or is_same_color_chain
+
+        # Choose sensible fallback strategy
+        fallback_mode: FallbackCardMode
+        avoid_chain = False
+        if is_crit_turn:
+            fallback_mode = "max_crit_damage"
+            notes.append(f"暴击输出回合（模拟记录含 {crit_count} 张暴击指令卡），优先匹配同从者同色高暴击卡")
+        elif (
+            np_count == 1
+            and first_np_pos == 0
+            and crit_count == 0
+            and required_cmd_count == 0
+            and not has_intentional_chain
+        ):
+            fallback_mode = "avoid_chain"
+            avoid_chain = True
+            notes.append("单宝具速刷回合，其余指令卡默认防同从者连携以节省动画时间")
+        elif required_cmd_count > 0:
+            fallback_mode = "max_damage"
+            notes.append(
+                f"含 {required_cmd_count} 张指定指令卡（不启用防连携），未发到目标卡时按「缺卡策略」处理"
+            )
+        else:
+            fallback_mode = "max_damage"
+
+        return (
+            CardSelectionPlan(
+                slots=rules,
+                fallback_mode=fallback_mode,
+                avoid_same_servant_chain=avoid_chain,
+                is_crit_turn=is_crit_turn,
+                color_first=not is_crit_turn,
+            ),
+            notes,
+        )
+
+    @staticmethod
+    def _build_card_priority(target_slot: int, color: CardColor, prefer_crit: bool) -> list[str]:
+        """Build ordered fallback tokens like ['0B', '0A', '0Q', '1B', '2B', ...]."""
+        other_colors: list[CardColor] = [c for c in ("B", "A", "Q") if c != color]
+        other_slots = [s for s in (0, 1, 2) if s != target_slot]
+
+        tokens: list[str] = [f"{target_slot}{color}"]
+        # Same servant, other colors first (keeps brave chain / buffed attacker priority)
+        for c in other_colors:
+            tokens.append(f"{target_slot}{c}")
+        # Other servants, same color next (keeps color chain / Buster first bonus)
+        for s in other_slots:
+            tokens.append(f"{s}{color}")
+        # Remaining cards
+        for c in other_colors:
+            for s in other_slots:
+                tokens.append(f"{s}{c}")
+        return tokens
+
+    @staticmethod
+    def _default_plan_name(
+        team_members: list[TeamMember],
+        quest: QuestInfo | None,
+    ) -> str:
+        front_names = [
+            m.name_cn or m.name or str(m.svt_id)
+            for m in team_members
+            if m.slot < 3
+        ]
+        team_str = " / ".join(front_names) if front_names else "FGO Team"
+        if quest and (quest.name_cn or quest.name):
+            return f"{quest.name_cn or quest.name} ({team_str})"
+        return team_str
+
+
+def recompute_assist_and_team_check(
+    plan: BattlePlan,
+    *,
+    mode_override: str | None = None,
+    inferred_from_share: bool = False,
+    preserve_policies: bool = False,
+) -> BattlePlan:
+    """Analyze actual script usage of Mystic Code and Support Servant across all turns.
+
+    - Detects whether any Master skill / Order Change is cast (`script_uses_master_skill`).
+    - Tracks frontline/backline swaps to identify which skills, NP, and cards of the
+      designated support servant are actually used in the script.
+    - Sets `assist.min_skill_lvs[i] = 10` for every support skill used in the script,
+      and `0` (ignored) for skills never cast.
+    - Configures smart default `assist.mode` and `check_td_lv` / `min_td_lv`.
+    """
+    support_member = next((m for m in plan.team if m.is_support), None)
+    support_slot = support_member.slot if support_member is not None else None
+
+    live_origin_slots: list[int] = [0, 1, 2, 3, 4, 5]
+    uses_master = False
+    used_support_skills: set[int] = set()
+    uses_support_np = False
+    uses_support_cards = False
+
+    for turn in plan.turns:
+        for action in turn.actions:
+            if isinstance(action, OrderChangeAction):
+                uses_master = True
+                f_slot, b_slot = action.front_slot, action.back_slot
+                live_origin_slots[f_slot], live_origin_slots[b_slot] = (
+                    live_origin_slots[b_slot],
+                    live_origin_slots[f_slot],
+                )
+            elif isinstance(action, SkillAction):
+                if action.source == "master":
+                    uses_master = True
+                elif (
+                    action.source == "servant"
+                    and action.slot is not None
+                    and support_slot is not None
+                    and 0 <= action.slot < 6
+                    and live_origin_slots[action.slot] == support_slot
+                ):
+                    used_support_skills.add(action.skill_index)
+
+        if support_slot is not None:
+            for rule in turn.cards.slots:
+                if rule.servant_slot is None or not (0 <= rule.servant_slot < 6):
+                    continue
+                if live_origin_slots[rule.servant_slot] != support_slot:
+                    continue
+                if rule.kind == "np":
+                    uses_support_np = True
+                elif rule.kind == "command" and (rule.prefer_crit or rule.required):
+                    uses_support_cards = True
+
+    uses_support_skill = len(used_support_skills) > 0
+    prev_check = plan.team_check
+    plan.team_check = TeamCheckConfig(
+        check_own_servants=prev_check.check_own_servants if preserve_policies else "auto",
+        check_mystic_code=prev_check.check_mystic_code if preserve_policies else "auto",
+        check_support_servant=prev_check.check_support_servant if preserve_policies else "auto",
+        script_uses_master_skill=uses_master,
+        script_uses_support_skill=uses_support_skill,
+        script_uses_support_np=uses_support_np,
+        script_uses_support_cards=uses_support_cards,
+    )
+
+    plan.warnings = [w for w in plan.warnings if "未标记助战槽位" not in w]
+
+    if support_member is None:
+        if inferred_from_share:
+            plan.warnings.append(
+                "Chaldea 分享记录中未标记助战槽位（supportType 均为 none），可在编队卡片点击“设助战”自动生成助战筛选规则。"
+            )
+        plan.assist = AssistFilter(
+            mode="any",
+            min_skill_lvs=[0, 0, 0],
+            used_skill_indices=[],
+            check_td_lv=False,
+            min_td_lv=1,
+            inferred_from_share=False,
+        )
+        return plan
+
+    used_in_battle = uses_support_skill or uses_support_np or uses_support_cards
+    if mode_override in ("servant_ce", "ce_only", "servant_only", "any"):
+        mode = mode_override
+    elif not used_in_battle and support_member.ce_id is not None:
+        # Support servant's skills/NP/cards are never used -> default to CE-only matching
+        mode = "ce_only"
+    elif support_member.ce_id is not None:
+        mode = "servant_ce"
+    else:
+        mode = "servant_only"
+
+    # Used skills default to Lv.10; unused skills default to 0 (ignored)
+    min_skill_lvs = [10 if idx in used_support_skills else 0 for idx in range(3)]
+    check_td_lv = uses_support_np and support_member.td_lv > 1
+    min_td_lv = max(1, min(5, support_member.td_lv)) if check_td_lv else 1
+
+    plan.assist = AssistFilter(
+        mode=mode,  # type: ignore[arg-type]
+        slot=support_member.slot,
+        svt_id=support_member.svt_id,
+        svt_name=support_member.name_cn or support_member.name,
+        class_name=support_member.class_name,
+        ce_id=support_member.ce_id,
+        ce_name=support_member.ce_name_cn or support_member.ce_name,
+        require_full_ce=support_member.ce_limit_break,
+        min_skill_lvs=min_skill_lvs,
+        used_skill_indices=sorted(used_support_skills),
+        min_append_lvs=list(support_member.append_lvs),
+        check_td_lv=check_td_lv,
+        min_td_lv=min_td_lv,
+        only_friend=(
+            support_member.support_type.lower() == "friend"
+            if inferred_from_share
+            else plan.assist.only_friend
+        ),
+        inferred_from_share=inferred_from_share,
+    )
+    return plan

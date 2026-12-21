@@ -1,0 +1,360 @@
+"""Unit tests for M1: Chaldea Laplace decoder/compiler and Atlas cache/analyzer."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from backend.core.atlas.analyzer import (
+    analyze_skill_functions,
+    extract_equip_assets,
+    extract_mc_assets,
+    extract_servant_assets,
+    select_servant_skill_json,
+)
+from backend.core.atlas.cache import AtlasCacheStore
+from backend.core.atlas.service import AtlasMetadataProvider
+from backend.core.laplace import (
+    EnemyTargetAction,
+    LaplaceCompiler,
+    LaplaceDecodeError,
+    OrderChangeAction,
+    SkillAction,
+    decode_laplace_share,
+)
+
+SAMPLE_SHARE_URL = (
+    "https://link.chaldea.center/laplace/share?data=GH4sIAAAAAAACCsVX227bOBD9l3k-C_Cq29vabdECeWqy"
+    "T4VRMBZjE5YlRaIMBIH_fUHKt4W3zrpNvZBhaYgZDuecMyP7ldaungyuKqnIpQSZtt2buQA9D7b3VLySCyuKJ4qzDNQu"
+    "TW-p4CBb2_XLZ9MvqSD-nSUq_f4oOc8fJW1BTetdU_dhg7VbLP3LdGlcTYXvBgsqXW8eK_txY2tPxZOpegtqG1f7yfD0"
+    "1FNRD1UF6t16qIy3f7qDU8z61Xj7Vzt6bUHemnVIVJu13YeuX3rv5tOmtPEIB-tLSYVioMpubEVFHo5af3K2Ku83vqfi2"
+    "yv1Gx-8pGSMs-Dq1s5PmyEcVYH6lauqL2XwFYJpqRmkzhLGIARLpGaznc_dJvhwhviZRYRtXY7LcTVeM5Avjwl5MO82V"
+    "GhQtaGCCwYyfvWpGagQLBxo2Z4Y81hSrpjM82jeheNOOmtWe7TnNuwXa7HPg2v5kdZdVHUWU40RW1A_tG3T-YeX1lJBd"
+    "VNbAs0r0_eTxnTlB-NN2G_RmbqcNHX5MaS4DwBMl6Ze2AN1x5j758F0NqIDAQkFjQQpMuQRLA4uwCW4AtfgCXgKnoHnE"
+    "AyCQwgICaEgNEQCkUJkEDkkg-SQAlJCKkgNmUCmkBlkDsWgOJSAklAKSkMlUClUBpVDM2gOLaAltILW0Al0Cp1B50gYE"
+    "o5EzDAWOv2XWma7Eu-98S7oLS5utzhIKmFKXFZUzrTWDDlLxluqL-hplE3c9KAaPlKXn4jmqJgzfeyZiQI5k8fYSdW5f"
+    "8jwA2mcVCsyxtUbDZRyGQoVKVdqvGv1nztovE6gGDNewoJrcYSD_7OBsoz9RAONUVc20HYGejTz1dDupk6E-vA124JKW"
+    "9mF8WF8bUFmvhun317JjxtFhAgB7cjdaIenk9nbVubFdg-mW9jRK87PEzuIuVkHkBjILzvbL5vwDgjYROlezsZvmk3cI"
+    "Bu_aW38prWJm9Ymblbb21nEu_PFfk82472Zrwi7h8MvknF4m66MI9T1Dx-O07tz3s1NdVwwXTlOG7EbxyfR8meixT76D"
+    "74P303GH0fzMOR-OyHipvSL_49-8Tb9O0ousX8Vf2fsyytS35b8a-YZf9duFL9Ch_yVYPVObFyNzywknnbOP8Q_XjH99"
+    "m96SZpdUA4AAA%3D%3D&questId=94164108&phase=1&enemyHash=1_0647_b3119b3"
+)
+
+
+def test_decode_real_chaldea_share_url() -> None:
+    share = decode_laplace_share(SAMPLE_SHARE_URL)
+    assert share.quest is not None
+    assert share.quest.id == 94164108
+    assert share.quest.phase == 1
+    assert share.team.mysticCode is not None
+    assert share.team.mysticCode.mysticCodeId == 40
+    assert [s.svtId for s in share.team.onFieldSvts if s is not None] == [3300100, 604200, 2801400]
+    assert len(share.actions) == 15
+
+
+def test_decode_invalid_payload_raises() -> None:
+    with pytest.raises(LaplaceDecodeError):
+        decode_laplace_share("")
+    with pytest.raises(LaplaceDecodeError):
+        decode_laplace_share("not_valid_base64!!!")
+
+
+def test_compile_sample_share_with_atlas_metadata(tmp_path: Path) -> None:
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+
+    # Populate synthetic Atlas metadata matching the 3 servants + Atlas Uniform (MC 40)
+    cache.upsert_entity(
+        "servant",
+        3300100,
+        "JP",
+        {
+            "id": 3300100,
+            "name": "ソドムズビースト／ドラコー",
+            "className": "beast",
+            "skills": [
+                {"id": 2205350, "num": 1, "name": "黄金の杯", "functions": [{"funcTargetType": "self"}]},
+                {"id": 358600, "num": 2, "name": "獣の数字", "functions": [{"funcTargetType": "self"}]},
+                {"id": 2206350, "num": 3, "name": "七つの丘", "functions": [{"funcTargetType": "self"}]},
+            ],
+        },
+        name_cn="所多玛之兽／德拉科",
+    )
+    cache.upsert_entity(
+        "servant",
+        604200,
+        "JP",
+        {
+            "id": 604200,
+            "name": "光のコヤンスカヤ",
+            "className": "assassin",
+            "skills": [
+                {
+                    "id": 905550,
+                    "num": 1,
+                    "name": "イノセント・ブルー",
+                    "functions": [{"funcTargetType": "ptOne", "funcTargetTeam": "player"}],
+                },
+                {
+                    "id": 906550,
+                    "num": 2,
+                    "name": "殺戮技巧",
+                    "functions": [{"funcTargetType": "ptOne", "funcTargetTeam": "player"}],
+                },
+                {
+                    "id": 907550,
+                    "num": 3,
+                    "name": "女神変生",
+                    "functions": [{"funcTargetType": "ptOne", "funcTargetTeam": "player"}],
+                },
+            ],
+        },
+        name_cn="光之高扬斯卡娅",
+    )
+    cache.upsert_entity(
+        "servant",
+        2801400,
+        "JP",
+        {
+            "id": 2801400,
+            "name": "卑弥呼＆壱与",
+            "className": "pretender",
+            "skills": [
+                {"id": 2713550, "num": 1, "name": "S1", "functions": [{"funcTargetType": "ptAll"}]},
+                {"id": 2714450, "num": 2, "name": "S2", "functions": [{"funcTargetType": "ptAll"}]},
+                {"id": 2715450, "num": 3, "name": "S3", "functions": [{"funcTargetType": "self"}]},
+            ],
+        },
+        name_cn="卑弥呼＆壱与",
+    )
+    cache.upsert_entity(
+        "mc",
+        40,
+        "JP",
+        {
+            "id": 40,
+            "name": "アトラス院制服",
+            "skills": [
+                {"id": 1, "name": "オシリスの塵", "functions": [{"funcTargetType": "ptOne"}]},
+                {"id": 2, "name": "イシスの雨", "functions": [{"funcTargetType": "ptOne"}]},
+                {"id": 3, "name": "メジェドの眼", "functions": [{"funcTargetType": "ptOne"}]},
+            ],
+        },
+        name_cn="魔术礼装·阿特拉斯院制服",
+    )
+
+    share = decode_laplace_share(SAMPLE_SHARE_URL)
+    provider = AtlasMetadataProvider(cache, primary_region="JP")
+    plan = LaplaceCompiler().compile(share, metadata=provider, server="JP", source_url=SAMPLE_SHARE_URL)
+
+    assert len(plan.turns) == 3
+    assert plan.is_crit_team is True
+    assert plan.mystic_code is not None
+    assert plan.mystic_code.name_cn == "魔术礼装·阿特拉斯院制服"
+
+    # Turn 1: 9 skills (including Master S3 targeting slot 2 and Koyan S1 targeting slot 2)
+    t1 = plan.turns[0]
+    assert len(t1.actions) == 9
+    master_action = t1.actions[7]
+    assert isinstance(master_action, SkillAction)
+    assert master_action.source == "master"
+    assert master_action.skill_index == 2
+    assert master_action.needs_ally_target is True
+    assert master_action.ally_target == 2
+
+    koyan_s1 = t1.actions[8]
+    assert isinstance(koyan_s1, SkillAction)
+    assert koyan_s1.slot == 1
+    assert koyan_s1.skill_index == 0
+    assert koyan_s1.needs_ally_target is True
+    assert koyan_s1.ally_target == 2
+
+    # Turn 1 cards: 2 pre-NP command cards + slot 2 NP -> treated as required cards (max_damage)
+    assert t1.cards.fallback_mode == "max_damage"
+    assert t1.cards.slots[0].required is True
+    assert t1.cards.slots[2].kind == "np"
+    assert t1.cards.slots[2].servant_slot == 2
+
+    # Turn 2: crit cards + slot 0 NP -> max_crit_damage
+    t2 = plan.turns[1]
+    assert t2.cards.is_crit_turn is True
+    assert t2.cards.fallback_mode == "max_crit_damage"
+    assert t2.cards.slots[1].kind == "np"
+    assert t2.cards.slots[1].servant_slot == 0
+
+    # Turn 3: enemy target switches from 0 -> 1 before skill, then 3x Draco Buster crits
+    t3 = plan.turns[2]
+    assert isinstance(t3.actions[0], EnemyTargetAction)
+    assert t3.actions[0].enemy_index == 1
+    assert all(r.kind == "command" and r.servant_slot == 0 and r.preferred_color == "B" and r.prefer_crit for r in t3.cards.slots)
+
+
+def test_order_change_and_support_inference(tmp_path: Path) -> None:
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    cache.upsert_entity(
+        "mc",
+        20,
+        "JP",
+        {
+            "id": 20,
+            "name": "カルデア戦闘服",
+            "skills": [
+                {"id": 1, "name": "全体強化", "functions": [{"funcTargetType": "ptAll"}]},
+                {"id": 2, "name": "ガンド", "functions": [{"funcTargetType": "enemy"}]},
+                {"id": 3, "name": "オーダーチェンジ", "functions": [{"funcType": "replaceMember"}]},
+            ],
+        },
+    )
+    payload = {
+        "team": {
+            "mysticCode": {"mysticCodeId": 20, "level": 10},
+            "onFieldSvts": [
+                {"svtId": 100100, "skillLvs": [10, 10, 10], "tdLv": 2, "supportType": "none"},
+                {"svtId": 504500, "skillLvs": [10, 10, 10], "tdLv": 1, "ceId": 9403000, "ceLimitBreak": True, "supportType": "friend"},
+                {"svtId": 504500, "skillLvs": [10, 10, 10], "tdLv": 1, "supportType": "none"},
+            ],
+            "backupSvts": [
+                {"svtId": 2800100, "skillLvs": [10, 10, 10], "tdLv": 1, "supportType": "none"},
+                None,
+                None,
+            ],
+        },
+        "actions": [
+            {"type": "skill", "skill": 2, "options": {"onFieldSvt": 1, "subSvt": 0}},
+            {"type": "skill", "svt": 1, "skill": 0, "options": {"playerTarget": 0}},
+            {"type": "attack", "attacks": [{"svt": 0, "isTD": True, "cardType": 1}]},
+        ],
+    }
+    import json
+
+    share = decode_laplace_share(json.dumps(payload))
+    provider = AtlasMetadataProvider(cache, primary_region="JP")
+    plan = LaplaceCompiler().compile(share, metadata=provider)
+
+    assert plan.assist.inferred_from_share is True
+    assert plan.assist.svt_id == 504500
+    assert plan.assist.ce_id == 9403000
+    assert plan.assist.only_friend is True
+
+    assert isinstance(plan.turns[0].actions[0], OrderChangeAction)
+    oc = plan.turns[0].actions[0]
+    assert oc.front_slot == 1
+    assert oc.back_slot == 3
+    # Next skill on slot 1 must resolve to the swapped-in backline servant (2800100)
+    next_skill = plan.turns[0].actions[1]
+    assert isinstance(next_skill, SkillAction)
+    assert next_skill.svt_id == 2800100
+
+
+def test_atlas_analyzers() -> None:
+    hint = analyze_skill_functions(
+        {"id": 99, "name": "Order Change", "functions": [{"funcType": "replaceMember"}]}
+    )
+    assert hint.is_order_change is True
+    assert hint.needs_ally_target is False
+
+    chosen = select_servant_skill_json(
+        {
+            "skills": [
+                {"id": 100, "num": 1, "priority": 1},
+                {"id": 200, "num": 1, "priority": 2},
+            ]
+        },
+        skill_index=0,
+    )
+    assert chosen is not None and chosen["id"] == 200
+
+    svt_assets = extract_servant_assets(
+        {
+            "extraAssets": {
+                "faces": {"ascension": {"1": "https://a/f1.png"}, "costume": {"10": "https://a/fc.png"}},
+                "commands": {"ascension": {"1": "https://a/c1.png"}},
+                "narrowFigure": {"ascension": {"1": "https://a/n1.png"}},
+            },
+            "skills": [{"id": 1, "num": 1, "priority": 1, "icon": "https://a/s1.png"}],
+        }
+    )
+    assert len(svt_assets) == 5
+
+    eq_assets = extract_equip_assets(
+        {"extraAssets": {"equipFace": {"equip": {"9403990": "https://a/ce.png"}}}}
+    )
+    assert len(eq_assets) == 1
+
+    mc_assets = extract_mc_assets(
+        {
+            "extraAssets": {"masterFigure": {"male": "https://a/m.png"}},
+            "skills": [{"icon": "https://a/ms1.png"}],
+        }
+    )
+    assert len(mc_assets) == 2
+
+
+def test_smart_team_check_and_used_skills_default_lv10() -> None:
+    import json
+
+    # Case 1: No master skill used; support at slot 1 only uses S1 & S3 (S2 unused -> 0)
+    payload = {
+        "team": {
+            "mysticCode": {"mysticCodeId": 40, "level": 10},
+            "onFieldSvts": [
+                {"svtId": 3300100, "skillLvs": [10, 10, 10], "tdLv": 5, "supportType": "none"},
+                {
+                    "svtId": 604200,
+                    "skillLvs": [9, 8, 9],
+                    "tdLv": 1,
+                    "ceId": 9403990,
+                    "ceLimitBreak": True,
+                    "supportType": "friend",
+                },
+                {"svtId": 2801400, "skillLvs": [10, 10, 10], "tdLv": 1, "supportType": "none"},
+            ],
+            "backupSvts": [None, None, None],
+        },
+        "actions": [
+            {"type": "skill", "svt": 1, "skill": 0, "options": {"playerTarget": 0}},
+            {"type": "skill", "svt": 1, "skill": 2, "options": {"playerTarget": 0}},
+            {"type": "attack", "attacks": [{"svt": 0, "isTD": True, "cardType": 1}]},
+        ],
+    }
+    plan = LaplaceCompiler().compile(decode_laplace_share(json.dumps(payload)))
+    assert plan.team_check.script_uses_master_skill is False
+    assert plan.team_check.check_mystic_code == "auto"
+    assert plan.team_check.script_uses_support_skill is True
+    assert plan.assist.mode == "servant_ce"
+    assert plan.assist.used_skill_indices == [0, 2]
+    assert plan.assist.min_skill_lvs == [10, 0, 10]
+    assert plan.assist.check_td_lv is False
+
+    # Case 2: Backline support servant never used in battle -> defaults to ce_only & [0, 0, 0]
+    payload_unused_sup = {
+        "team": {
+            "mysticCode": {"mysticCodeId": 40, "level": 10},
+            "onFieldSvts": [
+                {"svtId": 3300100, "skillLvs": [10, 10, 10], "tdLv": 5, "supportType": "none"},
+                None,
+                None,
+            ],
+            "backupSvts": [
+                {
+                    "svtId": 604200,
+                    "skillLvs": [10, 10, 10],
+                    "tdLv": 1,
+                    "ceId": 9403990,
+                    "ceLimitBreak": True,
+                    "supportType": "friend",
+                },
+                None,
+                None,
+            ],
+        },
+        "actions": [
+            {"type": "attack", "attacks": [{"svt": 0, "isTD": True, "cardType": 1}]},
+        ],
+    }
+    plan2 = LaplaceCompiler().compile(decode_laplace_share(json.dumps(payload_unused_sup)))
+    assert plan2.team_check.script_uses_support_skill is False
+    assert plan2.team_check.script_uses_support_np is False
+    assert plan2.assist.mode == "ce_only"
+    assert plan2.assist.min_skill_lvs == [0, 0, 0]
+

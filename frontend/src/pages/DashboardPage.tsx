@@ -1,0 +1,1191 @@
+import { useEffect, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowUpRight,
+  BookmarkCheck,
+  Camera,
+  Check,
+  DownloadCloud,
+  Eye,
+  HelpCircle,
+  Link2,
+  Loader2,
+  Play,
+  PlugZap,
+  Save,
+  SlidersHorizontal,
+  Square,
+  Swords,
+  Terminal,
+  Unplug,
+  X,
+  Zap,
+} from "lucide-react";
+import { api } from "../lib/api";
+import { TeamGrid } from "../components/TeamGrid";
+import { AssistAndTeamCheckCard } from "../components/AssistAndTeamCheckCard";
+import { AppleIcon, CardEmblem, NpSwordIcon, ToggleSwitch } from "../components/GameIcons";
+import type {
+  AssistFilter,
+  AtlasSyncSummary,
+  BattlePlan,
+  CardMissPolicy,
+  DeviceStatus,
+  EngineStatus,
+  PersistedSettings,
+  PlanSummary,
+  ServerRegion,
+  TeamCheckConfig,
+} from "../types/api";
+
+interface DashboardPageProps {
+  settings: PersistedSettings;
+  onSettingsSaved: (next: PersistedSettings) => void;
+  activePlan: BattlePlan | null;
+  plans: PlanSummary[];
+  deviceStatus: DeviceStatus;
+  onDeviceStatusChange: (status: DeviceStatus) => void;
+  onSelectPlan: (plan: BattlePlan | null) => void;
+  onRefreshPlans: () => Promise<void>;
+  onNavigate: (nav: "workbench" | "devices" | "cache") => void;
+  onOpenHelp: () => void;
+}
+
+const APPLE_TYPES = [
+  { id: "gold", label: "金果", title: "黄金果实（全回复）", ring: "border-amber-400/70 bg-amber-500/15 text-amber-200" },
+  { id: "silver", label: "银果", title: "白银果实（50%回复）", ring: "border-slate-300/60 bg-slate-400/15 text-slate-100" },
+  { id: "blue", label: "蓝果", title: "青铜果实（40AP）", ring: "border-sky-400/70 bg-sky-500/15 text-sky-200" },
+  { id: "copper", label: "铜果", title: "赤铜果实（10AP）", ring: "border-orange-400/70 bg-orange-500/15 text-orange-200" },
+  { id: "rainbow", label: "圣晶", title: "圣晶石（全回复）", ring: "border-fuchsia-400/70 bg-fuchsia-500/15 text-fuchsia-200" },
+];
+
+const STAGE_LABELS: Record<string, string> = {
+  idle: "待命",
+  unknown: "过渡中",
+  loading: "加载中",
+  connecting: "连接中",
+  assist: "助战选人",
+  team: "编队校验",
+  battle_main: "释放技能",
+  battle_cards: "选卡出击",
+  settlement: "战斗结算",
+  apple: "体力回复",
+  data_update: "数据更新",
+};
+
+export function DashboardPage({
+  settings,
+  onSettingsSaved,
+  activePlan,
+  plans,
+  deviceStatus,
+  onDeviceStatusChange,
+  onSelectPlan,
+  onRefreshPlans,
+  onNavigate,
+  onOpenHelp,
+}: DashboardPageProps) {
+  const [shareInput, setShareInput] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [connectingDevice, setConnectingDevice] = useState(false);
+  const [savingPlan, setSavingPlan] = useState(false);
+  const [planDirty, setPlanDirty] = useState(false);
+  const [settingsSavedFlash, setSettingsSavedFlash] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [syncInfo, setSyncInfo] = useState<AtlasSyncSummary | null>(null);
+
+  const [deviceSerial, setDeviceSerial] = useState(
+    deviceStatus.serial ?? settings.last_device_serial ?? "",
+  );
+  const [wsState, setWsState] = useState("连接中");
+  const [debugOverlay, setDebugOverlay] = useState(true);
+  const [frameTick, setFrameTick] = useState(0);
+  const [logs, setLogs] = useState<string[]>([]);
+  const [alertModal, setAlertModal] = useState<{ title: string; detail: string } | null>(null);
+  const [engineStatus, setEngineStatus] = useState<EngineStatus>({
+    state: "idle",
+    plan_id: null,
+    plan_name: null,
+    runs_completed: 0,
+    target_runs: 0,
+    current_stage: "unknown",
+    current_wave: null,
+    current_turn: 0,
+    avg_run_sec: 0,
+    stuck_restarts: 0,
+    last_message: "空闲",
+    last_error: null,
+  });
+
+  const isRunning = engineStatus.state === "running" || engineStatus.state === "stopping";
+
+  useEffect(() => {
+    void api
+      .getEngineStatus()
+      .then(setEngineStatus)
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!isRunning || !deviceStatus.connected) return;
+    const timer = window.setInterval(() => setFrameTick((t) => t + 1), 1500);
+    return () => window.clearInterval(timer);
+  }, [isRunning, deviceStatus.connected]);
+
+  const handleStartBattle = async () => {
+    if (!activePlan?.plan_id) {
+      setError("请先选择或导入一个刷本剧本");
+      return;
+    }
+    if (!deviceStatus.connected) {
+      setError("请先在顶部点击「连接」连接 ADB 设备");
+      return;
+    }
+    setError(null);
+    try {
+      if (planDirty) {
+        await handleSavePlan();
+      }
+      const next = await api.startEngine({
+        plan_id: activePlan.plan_id,
+        target_runs: settings.target_runs,
+        apple_priority: settings.apple_priority,
+        allow_other_apple: settings.allow_other_apple,
+        clear_ap_after_target: settings.clear_ap_after_target,
+        stop_on_full_bond: settings.stop_on_full_bond,
+        on_card_miss: settings.on_card_miss,
+      });
+      setAlertModal(null);
+      setEngineStatus(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStopBattle = async () => {
+    try {
+      const next = await api.stopEngine();
+      setEngineStatus(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleQuickConnectToggle = async () => {
+    setError(null);
+    if (deviceStatus.connected) {
+      const next = await api.disconnectDevice();
+      onDeviceStatusChange(next);
+      return;
+    }
+    if (!deviceSerial.trim()) return;
+    setConnectingDevice(true);
+    try {
+      const next = await api.connectDevice({
+        serial: deviceSerial.trim(),
+        server: settings.server,
+        prefer_droidcast: true,
+      });
+      onDeviceStatusChange(next);
+      setFrameTick((t) => t + 1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnectingDevice(false);
+    }
+  };
+
+  useEffect(() => {
+    setDeviceSerial(settings.last_device_serial ?? "");
+  }, [settings.last_device_serial]);
+
+  useEffect(() => {
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${proto}://${window.location.host}/ws/monitor`);
+    ws.onopen = () => setWsState("就绪");
+    ws.onclose = () => setWsState("断开");
+    ws.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data.status) {
+          const nextStatus = data.status as EngineStatus;
+          setEngineStatus(nextStatus);
+          if (nextStatus.state === "paused_alert" && nextStatus.alert_title) {
+            setAlertModal({
+              title: nextStatus.alert_title,
+              detail: nextStatus.alert_detail || nextStatus.last_error || "",
+            });
+          }
+        }
+        if (data.type === "alert" && data.title) {
+          setAlertModal({
+            title: String(data.title),
+            detail: String(data.detail || data.message || ""),
+          });
+        }
+        if (data.message) {
+          setLogs((prev) =>
+            [`[${new Date().toLocaleTimeString()}] ${data.message}`, ...prev].slice(0, 60),
+          );
+        }
+      } catch {
+        // ignore
+      }
+    };
+    return () => ws.close();
+  }, []);
+
+  const persistSettingPatch = async (patch: Partial<PersistedSettings>) => {
+    const next = { ...settings, ...patch };
+    const saved = await api.updateSettings(next);
+    onSettingsSaved(saved);
+    setSettingsSavedFlash(true);
+    setTimeout(() => setSettingsSavedFlash(false), 1200);
+  };
+
+  const handleImport = async () => {
+    if (!shareInput.trim()) return;
+    setImporting(true);
+    setError(null);
+    try {
+      const resp = await api.importLaplaceShare({
+        share_input: shareInput.trim(),
+        server: settings.server,
+        download_assets: true,
+        auto_save: true,
+      });
+      onSelectPlan(resp.plan);
+      setSyncInfo(resp.sync);
+      setPlanDirty(false);
+      setShareInput("");
+      await onRefreshPlans();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleLoadPlan = async (planId: string) => {
+    if (!planId) return;
+    setError(null);
+    try {
+      const loaded = await api.getPlan(planId);
+      onSelectPlan(loaded);
+      setPlanDirty(false);
+      setSyncInfo(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleSupport = async (slot: number | null) => {
+    if (!activePlan?.plan_id) return;
+    const updated = await api.setPlanSupport(activePlan.plan_id, slot, null);
+    onSelectPlan(updated);
+    setPlanDirty(false);
+  };
+
+  const handleChangeAssist = (next: AssistFilter) => {
+    if (!activePlan) return;
+    onSelectPlan({ ...activePlan, assist: next });
+    setPlanDirty(true);
+  };
+
+  const handleChangeTeamCheck = (next: TeamCheckConfig) => {
+    if (!activePlan) return;
+    onSelectPlan({ ...activePlan, team_check: next });
+    setPlanDirty(true);
+  };
+
+  const handleSavePlan = async () => {
+    if (!activePlan?.plan_id) return;
+    setSavingPlan(true);
+    try {
+      const saved = await api.savePlan(activePlan.plan_id, activePlan);
+      onSelectPlan(saved);
+      setPlanDirty(false);
+      await onRefreshPlans();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPlan(false);
+    }
+  };
+
+  const toggleApple = (appleId: string) => {
+    const exists = settings.apple_priority.includes(appleId);
+    const next = exists
+      ? settings.apple_priority.filter((a) => a !== appleId)
+      : [...settings.apple_priority, appleId];
+    void persistSettingPatch({ apple_priority: next });
+  };
+
+  return (
+    <div className="min-w-0 space-y-3">
+      {/* Top All-in-One Bar: ADB Quick Connect + Server + Plan Picker + Chaldea Import */}
+      <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75 p-3 backdrop-blur-md">
+        <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-[auto_minmax(0,1fr)]">
+          {/* ADB & Server Quick Controls */}
+          <div data-tour="tour-adb" className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-950/80 px-2.5 py-1.5">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  deviceStatus.connected ? "bg-emerald-400" : "bg-amber-400"
+                }`}
+                title={
+                  deviceStatus.connected
+                    ? `已连接 (${deviceStatus.capture_backend} ${deviceStatus.last_capture_ms}ms)`
+                    : "未连接 ADB 设备"
+                }
+              />
+              <PlugZap className="h-3.5 w-3.5 text-sky-400" />
+              <input
+                type="text"
+                value={deviceSerial}
+                onChange={(e) => setDeviceSerial(e.target.value)}
+                onBlur={() => void persistSettingPatch({ last_device_serial: deviceSerial.trim() || null })}
+                placeholder="输入设备地址"
+                className="w-32 bg-transparent font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={connectingDevice}
+                onClick={() => void handleQuickConnectToggle()}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
+                  deviceStatus.connected
+                    ? "bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
+                    : "bg-sky-600 text-white hover:bg-sky-500"
+                }`}
+              >
+                {connectingDevice ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : deviceStatus.connected ? (
+                  <Unplug className="h-3 w-3" />
+                ) : null}
+                {deviceStatus.connected ? "断开" : "连接"}
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate("devices")}
+                className="rounded-lg bg-slate-800 px-2 py-1 text-[11px] text-slate-300 transition hover:text-sky-200"
+              >
+                调试
+              </button>
+            </div>
+
+            <select
+              value={settings.server}
+              onChange={(e) => void persistSettingPatch({ server: e.target.value as ServerRegion })}
+              className="rounded-xl border border-slate-700/80 bg-slate-950/90 px-2.5 py-2 text-xs font-semibold text-sky-200 focus:border-sky-400 focus:outline-none"
+            >
+              <option value="JP">日服 JP</option>
+              <option value="CN">国服 CN</option>
+            </select>
+          </div>
+
+          {/* Local Plan Selector + New Chaldea Share Link Import */}
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <div data-tour="tour-import" className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+              <select
+                value={activePlan?.plan_id ?? ""}
+                onChange={(e) => void handleLoadPlan(e.target.value)}
+                className="max-w-[220px] shrink-0 rounded-xl border border-slate-700/80 bg-slate-950/90 px-2.5 py-2 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+              >
+                <option value="" disabled>
+                  {plans.length > 0 ? "选择本地已存剧本..." : "暂无本地剧本"}
+                </option>
+                {plans.map((p) => (
+                  <option key={p.plan_id} value={p.plan_id}>
+                    [{p.server}] {p.name} ({p.turns_count}T)
+                  </option>
+                ))}
+              </select>
+
+              <div className="flex min-w-[200px] flex-1 items-center gap-1.5 rounded-xl border border-slate-700/80 bg-slate-950/90 px-2.5 py-1.5 focus-within:border-sky-400">
+                <Link2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <input
+                  type="text"
+                  value={shareInput}
+                  onChange={(e) => setShareInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleImport();
+                  }}
+                  placeholder="粘贴 Chaldea 分享链接直接导入新剧本..."
+                  className="w-full bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleImport()}
+                  disabled={importing || !shareInput.trim()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-40"
+                >
+                  {importing ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <DownloadCloud className="h-3.5 w-3.5" />
+                  )}
+                  导入
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-tour="tour-help"
+              onClick={onOpenHelp}
+              title="使用教程与帮助"
+              aria-label="使用教程与帮助"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-700/80 bg-slate-950/90 text-slate-300 transition hover:border-sky-400/60 hover:bg-sky-500/15 hover:text-sky-200"
+            >
+              <HelpCircle className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {error && (
+          <div className="mt-2.5 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-200">
+            {error}
+          </div>
+        )}
+        {syncInfo && (
+          <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200">
+            <BookmarkCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            <span>
+              已同步 Atlas：从者 {syncInfo.servants_synced.length} 名 · 礼装{" "}
+              {syncInfo.equips_synced.length} 张 · 新下载 {syncInfo.assets_downloaded} 项 / 缓存命中{" "}
+              {syncInfo.assets_from_cache} 项
+            </span>
+          </div>
+        )}
+      </section>
+
+      {/* Main 2-Column All-in-One Mission Control */}
+      <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-[minmax(0,1fr)_316px]">
+        {/* Left Main Area: Team + Assist/TeamCheck Rules + Compact Turn Overview */}
+        <div data-tour="tour-workspace" className="min-w-0 space-y-3">
+          {activePlan ? (
+            <>
+              {/* Plan Title Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800/90 bg-slate-900/60 px-4 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-300">
+                      {activePlan.server}
+                    </span>
+                    <span className="truncate text-sm font-bold text-slate-100">
+                      {activePlan.name}
+                    </span>
+                  </div>
+                  {activePlan.quest && (
+                    <div className="mt-0.5 text-[11px] text-slate-400">
+                      {activePlan.quest.name_cn || activePlan.quest.name}
+                      {activePlan.quest.spot_name ? ` · ${activePlan.quest.spot_name}` : ""}
+                      {activePlan.quest.waves ? ` · ${activePlan.quest.waves} 面` : ""}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleSavePlan()}
+                    disabled={!planDirty || savingPlan}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/50 bg-sky-500/20 px-3 py-1.5 text-xs font-semibold text-sky-100 transition hover:bg-sky-500/30 disabled:opacity-40"
+                  >
+                    {savingPlan ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Save className="h-3.5 w-3.5" />
+                    )}
+                    {planDirty ? "保存修改" : "已保存"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate("workbench")}
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    剧本精调
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {activePlan.warnings.length > 0 && (
+                <div className="flex items-start gap-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                  <div className="space-y-0.5">
+                    {activePlan.warnings.map((w, i) => (
+                      <div key={i}>{w}</div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 6-slot Team Formation */}
+              <TeamGrid
+                team={activePlan.team}
+                mysticCode={activePlan.mystic_code}
+                onToggleSupport={(slot) => void handleToggleSupport(slot)}
+              />
+
+              {/* Assist Filter + Pre-battle Team Check Rules */}
+              <AssistAndTeamCheckCard
+                assist={activePlan.assist}
+                teamCheck={activePlan.team_check}
+                team={activePlan.team}
+                mysticCode={activePlan.mystic_code}
+                onChangeAssist={handleChangeAssist}
+                onChangeTeamCheck={handleChangeTeamCheck}
+              />
+
+              {/* Visual Turn Overview Strip + Per-Run Step Progress Bar */}
+              <section className="rounded-2xl border border-slate-800/90 bg-slate-900/60 p-3.5">
+                {(() => {
+                  const turnSteps = activePlan.turns.map((t) => ({
+                    key: `t${t.turn_index}`,
+                    label: `T${t.turn_index}`,
+                    turnIndex: t.turn_index,
+                  }));
+                  const pipelineSteps: { key: string; label: string; turnIndex?: number }[] = [
+                    { key: "assist", label: "助战" },
+                    { key: "team", label: "编队" },
+                    ...turnSteps,
+                    { key: "settlement", label: "结算" },
+                  ];
+
+                  // Determine active step index in this single run (-1 when idle)
+                  let activeStepIdx = -1;
+                  if (engineStatus.state === "finished") {
+                    activeStepIdx = pipelineSteps.length; // all done
+                  } else if (isRunning || engineStatus.state === "paused_alert") {
+                    const st = engineStatus.current_stage;
+                    if (st === "assist" || st === "apple") activeStepIdx = 0;
+                    else if (st === "team") activeStepIdx = 1;
+                    else if (st === "settlement") activeStepIdx = pipelineSteps.length - 1;
+                    else if (engineStatus.current_turn > 0) {
+                      const tIdx = Math.min(turnSteps.length, engineStatus.current_turn) - 1;
+                      activeStepIdx = 2 + Math.max(0, tIdx);
+                    } else {
+                      activeStepIdx = 0;
+                    }
+                  }
+
+                  // Compute fine-grained single-run step percentage (0..100%)
+                  let stepPct = 0;
+                  if (engineStatus.state === "finished") {
+                    stepPct = 100;
+                  } else if (activeStepIdx >= 0) {
+                    let subStep = 0.35;
+                    if (
+                      activeStepIdx >= 2 &&
+                      activeStepIdx < pipelineSteps.length - 1
+                    ) {
+                      if (engineStatus.current_stage === "battle_cards") {
+                        subStep = 0.85;
+                      } else if ((engineStatus.current_turn_actions ?? 0) > 0) {
+                        subStep =
+                          ((engineStatus.current_action_index ?? 0) + 0.5) /
+                          ((engineStatus.current_turn_actions ?? 0) + 1);
+                      }
+                    } else if (activeStepIdx === pipelineSteps.length - 1) {
+                      subStep = 0.85;
+                    }
+                    stepPct = Math.min(
+                      100,
+                      Math.max(0, ((activeStepIdx + subStep) / pipelineSteps.length) * 100),
+                    );
+                  }
+
+                  const liveStepText =
+                    engineStatus.state === "idle"
+                      ? "待命"
+                      : engineStatus.state === "finished"
+                        ? "本轮完成"
+                        : engineStatus.state === "paused_alert"
+                          ? "已暂停"
+                          : engineStatus.state === "error"
+                            ? "异常"
+                            : engineStatus.current_stage === "battle_main" &&
+                                engineStatus.current_turn > 0
+                              ? `T${engineStatus.current_turn} 技能 ${(engineStatus.current_action_index ?? 0)}/${engineStatus.current_turn_actions ?? 0}`
+                              : engineStatus.current_stage === "battle_cards" &&
+                                  engineStatus.current_turn > 0
+                                ? `T${engineStatus.current_turn} 选卡出击`
+                                : STAGE_LABELS[engineStatus.current_stage] ?? engineStatus.current_stage;
+
+                  return (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <NpSwordIcon className="h-4 w-4 text-sky-400" />
+                          <h3 className="text-xs font-semibold tracking-wide text-slate-200">
+                            回合轴速览
+                          </h3>
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                            {activePlan.turns.length}T
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              isRunning
+                                ? "bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/40"
+                                : engineStatus.state === "paused_alert"
+                                  ? "bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/40"
+                                  : engineStatus.state === "finished"
+                                    ? "bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40"
+                                    : "bg-slate-800/80 text-slate-400"
+                            }`}
+                          >
+                            {isRunning && (
+                              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
+                            )}
+                            {liveStepText}
+                          </span>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => onNavigate("workbench")}
+                          className="inline-flex items-center gap-0.5 text-[11px] text-sky-400 hover:underline"
+                        >
+                          精调 <ArrowUpRight className="h-3 w-3" />
+                        </button>
+                      </div>
+
+                      {/* Per-Run Step Progress Track + Milestone Nodes */}
+                      <div className="mt-2.5">
+                        <div className="h-1.5 overflow-hidden rounded-full bg-slate-950/90 ring-1 ring-slate-800/90">
+                          <div
+                            className={`h-full rounded-full transition-all duration-500 ${
+                              engineStatus.state === "paused_alert"
+                                ? "bg-gradient-to-r from-amber-500 to-orange-400"
+                                : engineStatus.state === "error"
+                                  ? "bg-rose-500"
+                                  : "bg-gradient-to-r from-sky-500 via-cyan-400 to-emerald-400"
+                            }`}
+                            style={{ width: `${stepPct}%` }}
+                          />
+                        </div>
+                        <div className="mt-1.5 flex items-center justify-between gap-1">
+                          {pipelineSteps.map((step, idx) => {
+                            const done = activeStepIdx > idx;
+                            const active = activeStepIdx === idx;
+                            return (
+                              <span
+                                key={step.key}
+                                className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${
+                                  active
+                                    ? engineStatus.state === "paused_alert"
+                                      ? "bg-amber-500/25 font-bold text-amber-200 ring-1 ring-amber-400/45"
+                                      : "bg-sky-500/25 font-bold text-sky-100 ring-1 ring-sky-400/45"
+                                    : done
+                                      ? "bg-emerald-500/15 text-emerald-300"
+                                      : "text-slate-500"
+                                }`}
+                              >
+                                {done && <Check className="h-2.5 w-2.5" />}
+                                {step.label}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
+
+                <div className="mt-2.5 grid grid-cols-1 gap-2.5 md:grid-cols-3">
+                  {activePlan.turns.map((turn) => {
+                    const isActiveTurn = isRunning && engineStatus.current_turn === turn.turn_index;
+                    const isDoneTurn = isRunning && engineStatus.current_turn > turn.turn_index;
+                    const skillIcons = turn.actions
+                      .map((a) => ("skill_icon" in a ? a.skill_icon : null))
+                      .filter((x): x is string => Boolean(x));
+                    return (
+                      <div
+                        key={turn.turn_index}
+                        className={`rounded-xl border p-2.5 text-xs transition ${
+                          isActiveTurn
+                            ? "border-sky-400/70 bg-sky-500/12 shadow-md shadow-sky-500/10"
+                            : isDoneTurn
+                              ? "border-emerald-500/35 bg-emerald-500/8"
+                              : "border-slate-800/90 bg-slate-950/70"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1 font-mono text-xs font-bold text-sky-300">
+                            T{turn.turn_index}
+                            {turn.expected_wave && (
+                              <span className="rounded bg-slate-800/90 px-1 py-0.5 text-[9px] font-medium text-slate-300">
+                                W{turn.expected_wave}
+                              </span>
+                            )}
+                            {isDoneTurn && (
+                              <Check className="h-3 w-3 text-emerald-400" />
+                            )}
+                            {isActiveTurn && (
+                              <span className="rounded bg-sky-500/30 px-1 py-0.5 text-[9px] font-semibold text-sky-100">
+                                进行中
+                              </span>
+                            )}
+                          </span>
+                          {/* Mini skill icon strip */}
+                          <div className="flex items-center gap-0.5">
+                            {skillIcons.slice(0, 5).map((icon, si) => (
+                              <img
+                                key={si}
+                                src={icon}
+                                alt=""
+                                className="h-4 w-4 rounded border border-slate-700/80 bg-slate-900"
+                              />
+                            ))}
+                            {turn.actions.length > 5 && (
+                              <span className="ml-0.5 font-mono text-[9px] text-slate-400">
+                                +{turn.actions.length - 5}
+                              </span>
+                            )}
+                            {turn.actions.length === 0 && (
+                              <span className="text-[10px] text-slate-600">无技</span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Visual 3-Card Row with Servant Mini-Avatars + B/A/Q/NP Emblems */}
+                        <div className="mt-2 grid grid-cols-3 gap-1.5">
+                          {turn.cards.slots.map((slot, idx) => {
+                            const member =
+                              activePlan.team.find(
+                                (m) =>
+                                  (slot.svt_id != null && m.svt_id === slot.svt_id) ||
+                                  (slot.servant_slot != null && m.slot === slot.servant_slot),
+                              ) ?? null;
+                            return (
+                              <div
+                                key={idx}
+                                className={`relative flex items-center gap-1 rounded-lg border px-1.5 py-1 ${
+                                  slot.kind === "np"
+                                    ? "border-amber-400/50 bg-amber-500/15"
+                                    : slot.preferred_color === "B"
+                                      ? "border-rose-500/35 bg-rose-500/12"
+                                      : slot.preferred_color === "A"
+                                        ? "border-blue-500/35 bg-blue-500/12"
+                                        : "border-emerald-500/35 bg-emerald-500/12"
+                                }`}
+                                title={`${member?.name_cn || member?.name || ""} ${
+                                  slot.kind === "np" ? "宝具" : slot.preferred_color
+                                }${slot.required ? "（必选）" : "（补卡）"}`}
+                              >
+                                {member?.face_asset ? (
+                                  <img
+                                    src={member.face_asset}
+                                    alt=""
+                                    className="h-5 w-5 shrink-0 rounded object-cover"
+                                  />
+                                ) : (
+                                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-slate-800 font-mono text-[9px] text-slate-300">
+                                    {(slot.servant_slot ?? 0) + 1}
+                                  </span>
+                                )}
+                                <CardEmblem
+                                  color={slot.preferred_color}
+                                  isNp={slot.kind === "np"}
+                                  size="xs"
+                                />
+                                {slot.kind === "command" && slot.required && (
+                                  <span className="ml-auto rounded bg-amber-400/25 px-1 text-[8px] font-bold text-amber-200">
+                                    必
+                                  </span>
+                                )}
+                                {slot.prefer_crit && (
+                                  <span className="text-[9px] text-amber-300">★</span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            </>
+          ) : (
+            <div className="flex min-h-[380px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-800 bg-slate-900/35 p-8 text-center">
+              <DownloadCloud className="h-9 w-9 text-sky-400/75" />
+              <h3 className="mt-3 text-sm font-semibold text-slate-200">
+                在顶部选择本地剧本，或粘贴 Chaldea 链接一键开刷
+              </h3>
+              <p className="mt-1 max-w-md text-xs text-slate-400">
+                导入后将自动从 Atlas Academy 拉取所需立绘与技能元数据，并自动推导助战技能等级与配队检测规则。
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Right Launch & Live Monitor Column */}
+        <aside className="min-w-0 space-y-3">
+          {/* Farming Settings + Primary Launch Button */}
+          <section data-tour="tour-launch" className="rounded-2xl border border-slate-800/90 bg-slate-900/75 p-3.5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-100">刷本设置与启动</h3>
+              {settingsSavedFlash && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300">
+                  <Check className="h-3 w-3" /> 已保存
+                </span>
+              )}
+            </div>
+
+            {/* Target Runs */}
+            <div className="mt-3">
+              <div className="flex items-center justify-between text-xs text-slate-300">
+                <span>刷本次数</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={9999}
+                  value={settings.target_runs}
+                  onChange={(e) =>
+                    void persistSettingPatch({ target_runs: Math.max(1, Number(e.target.value) || 1) })
+                  }
+                  className="w-20 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-right font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                />
+              </div>
+              <div className="mt-2 grid grid-cols-5 gap-1">
+                {[1, 5, 10, 20, 50].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() => void persistSettingPatch({ target_runs: n })}
+                    className={`rounded-lg py-1 font-mono text-[11px] transition ${
+                      settings.target_runs === n
+                        ? "bg-sky-500/30 font-bold text-sky-100 ring-1 ring-sky-400/50"
+                        : "bg-slate-950 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                    }`}
+                  >
+                    {n}次
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Visual FGO Apple Priority Grid */}
+            <div className="mt-3.5">
+              <div className="flex items-center justify-between text-xs text-slate-300">
+                <span>体力回复</span>
+                <span className="text-[10px] text-slate-500">点击排序消耗</span>
+              </div>
+              <div className="mt-2 grid grid-cols-5 gap-1.5">
+                {APPLE_TYPES.map((apple) => {
+                  const orderIdx = settings.apple_priority.indexOf(apple.id);
+                  const selected = orderIdx !== -1;
+                  return (
+                    <button
+                      key={apple.id}
+                      type="button"
+                      title={apple.title}
+                      onClick={() => toggleApple(apple.id)}
+                      className={`relative flex flex-col items-center justify-center rounded-xl border p-1.5 transition ${
+                        selected
+                          ? `${apple.ring} shadow-sm`
+                          : "border-slate-800/80 bg-slate-950/60 text-slate-500 opacity-50 grayscale hover:opacity-80 hover:grayscale-0"
+                      }`}
+                    >
+                      {selected && (
+                        <span className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-sky-500 font-mono text-[9px] font-bold text-white shadow">
+                          {orderIdx + 1}
+                        </span>
+                      )}
+                      <AppleIcon appleId={apple.id} size="h-8 w-8" />
+                      <span className="mt-0.5 text-[10px] font-semibold leading-none">
+                        {apple.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Compact Icon Toggles */}
+            <div className="mt-3.5 space-y-2 text-xs text-slate-300">
+              <div className="flex items-center justify-between rounded-xl border border-slate-800/70 bg-slate-950/60 px-3 py-2">
+                <div className="flex items-center gap-2">
+                  <Zap className="h-3.5 w-3.5 text-sky-400" />
+                  <span>刷满后清自然体</span>
+                </div>
+                <ToggleSwitch
+                  checked={settings.clear_ap_after_target}
+                  onChange={(checked) => void persistSettingPatch({ clear_ap_after_target: checked })}
+                />
+              </div>
+              <div className="flex items-center justify-between rounded-xl border border-slate-800/70 bg-slate-950/60 px-3 py-2">
+                <div className="flex items-center gap-2">
+                  <img
+                    src="/icons/bond_cup.png"
+                    alt="羁绊"
+                    className="h-4 w-4 shrink-0 object-contain"
+                  />
+                  <span>满羁绊自动停机</span>
+                </div>
+                <ToggleSwitch
+                  checked={settings.stop_on_full_bond}
+                  onChange={(checked) => void persistSettingPatch({ stop_on_full_bond: checked })}
+                />
+              </div>
+
+              {/* Visual Card Miss Strategy Selector */}
+              <div className="rounded-xl border border-slate-800/70 bg-slate-950/60 p-2.5">
+                <div className="mb-2 px-0.5 text-xs font-medium text-slate-300">
+                  补刀/无指定发卡时策略
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      {
+                        key: "max_damage" as CardMissPolicy,
+                        label: "伤害最大化",
+                        icon: Swords,
+                      },
+                      {
+                        key: "stop_and_alert" as CardMissPolicy,
+                        label: "停机弹窗",
+                        icon: AlertTriangle,
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (settings.on_card_miss ?? "max_damage") === opt.key;
+                    const Icon = opt.icon;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => void persistSettingPatch({ on_card_miss: opt.key })}
+                        className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 transition ${
+                          active
+                            ? opt.key === "stop_and_alert"
+                              ? "border-amber-400/60 bg-amber-500/20 text-amber-100"
+                              : "border-sky-400/60 bg-sky-500/20 text-sky-100"
+                            : "border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" />
+                        <span className="text-xs font-semibold">{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Launch Buttons */}
+            <div className="mt-4 grid grid-cols-[1fr_auto] gap-2">
+              <button
+                type="button"
+                disabled={isRunning || !deviceStatus.connected || !activePlan?.plan_id}
+                onClick={() => void handleStartBattle()}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 px-4 py-2.5 text-xs font-bold text-white shadow-lg shadow-emerald-950/50 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {isRunning ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" /> 运行中 ({engineStatus.runs_completed}/
+                    {engineStatus.target_runs})
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-4 w-4" /> 开始刷本
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={!isRunning}
+                onClick={() => void handleStopBattle()}
+                className="inline-flex items-center justify-center rounded-xl border border-rose-500/50 bg-rose-500/20 px-3 py-2.5 text-rose-100 transition hover:bg-rose-500/35 disabled:cursor-not-allowed disabled:opacity-35"
+                title="停止刷本"
+              >
+                <Square className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Overall Runs Progress Bar + Remaining Count */}
+            {(() => {
+              const targetRuns = Math.max(
+                1,
+                isRunning || engineStatus.runs_completed > 0
+                  ? engineStatus.target_runs || settings.target_runs
+                  : settings.target_runs,
+              );
+              const doneRuns = engineStatus.runs_completed;
+              const remainingRuns = Math.max(0, targetRuns - doneRuns);
+              const overallPct =
+                engineStatus.state === "finished"
+                  ? 100
+                  : Math.min(100, (doneRuns / targetRuns) * 100);
+              return (
+                <div className="mt-3 rounded-xl border border-slate-800/80 bg-slate-950/70 p-2.5 text-[11px]">
+                  <div className="flex items-center justify-between text-slate-300">
+                    <span className="font-mono">
+                      已刷 <strong className="text-emerald-300">{doneRuns}</strong>
+                      <span className="text-slate-500"> / {targetRuns}</span>
+                    </span>
+                    <span className="font-mono text-sky-300">
+                      剩余 <strong>{remainingRuns}</strong> 次
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-800/90">
+                    <div
+                      className={`h-full rounded-full transition-all duration-500 ${
+                        engineStatus.state === "paused_alert"
+                          ? "bg-gradient-to-r from-amber-500 to-orange-400"
+                          : engineStatus.state === "error"
+                            ? "bg-rose-500"
+                            : "bg-gradient-to-r from-sky-400 to-emerald-400"
+                      }`}
+                      style={{ width: `${overallPct}%` }}
+                    />
+                  </div>
+                  {(isRunning || engineStatus.last_error || engineStatus.state === "paused_alert") && (
+                    <div className="mt-1.5 truncate text-[10px] text-slate-400">
+                      {engineStatus.last_error || engineStatus.last_message}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+          </section>
+
+          {/* Compact Live Screen Preview */}
+          <section className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-3.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-200">
+                <Activity className="h-3.5 w-3.5 text-sky-400" /> 实时画面
+                {deviceStatus.connected && (
+                  <span className="font-mono text-[10px] font-normal text-emerald-300">
+                    {deviceStatus.capture_backend} · {deviceStatus.last_capture_ms}ms
+                  </span>
+                )}
+              </span>
+              <div className="flex items-center gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-slate-400">
+                  <Eye className="h-3 w-3" />
+                  <input
+                    type="checkbox"
+                    checked={debugOverlay}
+                    onChange={(e) => {
+                      setDebugOverlay(e.target.checked);
+                      setFrameTick((t) => t + 1);
+                    }}
+                    className="h-3 w-3 accent-sky-500"
+                  />
+                  识别框
+                </label>
+                {deviceStatus.connected && (
+                  <button
+                    type="button"
+                    onClick={() => setFrameTick((t) => t + 1)}
+                    className="rounded bg-slate-800 p-1 text-slate-300 hover:text-sky-300"
+                    title="刷新截屏"
+                  >
+                    <Camera className="h-3 w-3" />
+                  </button>
+                )}
+                <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                  WS {wsState}
+                </span>
+              </div>
+            </div>
+            <div className="mt-2.5 flex aspect-video flex-col items-center justify-center overflow-hidden rounded-xl border border-dashed border-slate-800 bg-slate-950/80 text-center">
+              {deviceStatus.connected ? (
+                <img
+                  src={`/api/devices/screenshot?overlay=${
+                    debugOverlay ? "true" : "false"
+                  }&plan_id=${encodeURIComponent(activePlan?.plan_id ?? "")}&t=${frameTick}`}
+                  alt="Live Preview"
+                  className="h-full w-full object-contain"
+                />
+              ) : (
+                <>
+                  <span className="text-[11px] text-slate-400">点击顶部「连接」接入 ADB 实机画面</span>
+                  <span className="mt-0.5 text-[10px] text-slate-600">
+                    调试叠加：{debugOverlay ? "开" : "关"}
+                  </span>
+                </>
+              )}
+            </div>
+          </section>
+
+          {/* Compact Event Stream */}
+          <section className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-3.5">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+              <Terminal className="h-3.5 w-3.5 text-sky-400" /> 实时日志
+            </div>
+            <div className="mt-2 h-32 space-y-1 overflow-y-auto rounded-xl bg-slate-950/80 p-2.5 font-mono text-[10px] text-slate-400">
+              {logs.length === 0 ? (
+                <div>等待状态推送...</div>
+              ) : (
+                logs.map((line, idx) => (
+                  <div key={idx} className="leading-relaxed text-slate-300">
+                    {line}
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        </aside>
+      </div>
+
+      {/* Card-Miss Stop Alert Modal */}
+      {alertModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-amber-500/50 bg-slate-900 p-5 shadow-2xl shadow-black/60">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="text-sm font-bold text-amber-100">{alertModal.title}</div>
+                  <div className="text-[11px] text-slate-400">检测到校验/选卡异常 · 已安全暂停</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAlertModal(null)}
+                className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 whitespace-pre-line rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-xs leading-relaxed text-slate-200">
+              {alertModal.detail}
+            </div>
+
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              {alertModal.title.includes("指令卡") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void persistSettingPatch({ on_card_miss: "max_damage" });
+                    setAlertModal(null);
+                  }}
+                  className="rounded-xl border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25"
+                >
+                  切换为「伤害最大化选卡」
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setAlertModal(null)}
+                className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
+              >
+                知道了
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

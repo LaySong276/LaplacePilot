@@ -1,0 +1,489 @@
+"""FastAPI application factory serving REST API, WebSocket events, cached assets, and frontend."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from backend import __version__
+from backend.api.state import AppContext
+from backend.config import PROJECT_ROOT, AppSettings, ServerRegion
+from backend.core.atlas import import_laplace_share
+from backend.core.device import AdbClient, AdbDeviceDriver, AdbError, resolve_adb_path
+from backend.core.engine import RunConfig
+from backend.core.laplace import LaplaceDecodeError, recompute_assist_and_team_check
+from backend.core.laplace.models import BattlePlan, CardMissPolicy
+from backend.core.plan_store import PersistedSettings, PlanSummary
+from backend.core.updater import check_github_update
+from backend.core.vision import encode_jpeg, render_overlay
+
+
+class ImportShareRequest(BaseModel):
+    share_input: str = Field(min_length=1, description="Chaldea Laplace URL or raw data payload")
+    server: ServerRegion | None = None
+    download_assets: bool = True
+    force_refresh: bool = False
+    auto_save: bool = True
+
+
+class ImportShareResponse(BaseModel):
+    plan: BattlePlan
+    sync: dict[str, Any]
+
+
+class AliasUpdateRequest(BaseModel):
+    entity_type: str
+    entity_id: int
+    alias_name: str
+
+
+class SetSupportRequest(BaseModel):
+    slot: int | None = Field(default=None, ge=0, le=5)
+    mode: str | None = None
+
+
+class DeviceScanRequest(BaseModel):
+    probe_emulators: bool = True
+
+
+class DeviceConnectRequest(BaseModel):
+    serial: str = Field(min_length=1)
+    server: ServerRegion | None = None
+    prefer_droidcast: bool = True
+
+
+class DeviceAnalyzeRequest(BaseModel):
+    plan_id: str | None = None
+
+
+class StartEngineRequest(BaseModel):
+    plan_id: str = Field(min_length=1)
+    target_runs: int = Field(default=10, ge=1, le=9999)
+    apple_priority: list[str] = Field(default_factory=lambda: ["gold", "silver", "blue", "copper"])
+    allow_other_apple: bool = True
+    clear_ap_after_target: bool = False
+    stop_on_full_bond: bool = True
+    on_card_miss: CardMissPolicy | None = None
+
+
+class ApplyUpdateRequest(BaseModel):
+    download_url: str = Field(min_length=1)
+    latest_version: str = Field(min_length=1)
+
+
+def create_app(
+    base_settings: AppSettings | None = None,
+    *,
+    frontend_dist_dir: Path | None = None,
+) -> FastAPI:
+    ctx = AppContext(base_settings)
+
+    app = FastAPI(
+        title="LaplacePilot API",
+        version=__version__,
+        description="Backend API for LaplacePilot modern FGO automation framework",
+    )
+    app.state.ctx = ctx
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # Serve locally cached Atlas Academy image assets cleanly
+    assets_dir = ctx.base_settings.assets_cache_dir
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    app.mount("/api/assets", StaticFiles(directory=str(assets_dir)), name="atlas_assets")
+
+    # ------------------------------------------------------------------
+    # Health & Settings
+    # ------------------------------------------------------------------
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": __version__,
+            "server": ctx.current_persisted_settings().server,
+        }
+
+    @app.get("/api/settings", response_model=PersistedSettings)
+    async def get_settings() -> PersistedSettings:
+        return ctx.current_persisted_settings()
+
+    @app.put("/api/settings", response_model=PersistedSettings)
+    async def update_settings(payload: PersistedSettings) -> PersistedSettings:
+        return ctx.settings_store.save(payload)
+
+    # ------------------------------------------------------------------
+    # Chaldea Laplace Import & BattlePlan CRUD
+    # ------------------------------------------------------------------
+
+    @app.post("/api/laplace/import", response_model=ImportShareResponse)
+    async def import_share(req: ImportShareRequest) -> ImportShareResponse:
+        runtime_cfg = ctx.runtime_settings()
+        target_server: ServerRegion = req.server or runtime_cfg.server
+        try:
+            plan, sync = await import_laplace_share(
+                req.share_input,
+                settings=runtime_cfg,
+                server=target_server,
+                download_assets=req.download_assets,
+                force_refresh=req.force_refresh,
+            )
+        except LaplaceDecodeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if req.auto_save:
+            plan = ctx.plan_store.save(plan)
+
+        web_plan = ctx.rewrite_plan_assets_for_web(plan)
+        return ImportShareResponse(
+            plan=web_plan,
+            sync={
+                "server": sync.server,
+                "servants_synced": sync.servants_synced,
+                "equips_synced": sync.equips_synced,
+                "mc_synced": sync.mc_synced,
+                "quest_synced": list(sync.quest_synced) if sync.quest_synced else None,
+                "assets_downloaded": sync.assets_downloaded,
+                "assets_from_cache": sync.assets_from_cache,
+                "errors": sync.errors,
+            },
+        )
+
+    @app.get("/api/plans", response_model=list[PlanSummary])
+    async def list_plans() -> list[PlanSummary]:
+        summaries = ctx.plan_store.list_summaries()
+        for item in summaries:
+            item.servant_faces = [ctx.to_asset_url(p) for p in item.servant_faces]
+        return summaries
+
+    @app.get("/api/plans/{plan_id}", response_model=BattlePlan)
+    async def get_plan(plan_id: str) -> BattlePlan:
+        plan = ctx.plan_store.get(plan_id)
+        if plan is None:
+            raise HTTPException(status_code=404, detail=f"Plan '{plan_id}' not found")
+        return ctx.rewrite_plan_assets_for_web(plan)
+
+    @app.put("/api/plans/{plan_id}", response_model=BattlePlan)
+    async def save_plan(plan_id: str, plan: BattlePlan) -> BattlePlan:
+        plan.plan_id = plan_id
+        saved = ctx.plan_store.save(plan)
+        return ctx.rewrite_plan_assets_for_web(saved)
+
+    @app.post("/api/plans/{plan_id}/support", response_model=BattlePlan)
+    async def set_plan_support(plan_id: str, req: SetSupportRequest) -> BattlePlan:
+        plan = ctx.plan_store.get(plan_id)
+        if plan is None:
+            raise HTTPException(status_code=404, detail=f"Plan '{plan_id}' not found")
+
+        for m in plan.team:
+            m.is_support = req.slot is not None and m.slot == req.slot
+            m.support_type = "friend" if m.is_support else "none"
+
+        plan = recompute_assist_and_team_check(
+            plan,
+            mode_override=req.mode,
+            inferred_from_share=False,
+            preserve_policies=True,
+        )
+
+        saved = ctx.plan_store.save(plan)
+        return ctx.rewrite_plan_assets_for_web(saved)
+
+    @app.delete("/api/plans/{plan_id}")
+    async def delete_plan(plan_id: str) -> dict[str, bool]:
+        deleted = ctx.plan_store.delete(plan_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Plan '{plan_id}' not found")
+        return {"deleted": True}
+
+    # ------------------------------------------------------------------
+    # Atlas Cache Management
+    # ------------------------------------------------------------------
+
+    @app.get("/api/cache/entities")
+    async def list_cache_entities() -> list[dict[str, Any]]:
+        atlas = ctx.atlas_service()
+        rows = atlas.cache.list_cached_entities()
+        enriched: list[dict[str, Any]] = []
+        for row in rows:
+            etype = row["entity_type"]
+            eid = row["entity_id"]
+            thumb: str | None = None
+            if etype == "servant":
+                faces = atlas.cache.list_entity_assets("servant", eid, "faces")
+                p = faces.get("asc_4") or faces.get("asc_1") or next(iter(faces.values()), None)
+                thumb = ctx.to_asset_url(str(p)) if p else None
+            elif etype == "equip":
+                faces = atlas.cache.list_entity_assets("equip", eid, "equip_face")
+                p = next(iter(faces.values()), None)
+                thumb = ctx.to_asset_url(str(p)) if p else None
+            elif etype == "mc":
+                figs = atlas.cache.list_entity_assets("mc", eid, "figure")
+                p = figs.get("male") or next(iter(figs.values()), None)
+                thumb = ctx.to_asset_url(str(p)) if p else None
+            enriched.append({**row, "thumbnail": thumb})
+        return enriched
+
+    @app.post("/api/cache/alias")
+    async def set_entity_alias(req: AliasUpdateRequest) -> dict[str, Any]:
+        atlas = ctx.atlas_service()
+        atlas.cache.set_alias(req.entity_type, req.entity_id, req.alias_name.strip())
+        return {"ok": True}
+
+    @app.delete("/api/cache/{entity_type}/{entity_id}")
+    async def delete_cache_entity(entity_type: str, entity_id: int) -> dict[str, bool]:
+        atlas = ctx.atlas_service()
+        atlas.cache.delete_entity_cache(entity_type, entity_id)
+        return {"deleted": True}
+
+    # ------------------------------------------------------------------
+    # ADB / DroidCast Device & Live Vision Debug Endpoints (M3)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/devices/status")
+    async def device_status() -> dict[str, Any]:
+        saved = ctx.current_persisted_settings()
+        adb_resolved: str | None = None
+        adb_error: str | None = None
+        try:
+            adb_resolved = resolve_adb_path(saved.adb_path)
+        except AdbError as exc:
+            adb_error = str(exc)
+        return {
+            **asdict(ctx.device_stats()),
+            "adb_path": adb_resolved,
+            "adb_error": adb_error,
+        }
+
+    @app.post("/api/devices/scan")
+    async def scan_devices(req: DeviceScanRequest | None = None) -> dict[str, Any]:
+        saved = ctx.current_persisted_settings()
+        probe = True if req is None else req.probe_emulators
+        try:
+            adb = AdbClient(saved.adb_path)
+            devices = adb.probe_common_emulators() if probe else adb.list_devices()
+        except AdbError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {
+            "adb_path": adb.adb_path,
+            "devices": [asdict(d) for d in devices],
+        }
+
+    @app.post("/api/devices/connect")
+    async def connect_device(req: DeviceConnectRequest) -> dict[str, Any]:
+        saved = ctx.current_persisted_settings()
+        target_server: ServerRegion = req.server or saved.server
+        if ctx.device is not None:
+            ctx.device.disconnect()
+            ctx.device = None
+
+        try:
+            driver = AdbDeviceDriver(
+                req.serial.strip(),
+                server=target_server,
+                adb_path=saved.adb_path,
+                prefer_droidcast=req.prefer_droidcast,
+            )
+            stats = driver.connect()
+        except AdbError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        ctx.device = driver
+        saved.last_device_serial = req.serial.strip()
+        saved.server = target_server
+        ctx.settings_store.save(saved)
+        return {**asdict(stats), "adb_path": driver.adb.adb_path}
+
+    @app.post("/api/devices/disconnect")
+    async def disconnect_device() -> dict[str, Any]:
+        if ctx.device is not None:
+            ctx.device.disconnect()
+            ctx.device = None
+        return asdict(ctx.device_stats())
+
+    def _frontline_context_for_plan(
+        plan_id: str | None,
+    ) -> tuple[list[int | None] | None, int | None]:
+        if not plan_id:
+            return None, None
+        plan = ctx.plan_store.get(plan_id)
+        if plan is None:
+            return None, None
+        ids: list[int | None] = [None, None, None]
+        sup_slot: int | None = None
+        for m in plan.team:
+            if 0 <= m.slot < 3:
+                ids[m.slot] = m.svt_id
+                if m.is_support:
+                    sup_slot = m.slot
+        return ids, sup_slot
+
+    @app.get("/api/devices/screenshot")
+    async def device_screenshot(
+        overlay: bool = False,
+        plan_id: str | None = None,
+    ) -> Response:
+        if ctx.device is None or not ctx.device.stats().connected:
+            raise HTTPException(status_code=400, detail="当前未连接任何 ADB 设备")
+        try:
+            frame = ctx.device.capture()
+            if overlay:
+                vision = ctx.build_vision()
+                front_ids, sup_slot = _frontline_context_for_plan(plan_id)
+                analysis = vision.analyze_frame(
+                    frame,
+                    frontline_svt_ids=front_ids,
+                    support_slot=sup_slot,
+                )
+                frame = render_overlay(frame, analysis.boxes)
+            jpeg = encode_jpeg(frame, quality=80, max_width=1280)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"截屏失败: {exc}") from exc
+        return Response(content=jpeg, media_type="image/jpeg")
+
+    @app.post("/api/devices/analyze")
+    async def analyze_device_screen(req: DeviceAnalyzeRequest | None = None) -> dict[str, Any]:
+        if ctx.device is None or not ctx.device.stats().connected:
+            raise HTTPException(status_code=400, detail="当前未连接任何 ADB 设备")
+        plan_id = req.plan_id if req else None
+        try:
+            frame = ctx.device.capture()
+            vision = ctx.build_vision()
+            front_ids, sup_slot = _frontline_context_for_plan(plan_id)
+            analysis = vision.analyze_frame(
+                frame,
+                frontline_svt_ids=front_ids,
+                support_slot=sup_slot,
+            )
+            stats = ctx.device.stats()
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"画面识别失败: {exc}") from exc
+        return {
+            "stats": asdict(stats),
+            "analysis": analysis.to_dict(),
+        }
+
+    # ------------------------------------------------------------------
+    # BattleEngine Start / Stop / Status & Live WebSocket Broadcast (M4)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/engine/status")
+    async def get_engine_status() -> dict[str, Any]:
+        return ctx.engine_status().to_dict()
+
+    @app.post("/api/engine/start")
+    async def start_engine(req: StartEngineRequest) -> dict[str, Any]:
+        plan = ctx.plan_store.get(req.plan_id)
+        if plan is None:
+            raise HTTPException(status_code=404, detail=f"未找到剧本 '{req.plan_id}'")
+        ctx.monitor_hub.bind_loop(asyncio.get_running_loop())
+        run_cfg = RunConfig(
+            target_runs=req.target_runs,
+            apple_priority=req.apple_priority,
+            allow_other_apple=req.allow_other_apple,
+            clear_ap_after_target=req.clear_ap_after_target,
+            stop_on_full_bond=req.stop_on_full_bond,
+            on_card_miss=req.on_card_miss,
+        )
+        try:
+            status = ctx.start_battle(plan, run_cfg)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return status.to_dict()
+
+    @app.post("/api/engine/stop")
+    async def stop_engine() -> dict[str, Any]:
+        return ctx.stop_battle().to_dict()
+
+    @app.websocket("/ws/monitor")
+    async def monitor_ws(ws: WebSocket) -> None:
+        await ws.accept()
+        ctx.monitor_hub.bind_loop(asyncio.get_running_loop())
+        ctx.monitor_hub.add(ws)
+        await ws.send_json(
+            {
+                "type": "status",
+                "message": "实时监控通道已连接",
+                "status": ctx.engine_status().to_dict(),
+            }
+        )
+        try:
+            while True:
+                msg = await ws.receive_text()
+                if msg == "ping":
+                    await ws.send_json({"type": "pong"})
+        except WebSocketDisconnect:
+            ctx.monitor_hub.remove(ws)
+            return
+
+    # ------------------------------------------------------------------
+    # Auto-Updater (GitHub Releases)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/updater/check")
+    async def updater_check() -> dict[str, Any]:
+        rt = ctx.runtime_settings()
+        try:
+            res = await check_github_update(
+                rt.github_repo,
+                current_version=__version__,
+                proxy=rt.proxy,
+            )
+            return res.to_dict()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"检查更新失败：{exc}") from exc
+
+    @app.post("/api/updater/apply")
+    async def updater_apply(req: ApplyUpdateRequest) -> dict[str, Any]:
+        if ctx.runner is not None and ctx.runner.is_running():
+            raise HTTPException(status_code=400, detail="请先停止正在运行的刷本任务后再执行更新")
+        rt = ctx.runtime_settings()
+        try:
+            prog = ctx.updater.start_apply(
+                req.download_url,
+                req.latest_version,
+                proxy=rt.proxy,
+            )
+            return prog.to_dict()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/updater/progress")
+    async def updater_progress() -> dict[str, Any]:
+        return ctx.updater.progress().to_dict()
+
+    # ------------------------------------------------------------------
+    # Built React Frontend Static Hosting (Production Desktop Mode)
+    # ------------------------------------------------------------------
+
+    dist_dir = frontend_dist_dir or (PROJECT_ROOT / "frontend" / "dist")
+    if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
+        assets_sub = dist_dir / "assets"
+        if assets_sub.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_sub)), name="frontend_assets")
+
+        @app.get("/{full_path:path}")
+        async def serve_spa(full_path: str) -> FileResponse:
+            candidate = dist_dir / full_path
+            if full_path and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(dist_dir / "index.html")
+
+    return app
+
+
+app = create_app()

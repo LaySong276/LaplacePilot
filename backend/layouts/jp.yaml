@@ -1,0 +1,147 @@
+# FGO JP Server UI Layout & ROI Specification (1920x1080 reference)
+server: JP
+base_resolution: [1920, 1080]
+package: com.aniplex.fategrandorder
+activity: jp.delightworks.Fgo.player.AndroidPlugin
+
+# Click points (x, y) and anchor group on 1920x1080
+points:
+  attack_btn:          { pos: [1705, 905], anchor: attack }
+  back_btn:            { pos: [1790, 1020], anchor: lzDecide }
+  master_skill_toggle: { pos: [1795, 470], anchor: master }
+  list_update_btn:     { pos: [1395, 195], anchor: classIcon }
+  list_update_confirm: { pos: [1255, 845], anchor: center }
+  start_quest_btn:     { pos: [1760, 1005], anchor: start }
+  next_btn:            { pos: [1670, 1005], anchor: start }
+  skip_tap:            { pos: [1160, 340], anchor: center }
+  settle_skip_tap:     { pos: [1160, 340], anchor: center }
+  reconnect_btn:       { pos: [960, 840], anchor: center }
+  order_change_confirm: { pos: [960, 945], anchor: center }
+
+  # 9 frontline servant skill buttons: slots 0..2 x skills 0..2
+  servant_skills:
+    - { pos: [110, 870], anchor: skill }
+    - { pos: [242, 870], anchor: skill }
+    - { pos: [374, 870], anchor: skill }
+    - { pos: [586, 870], anchor: skill }
+    - { pos: [718, 870], anchor: skill }
+    - { pos: [850, 870], anchor: skill }
+    - { pos: [1062, 870], anchor: skill }
+    - { pos: [1194, 870], anchor: skill }
+    - { pos: [1326, 870], anchor: skill }
+
+  # 3 master skill buttons
+  master_skills:
+    - { pos: [1360, 470], anchor: master }
+    - { pos: [1493, 470], anchor: master }
+    - { pos: [1626, 470], anchor: master }
+
+  # Ally target selector (3 frontline servants)
+  ally_targets:
+    - { pos: [490, 650], anchor: center }
+    - { pos: [960, 650], anchor: center }
+    - { pos: [1430, 650], anchor: center }
+
+  # Enemy target selector (front 3 enemies, right-to-left / left-to-right standard positions)
+  enemy_targets:
+    - { pos: [212, 105], anchor: enemy }
+    - { pos: [512, 105], anchor: enemy }
+    - { pos: [812, 105], anchor: enemy }
+
+  # Order change 6 slots
+  order_change_slots:
+    - { pos: [210, 525], anchor: center }
+    - { pos: [510, 525], anchor: center }
+    - { pos: [810, 525], anchor: center }
+    - { pos: [1110, 525], anchor: center }
+    - { pos: [1410, 525], anchor: center }
+    - { pos: [1710, 525], anchor: center }
+
+  # 5 command cards click centers
+  command_cards:
+    - { pos: [192, 745], anchor: cmdCard }
+    - { pos: [576, 745], anchor: cmdCard }
+    - { pos: [960, 745], anchor: cmdCard }
+    - { pos: [1344, 745], anchor: cmdCard }
+    - { pos: [1728, 745], anchor: cmdCard }
+
+  # 3 NP cards click centers
+  np_cards:
+    - { pos: [618, 300], anchor: cmdCard }
+    - { pos: [965, 300], anchor: cmdCard }
+    - { pos: [1312, 300], anchor: cmdCard }
+
+  # 10 Assist list class filter tabs (ALL, Saber, Archer, Lancer, Rider, Caster, Assassin, Berserker, Extra, MIX)
+  assist_class_tabs:
+    - { pos: [138, 190], anchor: classIcon }
+    - { pos: [238, 190], anchor: classIcon }
+    - { pos: [339, 190], anchor: classIcon }
+    - { pos: [440, 190], anchor: classIcon }
+    - { pos: [540, 190], anchor: classIcon }
+    - { pos: [640, 190], anchor: classIcon }
+    - { pos: [741, 190], anchor: classIcon }
+    - { pos: [842, 190], anchor: classIcon }
+    - { pos: [942, 190], anchor: classIcon }
+    - { pos: [1042, 190], anchor: classIcon }
+
+# Detection ROIs [x1, y1, x2, y2] on 1920x1080
+rois:
+  attack_btn:       { rect: [1650, 940, 1850, 1040], anchor: attack }
+  back_btn:         { rect: [1700, 980, 1900, 1070], anchor: lzDecide }
+  list_update_btn:  { rect: [1210, 145, 1465, 245], anchor: classIcon }
+  assist_skill_toggle: { rect: [1180, 130, 1360, 260], anchor: classIcon }
+  start_task_btn:   { rect: [1580, 910, 1915, 1075], anchor: start }
+  team_mystic_code: { rect: [15, 940, 155, 1075], anchor: left }
+  modal_close_x:    { rect: [1480, 20, 1760, 180], anchor: center }
+  tips_loading:     { rect: [820, 240, 1100, 350], anchor: center }
+  connecting:       { rect: [1370, 1000, 1540, 1075], anchor: connecting }
+  reconnect:        { rect: [1170, 795, 1350, 895], anchor: center }
+  data_update_dialog: { rect: [720, 120, 1200, 290], anchor: center }
+  battle_finish:    { rect: [770, 35, 900, 150], anchor: center }
+  battle_finish_1:  { rect: [85, 210, 260, 365], anchor: center }
+  next_btn:         { rect: [1480, 890, 1840, 1040], anchor: start }
+  run_again_btn:    { rect: [980, 760, 1580, 955], anchor: center }
+  apple_dialog:     { rect: [880, 855, 1040, 985], anchor: center }
+  wave_current:     { rect: [1310, 15, 1365, 65], anchor: phase }
+  wave_total:       { rect: [1360, 15, 1415, 65], anchor: phase }
+  assist_scrollbar: { rect: [1840, 180, 1920, 1060], anchor: slideBar }
+
+  # 5 command card full boxes (for servant face/command art + color + crit rate)
+  command_cards:
+    - { rect: [60, 530, 350, 920], anchor: cmdCard }
+    - { rect: [444, 530, 734, 920], anchor: cmdCard }
+    - { rect: [826, 530, 1116, 920], anchor: cmdCard }
+    - { rect: [1212, 530, 1502, 920], anchor: cmdCard }
+    - { rect: [1601, 530, 1891, 920], anchor: cmdCard }
+
+  # 5 command card Weak/Resist tag regions
+  weak_resist:
+    - { rect: [250, 470, 360, 630], anchor: cmdCard }
+    - { rect: [634, 470, 744, 630], anchor: cmdCard }
+    - { rect: [1018, 470, 1128, 630], anchor: cmdCard }
+    - { rect: [1402, 470, 1512, 630], anchor: cmdCard }
+    - { rect: [1786, 470, 1896, 630], anchor: cmdCard }
+
+  # 9 skill cooldown / seal indicator regions (JP)
+  skill_cd:
+    - { rect: [50, 890, 90, 930], anchor: skill }
+    - { rect: [182, 890, 222, 930], anchor: skill }
+    - { rect: [314, 890, 354, 930], anchor: skill }
+    - { rect: [526, 890, 566, 930], anchor: skill }
+    - { rect: [658, 890, 698, 930], anchor: skill }
+    - { rect: [790, 890, 830, 930], anchor: skill }
+    - { rect: [1002, 890, 1042, 930], anchor: skill }
+    - { rect: [1134, 890, 1174, 930], anchor: skill }
+    - { rect: [1266, 890, 1306, 930], anchor: skill }
+
+  # NP gauge right-most digit anchor & horizontal step per digit (JP)
+  np_digits:
+    anchor: skill
+    base_x1: 383
+    base_x2: 413
+    y1: 984
+    y2: 1017
+    servant_stride: 476
+    digit_step_dx: 21
+    digit_step_one_dx: 21
+    threshold: 0.70

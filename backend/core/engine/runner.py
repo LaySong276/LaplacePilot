@@ -1,0 +1,912 @@
+"""Event-driven 5-stage FGO BattleRunner state machine with watchdog recovery."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import cv2
+import numpy as np
+
+from backend.core.atlas.cache import AtlasCacheStore
+from backend.core.device.driver import DeviceDriver
+from backend.core.engine.assist import CLASS_TAB_LABELS_CN, AssistMatcher
+from backend.core.engine.cards import CardPicker
+from backend.core.laplace.models import (
+    BattlePlan,
+    CardMissPolicy,
+    CardSelectionPlan,
+    EnemyTargetAction,
+    OrderChangeAction,
+    SkillAction,
+    TurnPlan,
+)
+from backend.core.vision.matcher import crop_roi, load_image, match_template
+from backend.core.vision.recognizer import BattleStage, BattleVision
+
+logger = logging.getLogger(__name__)
+
+RunnerState = Literal["idle", "running", "stopping", "finished", "paused_alert", "error"]
+
+
+@dataclass(slots=True)
+class RunConfig:
+    target_runs: int = 10
+    apple_priority: list[str] = field(default_factory=lambda: ["gold", "silver", "blue", "copper"])
+    allow_other_apple: bool = True
+    clear_ap_after_target: bool = False
+    stop_on_full_bond: bool = True
+    on_card_miss: CardMissPolicy | None = None
+    action_delay_sec: float = 0.25
+    stuck_timeout_sec: float = 45.0
+    max_assist_scrolls: int = 6
+
+
+@dataclass(slots=True)
+class EngineStatus:
+    state: RunnerState = "idle"
+    plan_id: str | None = None
+    plan_name: str | None = None
+    runs_completed: int = 0
+    target_runs: int = 0
+    current_stage: str = "unknown"
+    current_wave: int | None = None
+    current_turn: int = 0
+    current_action_index: int = 0
+    current_turn_actions: int = 0
+    avg_run_sec: float = 0.0
+    stuck_restarts: int = 0
+    last_message: str = "空闲"
+    last_error: str | None = None
+    alert_title: str | None = None
+    alert_detail: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class BattleRunner:
+    """Executes a compiled `BattlePlan` across all 5 farming stages in a background worker thread."""
+
+    def __init__(
+        self,
+        device: DeviceDriver,
+        atlas_cache: AtlasCacheStore,
+        *,
+        logs_dir: Path | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.device = device
+        self.atlas_cache = atlas_cache
+        self.logs_dir = logs_dir
+        self._on_event = on_event
+
+        self.vision = BattleVision(device.mapper, atlas_cache=atlas_cache)
+        self.assist_matcher = AssistMatcher(device.mapper, atlas_cache)
+        self.card_picker = CardPicker()
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._alert_triggered = False
+        self._thread: threading.Thread | None = None
+        self._status = EngineStatus()
+
+        # Per-run dynamic state
+        self._turn_counter = 0
+        self._live_frontline_ids: list[int | None] = [None, None, None]
+        self._live_backline_ids: list[int | None] = [None, None, None]
+        self._live_support_slot: int | None = None
+        self._live_backline_support_idx: int | None = None
+        self._last_np_gauges: list[int | None] = [None, None, None]
+        self._assist_scroll_count = 0
+        self._assist_tab_checked_all = False
+        self._team_checked_once = False
+        self._saw_settlement = False
+        self._last_known_stage: BattleStage = "unknown"
+        self._run_start_ts = 0.0
+        self._run_durations: list[float] = []
+        self._last_frame_sig: np.ndarray | None = None
+        self._last_change_ts = 0.0
+
+    def status(self) -> EngineStatus:
+        with self._lock:
+            return EngineStatus(**asdict(self._status))
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self, plan: BattlePlan, config: RunConfig | None = None) -> EngineStatus:
+        if self.is_running():
+            raise RuntimeError("刷本任务已在运行中")
+
+        run_cfg = config or RunConfig()
+        self._stop_event.clear()
+        self._alert_triggered = False
+        self._run_durations.clear()
+        self._team_checked_once = False
+        self._reset_battle_state(plan)
+
+        with self._lock:
+            self._status = EngineStatus(
+                state="running",
+                plan_id=plan.plan_id,
+                plan_name=plan.name,
+                runs_completed=0,
+                target_runs=run_cfg.target_runs,
+                last_message=f"启动刷本：{plan.name}（目标 {run_cfg.target_runs} 次）",
+            )
+        self._emit("status", self._status.last_message)
+
+        self._thread = threading.Thread(
+            target=self._loop_entry,
+            args=(plan, run_cfg),
+            name="LaplaceBattleRunner",
+            daemon=True,
+        )
+        self._thread.start()
+        return self.status()
+
+    def stop(self) -> EngineStatus:
+        self._stop_event.set()
+        with self._lock:
+            if self._status.state == "running":
+                self._status.state = "stopping"
+                self._status.last_message = "正在停止刷本任务..."
+        self._emit("status", "收到停止指令，正在安全退出...")
+        return self.status()
+
+    def _reset_battle_state(self, plan: BattlePlan) -> None:
+        self._turn_counter = 0
+        self._assist_scroll_count = 0
+        self._assist_tab_checked_all = False
+        self._saw_settlement = False
+        self._last_known_stage = "unknown"
+        self._run_start_ts = time.monotonic()
+        self._live_frontline_ids = [None, None, None]
+        self._live_backline_ids = [None, None, None]
+        self._live_support_slot = None
+        self._live_backline_support_idx = None
+        self._last_np_gauges = [None, None, None]
+        for m in plan.team:
+            if 0 <= m.slot < 3:
+                self._live_frontline_ids[m.slot] = m.svt_id
+                if m.is_support:
+                    self._live_support_slot = m.slot
+            elif 3 <= m.slot < 6:
+                self._live_backline_ids[m.slot - 3] = m.svt_id
+                if m.is_support:
+                    self._live_backline_support_idx = m.slot - 3
+
+    def _emit(self, event_type: str, message: str, extra: dict[str, Any] | None = None) -> None:
+        payload: dict[str, Any] = {
+            "type": event_type,
+            "message": message,
+            "status": self.status().to_dict(),
+        }
+        if extra:
+            payload.update(extra)
+        if self._on_event is not None:
+            try:
+                self._on_event(payload)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Event subscriber error: %s", exc)
+
+    def _update_status(self, **kwargs: Any) -> None:
+        with self._lock:
+            for k, v in kwargs.items():
+                setattr(self._status, k, v)
+
+    def _sleep(self, sec: float) -> None:
+        self._stop_event.wait(timeout=max(0.0, sec))
+
+    # ------------------------------------------------------------------
+    # Main 5-Stage Loop
+    # ------------------------------------------------------------------
+
+    def _loop_entry(self, plan: BattlePlan, cfg: RunConfig) -> None:
+        self._last_change_ts = time.monotonic()
+        self._last_frame_sig = None
+
+        try:
+            while not self._stop_event.is_set():
+                frame = self.device.capture()
+                self._check_stuck_watchdog(frame, cfg)
+
+                analysis = self.vision.analyze_frame(
+                    frame,
+                    frontline_svt_ids=self._live_frontline_ids,
+                    support_slot=self._live_support_slot,
+                )
+                stage: BattleStage = analysis.stage
+                if stage != "unknown":
+                    self._last_known_stage = stage
+                if analysis.np_gauges:
+                    self._last_np_gauges = [
+                        g if g is not None else self._last_np_gauges[i]
+                        for i, g in enumerate(analysis.np_gauges[:3])
+                    ]
+                if self._live_support_slot is None and analysis.support_slot is not None:
+                    self._live_support_slot = analysis.support_slot
+                self._update_status(
+                    current_stage=stage,
+                    current_wave=analysis.wave,
+                )
+
+                if stage == "data_update":
+                    self._handle_data_update()
+                    break
+                if stage == "connecting":
+                    self._handle_connecting(frame)
+                elif stage == "apple":
+                    if self._handle_apple(frame, cfg):
+                        break
+                elif stage == "assist":
+                    if self._saw_settlement and self._record_completed_run(plan, cfg):
+                        break
+                    self._handle_assist(frame, plan, cfg)
+                elif stage == "team":
+                    if self._handle_team(frame, plan):
+                        break
+                elif stage == "battle_main":
+                    self._handle_battle_main(plan, analysis.wave, self._last_np_gauges, cfg)
+                elif stage == "battle_cards":
+                    if self._handle_battle_cards(frame, plan, self._last_np_gauges, cfg):
+                        break
+                elif stage == "settlement":
+                    if self._handle_settlement(frame, plan, cfg):
+                        break
+                elif stage == "loading":
+                    self._sleep(0.6)
+                else:
+                    # Check for accidental status/detail popup ('X' close button) first!
+                    close_pt = self.vision.detect_stray_popup_close(frame)
+                    if close_pt is not None:
+                        self._emit("log", "检测到意外详情弹窗，已自动点击关闭")
+                        self.device.tap(*close_pt)
+                        self._sleep(0.5)
+                    elif self._last_known_stage in ("battle_main", "battle_cards", "settlement"):
+                        # ONLY tap empty-sky skip during combat / post-battle settlement transitions!
+                        # Never blind-tap (1160, 340) during Assist/Team/Connecting transitions,
+                        # because (1160, 340) lands directly on Row 1 of the Assist List!
+                        x, y = self.device.mapper.get_point("settle_skip_tap")
+                        self.device.tap(x, y)
+                        self._sleep(0.45)
+                    else:
+                        self._sleep(0.45)
+
+            if self._alert_triggered:
+                # Already emitted paused_alert status & popup alert payload
+                return
+            if self._stop_event.is_set():
+                self._update_status(state="idle", last_message="任务已手动停止")
+                self._emit("status", "刷本任务已停止")
+            else:
+                self._update_status(state="finished", last_message="刷本任务已完成")
+                self._emit("status", "刷本任务已完成！")
+        except Exception as exc:
+            logger.exception("BattleRunner stopped with error")
+            self._update_status(state="error", last_error=str(exc), last_message=f"异常中止: {exc}")
+            self._emit("error", f"刷本异常中止: {exc}")
+
+    def _check_stuck_watchdog(self, frame: np.ndarray, cfg: RunConfig) -> None:
+        tiny = cv2.resize(frame, (96, 54), interpolation=cv2.INTER_AREA)
+        if self._last_frame_sig is None:
+            self._last_frame_sig = tiny
+            self._last_change_ts = time.monotonic()
+            return
+
+        diff = float(np.mean(np.abs(tiny.astype(np.float32) - self._last_frame_sig.astype(np.float32))))
+        if diff > 2.0:
+            self._last_frame_sig = tiny
+            self._last_change_ts = time.monotonic()
+            return
+
+        if (time.monotonic() - self._last_change_ts) > cfg.stuck_timeout_sec:
+            if self.logs_dir:
+                stuck_dir = self.logs_dir / "stuck"
+                stuck_dir.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(stuck_dir / f"stuck_{int(time.time())}.png"), frame)
+            self._emit("log", f"画面超过 {cfg.stuck_timeout_sec:.0f}s 无变化，尝试重启恢复...")
+            self.device.restart_game()
+            with self._lock:
+                self._status.stuck_restarts += 1
+            self._last_change_ts = time.monotonic()
+            self._sleep(8.0)
+
+    def _handle_data_update(self) -> None:
+        title = "检测到游戏数据更新，已自动暂停"
+        detail = (
+            "游戏弹出「データ更新 / 数据更新」提示，下载更新后将返回标题画面。\n"
+            "已自动暂停刷本（未执行任何点击），请手动完成数据更新并重新进入副本后再继续。"
+        )
+        self._alert_triggered = True
+        self._stop_event.set()
+        self._update_status(
+            state="paused_alert",
+            last_message=title,
+            last_error="游戏检测到新数据更新",
+            alert_title=title,
+            alert_detail=detail,
+        )
+        self._emit(
+            "alert",
+            title,
+            extra={
+                "title": title,
+                "detail": detail,
+                "reason": "data_update",
+            },
+        )
+
+    def _handle_connecting(self, frame: np.ndarray) -> None:
+        # Tap reconnect if reconnect dialog is visible; otherwise wait for network
+        if self.vision._match_in_roi(frame, "reconnect", "reconnect.png", threshold=0.74):
+            x, y = self.device.mapper.get_point("reconnect_btn")
+            self.device.tap(x, y)
+            self._emit("log", "检测到网络重连提示，已点击重试")
+        self._sleep(1.2)
+
+    def _handle_assist(self, frame: np.ndarray, plan: BattlePlan, cfg: RunConfig) -> None:
+        # 0. Ensure we are on the right Assist class filter tab before searching!
+        target_tab = (
+            self.assist_matcher.resolve_class_tab(plan.assist.class_name)
+            if plan.assist.mode in ("servant_ce", "servant_only")
+            else None
+        )
+        desired_tab = (
+            "all" if (target_tab and self._assist_tab_checked_all) else target_tab
+        )
+        if desired_tab is not None:
+            active_tab = self.assist_matcher.detect_active_class_tab(frame)
+            if active_tab is not None and active_tab != desired_tab:
+                tx, ty = self.assist_matcher.get_class_tab_point(desired_tab)
+                cur_lbl = CLASS_TAB_LABELS_CN.get(active_tab, active_tab)
+                tgt_lbl = CLASS_TAB_LABELS_CN.get(desired_tab, desired_tab)
+                self._emit("log", f"助战职阶栏当前在【{cur_lbl}】，自动切换至【{tgt_lbl}】")
+                self.device.tap(tx, ty)
+                self._assist_scroll_count = 0
+                self._sleep(0.75)
+                return
+
+        match = self.assist_matcher.find_match(frame, plan.assist)
+        if match is not None:
+            if match.ocr_text:
+                ocr_part = f" / OCR「{match.ocr_text}」{match.ocr_score or 0.0:.2f}"
+            else:
+                ocr_part = ""
+            self._emit("log", f"命中目标助战（图像 {match.score:.2f}{ocr_part}），点击选择")
+            self.device.tap(*match.click_pos)
+            self._assist_scroll_count = 0
+            self._assist_tab_checked_all = False
+            self._sleep(0.9)
+            return
+
+        if (
+            self._assist_scroll_count >= cfg.max_assist_scrolls
+            or self.assist_matcher.is_scrolled_to_bottom(frame)
+        ):
+            # Before refreshing list, also check the 'ALL' tab once if primary tab wasn't 'all'
+            if target_tab is not None and target_tab != "all" and not self._assist_tab_checked_all:
+                self._assist_tab_checked_all = True
+                self._assist_scroll_count = 0
+                tx, ty = self.assist_matcher.get_class_tab_point("all")
+                self._emit("log", "当前职阶栏未找到目标助战，切换至【ALL】栏继续查找")
+                self.device.tap(tx, ty)
+                self._sleep(0.75)
+                return
+
+            self._emit("log", "当前助战列表未找到匹配项，刷新助战列表")
+            # Click exact matched 'リスト更新' button position when available
+            btn_hit = self.vision._match_in_roi(
+                frame, "list_update_btn", "listupdatebtn.png", threshold=0.68
+            )
+            if btn_hit is not None:
+                _, rect = btn_hit
+                x, y = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+            else:
+                x, y = self.device.mapper.get_point("list_update_btn")
+            self.device.tap(x, y)
+            self._sleep(0.65)
+
+            # SAFE REFRESH: ONLY tap confirm if the refresh dialog ('はい' / listupdate.png) actually appeared!
+            # Prevents blindly clicking (1255, 845) onto a random support row during 10s refresh cooldown!
+            confirm_frame = self.device.capture()
+            scale = self.device.mapper.metrics.scale
+            confirm_rect = self.device.mapper.map_rect((980, 740, 1540, 940), "center")
+            confirm_tpl = load_image(self.vision.ui_dir / "listupdate.png")
+            confirm_hit = (
+                match_template(crop_roi(confirm_frame, confirm_rect), confirm_tpl, threshold=0.76, scale=scale)
+                if confirm_tpl is not None
+                else None
+            )
+            if confirm_hit is not None:
+                _, lrect = confirm_hit
+                cx = confirm_rect[0] + (lrect[0] + lrect[2]) // 2
+                cy = confirm_rect[1] + (lrect[1] + lrect[3]) // 2
+                self.device.tap(cx, cy)
+                self._assist_scroll_count = 0
+                self._assist_tab_checked_all = False
+                self._sleep(1.5)
+                return
+
+            # If cooldown dialog appeared ('閉じる' / close.png), dismiss it safely and wait
+            close_tpl = load_image(self.vision.ui_dir / "close.png")
+            close_rect = self.device.mapper.map_rect((650, 720, 1270, 950), "center")
+            close_hit = (
+                match_template(crop_roi(confirm_frame, close_rect), close_tpl, threshold=0.76, scale=scale)
+                if close_tpl is not None
+                else None
+            )
+            if close_hit is not None:
+                _, lrect = close_hit
+                self.device.tap(
+                    close_rect[0] + (lrect[0] + lrect[2]) // 2,
+                    close_rect[1] + (lrect[1] + lrect[3]) // 2,
+                )
+                self._emit("log", "助战刷新仍在冷却中，等待 2.5s 后重试")
+                self._sleep(2.5)
+            else:
+                self._emit("log", "未检测到刷新确认弹窗，避免误点助战行，稍后重试")
+                self._sleep(1.5)
+            return
+
+        # Scroll down smoothly to inspect next support rows
+        sx, sy1 = self.device.mapper.map_point((960, 860), "center")
+        _, sy2 = self.device.mapper.map_point((960, 320), "center")
+        self.device.swipe(sx, sy1, sx, sy2, duration_ms=420)
+        self._assist_scroll_count += 1
+        self._sleep(0.55)
+
+    def _handle_team(self, frame: np.ndarray, plan: BattlePlan) -> bool:
+        if not self._team_checked_once:
+            tc = plan.team_check
+            check_mc = tc.check_mystic_code == "always" or (
+                tc.check_mystic_code == "auto" and tc.script_uses_master_skill
+            )
+            check_sup = tc.check_support_servant == "always" or (
+                tc.check_support_servant == "auto"
+                and (
+                    tc.script_uses_support_skill
+                    or tc.script_uses_support_np
+                    or tc.script_uses_support_cards
+                )
+            )
+            self._emit(
+                "log",
+                f"编队确认（御主校验:{'开' if check_mc else '跳过'} / 助战校验:{'开' if check_sup else '跳过'}）",
+            )
+
+            if check_mc and plan.mystic_code is not None:
+                mc_ok, mc_score = self.vision.verify_mystic_code(frame, plan.mystic_code.mc_id)
+                # Retry briefly in case Team Formation UI is still fading in
+                if not mc_ok:
+                    for _ in range(3):
+                        if self._stop_event.is_set():
+                            return True
+                        self._sleep(0.45)
+                        frame = self.device.capture()
+                        mc_ok, mc_score = self.vision.verify_mystic_code(
+                            frame, plan.mystic_code.mc_id
+                        )
+                        if mc_ok:
+                            break
+                mc_name = (
+                    plan.mystic_code.name_cn
+                    or plan.mystic_code.name
+                    or f"ID {plan.mystic_code.mc_id}"
+                )
+                if not mc_ok:
+                    title = "御主礼装与剧本不匹配，已自动停机"
+                    detail = (
+                        f"剧本要求佩戴御主礼装「{mc_name}」（ID {plan.mystic_code.mc_id}），"
+                        f"但当前编队界面识别匹配度仅 {mc_score:.2f}。\n"
+                        "已在开战前安全拦截（未消耗体力），请更换对应御主礼装后再开始刷本，"
+                        "或在主控台将「御主礼装检测」切换为「跳过」。"
+                    )
+                    self._alert_triggered = True
+                    self._stop_event.set()
+                    self._update_status(
+                        state="paused_alert",
+                        last_message=title,
+                        last_error=f"御主礼装不匹配（需要 {mc_name}，匹配度 {mc_score:.2f}）",
+                        alert_title=title,
+                        alert_detail=detail,
+                    )
+                    self._emit(
+                        "alert",
+                        title,
+                        extra={
+                            "title": title,
+                            "detail": detail,
+                            "reason": "mystic_code_mismatch",
+                            "expected_mc_id": plan.mystic_code.mc_id,
+                            "score": mc_score,
+                        },
+                    )
+                    return True
+                self._emit("log", f"御主礼装校验通过：{mc_name}（匹配度 {mc_score:.2f}）")
+
+            if (
+                check_sup
+                and plan.assist.svt_id is not None
+                and plan.assist.slot is not None
+                and 0 <= plan.assist.slot < 6
+            ):
+                # Wait for the newly selected Support portrait to finish loading (avoid empty-slot false alert!)
+                logged_wait = False
+                load_deadline = time.monotonic() + 4.5
+                while (
+                    not self._stop_event.is_set()
+                    and not self.vision.is_team_slot_loaded(frame, plan.assist.slot)
+                    and time.monotonic() < load_deadline
+                ):
+                    if not logged_wait:
+                        self._emit("log", "编队界面助战立绘加载中，等待渲染完成后再校验...")
+                        logged_wait = True
+                    self._sleep(0.4)
+                    frame = self.device.capture()
+
+                sup_ok, sup_score = self.vision.verify_team_servant(
+                    frame, plan.assist.slot, plan.assist.svt_id
+                )
+                # Confirm across up to 3 additional frames if still mid-fade-in
+                if not sup_ok:
+                    for _ in range(3):
+                        if self._stop_event.is_set():
+                            return True
+                        self._sleep(0.45)
+                        frame = self.device.capture()
+                        sup_ok, sup_score = self.vision.verify_team_servant(
+                            frame, plan.assist.slot, plan.assist.svt_id
+                        )
+                        if sup_ok:
+                            break
+
+                sup_name = plan.assist.svt_name or f"ID {plan.assist.svt_id}"
+                if not sup_ok:
+                    title = "助战从者与剧本不匹配，已自动停机"
+                    detail = (
+                        f"剧本要求 {plan.assist.slot + 1} 号位助战为「{sup_name}」，"
+                        f"但当前编队界面识别匹配度仅 {sup_score:.2f}。\n"
+                        "已在开战前安全拦截（未消耗体力），请返回助战页重新选择正确助战，"
+                        "或在主控台将「助战从者校验」切换为「跳过」。"
+                    )
+                    self._alert_triggered = True
+                    self._stop_event.set()
+                    self._update_status(
+                        state="paused_alert",
+                        last_message=title,
+                        last_error=f"助战从者不匹配（需要 {sup_name}，匹配度 {sup_score:.2f}）",
+                        alert_title=title,
+                        alert_detail=detail,
+                    )
+                    self._emit(
+                        "alert",
+                        title,
+                        extra={
+                            "title": title,
+                            "detail": detail,
+                            "reason": "support_servant_mismatch",
+                            "expected_svt_id": plan.assist.svt_id,
+                            "score": sup_score,
+                        },
+                    )
+                    return True
+                self._emit("log", f"助战从者校验通过：{sup_name}（匹配度 {sup_score:.2f}）")
+
+            self._team_checked_once = True
+
+        x, y = self.device.mapper.get_point("start_quest_btn")
+        self.device.tap(x, y)
+        self._sleep(1.2)
+        return False
+
+    def _handle_battle_main(
+        self,
+        plan: BattlePlan,
+        wave: int | None,
+        np_gauges: list[int | None],
+        cfg: RunConfig,
+    ) -> None:
+        self._turn_counter += 1
+        self._update_status(current_turn=self._turn_counter)
+
+        turn_plan = self._select_turn_plan(plan, self._turn_counter, wave)
+        if turn_plan is not None:
+            total_acts = len(turn_plan.actions)
+            self._update_status(current_action_index=0, current_turn_actions=total_acts)
+            self._emit(
+                "log",
+                f"执行 Turn {self._turn_counter}（第 {wave or '?'} 面，{total_acts} 步技能操作）",
+            )
+            for idx, act in enumerate(turn_plan.actions, start=1):
+                if self._stop_event.is_set():
+                    return
+                self._update_status(current_action_index=idx)
+                self._execute_action(act, cfg)
+        else:
+            self._update_status(current_action_index=0, current_turn_actions=0)
+            self._emit(
+                "log",
+                f"进入补刀回合 Turn {self._turn_counter}（使用兜底策略 {plan.extra_turn_fallback}）",
+            )
+
+        # Open card selection screen
+        ax, ay = self.device.mapper.get_point("attack_btn")
+        self.device.tap(ax, ay)
+        self._wait_for_stage("battle_cards", timeout=6.0)
+
+    def _execute_action(self, act: Any, cfg: RunConfig) -> None:
+        if isinstance(act, EnemyTargetAction):
+            idx = max(0, min(2, act.enemy_index))
+            x, y = self.device.mapper.get_point("enemy_targets", idx)
+            self.device.tap(x, y)
+            self._sleep(cfg.action_delay_sec)
+            return
+
+        if isinstance(act, OrderChangeAction):
+            mx, my = self.device.mapper.get_point("master_skill_toggle")
+            self.device.tap(mx, my)
+            self._sleep(0.35)
+            sx, sy = self.device.mapper.get_point("master_skills", act.master_skill_index)
+            self.device.tap(sx, sy)
+            self._sleep(0.45)
+            fx, fy = self.device.mapper.get_point("order_change_slots", act.front_slot)
+            self.device.tap(fx, fy)
+            self._sleep(0.25)
+            bx, by = self.device.mapper.get_point("order_change_slots", act.back_slot)
+            self.device.tap(bx, by)
+            self._sleep(0.25)
+            cx, cy = self.device.mapper.get_point("order_change_confirm")
+            self.device.tap(cx, cy)
+            # Update tracked frontline/backline servant IDs & support slot for narrow-pool card matching
+            back_idx = act.back_slot - 3
+            if 0 <= act.front_slot < 3 and 0 <= back_idx < 3:
+                self._live_frontline_ids[act.front_slot], self._live_backline_ids[back_idx] = (
+                    self._live_backline_ids[back_idx],
+                    self._live_frontline_ids[act.front_slot],
+                )
+                front_was_sup = self._live_support_slot == act.front_slot
+                back_was_sup = self._live_backline_support_idx == back_idx
+                if front_was_sup and not back_was_sup:
+                    self._live_support_slot = None
+                    self._live_backline_support_idx = back_idx
+                elif back_was_sup and not front_was_sup:
+                    self._live_support_slot = act.front_slot
+                    self._live_backline_support_idx = None
+            self._wait_for_stage("battle_main", timeout=12.0)
+            return
+
+        if isinstance(act, SkillAction):
+            if act.source == "master":
+                mx, my = self.device.mapper.get_point("master_skill_toggle")
+                self.device.tap(mx, my)
+                self._sleep(0.35)
+                sx, sy = self.device.mapper.get_point("master_skills", act.skill_index)
+                self.device.tap(sx, sy)
+            else:
+                slot = act.slot or 0
+                flat_idx = slot * 3 + act.skill_index
+                sx, sy = self.device.mapper.get_point("servant_skills", flat_idx)
+                self.device.tap(sx, sy)
+
+            self._sleep(0.35)
+            if act.needs_ally_target and act.ally_target is not None:
+                tx, ty = self.device.mapper.get_point("ally_targets", act.ally_target)
+                self.device.tap(tx, ty)
+
+            # Tap screen lightly to speed up skill animation, then wait for Attack button
+            self._sleep(0.4)
+            skx, sky = self.device.mapper.get_point("skip_tap")
+            self.device.tap(skx, sky)
+            self._wait_for_stage("battle_main", timeout=10.0)
+            self._sleep(cfg.action_delay_sec)
+
+    def _handle_battle_cards(
+        self,
+        frame: np.ndarray,
+        plan: BattlePlan,
+        np_gauges: list[int | None],
+        cfg: RunConfig,
+    ) -> bool:
+        cards, _ = self.vision.recognize_command_cards(
+            frame,
+            self._live_frontline_ids,
+            support_slot=self._live_support_slot,
+        )
+        effective_turn = max(1, self._turn_counter)
+        turn_plan = self._select_turn_plan(plan, effective_turn, self.status().current_wave)
+        card_plan = (
+            turn_plan.cards
+            if turn_plan is not None
+            else CardSelectionPlan(fallback_mode=plan.extra_turn_fallback)
+        )
+        pick_res = self.card_picker.evaluate_and_pick(card_plan, cards, np_gauges)
+        miss_policy: CardMissPolicy = cfg.on_card_miss or plan.on_card_miss
+
+        if not pick_res.matched_required:
+            reason = pick_res.fallback_reason or "未发到剧本指定的目标指令卡"
+            if miss_policy == "stop_and_alert":
+                title = f"Turn {effective_turn} 未发到目标指令卡，已自动停机"
+                detail = (
+                    f"{reason}\n"
+                    f"当前 5 张手牌：{pick_res.dealt_summary}\n"
+                    "画面已安全停留在选卡界面，可手动补救或切换为「随机伤害最大化选卡」策略。"
+                )
+                self._alert_triggered = True
+                self._stop_event.set()
+                self._update_status(
+                    state="paused_alert",
+                    last_message=title,
+                    last_error=reason,
+                    alert_title=title,
+                    alert_detail=detail,
+                )
+                self._emit(
+                    "alert",
+                    title,
+                    extra={
+                        "title": title,
+                        "detail": detail,
+                        "missing_rules": pick_res.missing_rules,
+                        "dealt_summary": pick_res.dealt_summary,
+                        "turn": self._turn_counter,
+                    },
+                )
+                return True
+
+            self._emit(
+                "log",
+                f"Turn {self._turn_counter} 缺卡降级（{reason}），已自动采用【伤害最大化】选卡",
+            )
+
+        picks = pick_res.picks
+        self._emit(
+            "log",
+            "出卡选择："
+            + " → ".join(
+                f"{p.index + 1}号宝具" if p.kind == "np" else f"指令卡#{p.index + 1}"
+                for p in picks
+            ),
+        )
+        for pick in picks:
+            if pick.kind == "np":
+                x, y = self.device.mapper.get_point("np_cards", pick.index)
+            else:
+                x, y = self.device.mapper.get_point("command_cards", pick.index)
+            self.device.tap(x, y)
+            self._sleep(0.22)
+
+        # Wait briefly and verify card screen dismissed; retry with fallback if stuck
+        self._sleep(1.0)
+        next_frame = self.device.capture()
+        stage, _ = self.vision.detect_stage(next_frame)
+        if stage == "battle_cards":
+            self._emit("log", "出卡未离开选卡界面，触发降级重选 3 张指令卡")
+            fallback_picks = self.card_picker.pick_cards(
+                CardSelectionPlan(fallback_mode="max_damage"), cards, [0, 0, 0]
+            )
+            for pick in fallback_picks:
+                x, y = self.device.mapper.get_point("command_cards", pick.index)
+                self.device.tap(x, y)
+                self._sleep(0.22)
+        else:
+            has_np = any(p.kind == "np" for p in picks)
+            self._sleep(4.5 if has_np else 2.0)
+        return False
+
+    def _record_completed_run(self, plan: BattlePlan, cfg: RunConfig) -> bool:
+        """Increment run counter once per finished battle; return True if target runs reached."""
+        elapsed = time.monotonic() - self._run_start_ts
+        self._run_durations.append(elapsed)
+        avg_sec = round(sum(self._run_durations) / len(self._run_durations), 1)
+        with self._lock:
+            self._status.runs_completed += 1
+            self._status.avg_run_sec = avg_sec
+            done = self._status.runs_completed
+        self._emit("log", f"完成第 {done}/{cfg.target_runs} 次周回（耗时 {elapsed:.1f}s）")
+        self._reset_battle_state(plan)
+        return done >= cfg.target_runs and not cfg.clear_ap_after_target
+
+    def _handle_settlement(self, frame: np.ndarray, plan: BattlePlan, cfg: RunConfig) -> bool:
+        self._saw_settlement = True
+        scale = self.device.mapper.metrics.scale
+
+        # 1. Full Bond Stop check
+        if cfg.stop_on_full_bond:
+            jb_tpl = load_image(self.vision.ui_dir / "jbMax.png")
+            if jb_tpl is not None:
+                jb_rect = self.device.mapper.map_rect((140, 720, 1740, 795), "center")
+                if match_template(crop_roi(frame, jb_rect), jb_tpl, threshold=0.78, scale=scale):
+                    self._emit("status", "检测到有从者羁绊已满，按设置自动停机！")
+                    return True
+
+        # 2. Check "Run Again" (连续出击) prompt via multi-scale matcher
+        again_hit = self.vision.detect_run_again(frame)
+        if again_hit is not None:
+            if self._record_completed_run(plan, cfg):
+                return True
+
+            # Tap "Run Again" button
+            _, rect = again_hit
+            rx = (rect[0] + rect[2]) // 2
+            ry = (rect[1] + rect[3]) // 2
+            self.device.tap(rx, ry)
+            self._sleep(1.2)
+            return False
+
+        # 3. Tap Next button if visible; otherwise tap safe bottom-center margin to advance Bond/EXP
+        if self.vision._match_in_roi(frame, "next_btn", "next.png", threshold=0.74):
+            nx, ny = self.device.mapper.get_point("next_btn")
+        else:
+            nx, ny = self.device.mapper.get_point("settle_skip_tap")
+        self.device.tap(nx, ny)
+        self._sleep(0.55)
+        return False
+
+    def _handle_apple(self, frame: np.ndarray, cfg: RunConfig) -> bool:
+        with self._lock:
+            done = self._status.runs_completed
+        if done >= cfg.target_runs:
+            # Target runs already finished; AP ran out while clearing natural AP -> stop cleanly
+            self._emit("status", "目标次数已完成且自然体力已清空，自动停止")
+            return True
+
+        scale = self.device.mapper.metrics.scale
+        apple_file_map = {
+            "gold": "gold.png",
+            "silver": "silver.png",
+            "blue": "blue.png",
+            "copper": "copper.png",
+            "rainbow": "colorful.png",
+        }
+        search_rect = self.device.mapper.map_rect((420, 130, 720, 880), "center")
+        roi = crop_roi(frame, search_rect)
+
+        for apple_key in cfg.apple_priority:
+            fname = apple_file_map.get(apple_key)
+            if not fname:
+                continue
+            tpl = load_image(self.vision.ui_dir / fname)
+            if tpl is None:
+                continue
+            hit = match_template(roi, tpl, threshold=0.76, scale=scale)
+            if hit is not None:
+                ax = search_rect[0] + (hit[1][0] + hit[1][2]) // 2
+                ay = search_rect[1] + (hit[1][1] + hit[1][3]) // 2
+                self.device.tap(ax, ay)
+                self._sleep(0.5)
+                dx, dy = self.device.mapper.map_point((1260, 860), "center")
+                self.device.tap(dx, dy)
+                self._emit("log", f"体力不足，已使用 {apple_key} 苹果补充体力")
+                self._sleep(1.2)
+                return False
+
+        raise RuntimeError("设定种类的苹果已耗尽或未找到可用苹果")
+
+    def _wait_for_stage(self, expected: BattleStage, *, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            frame = self.device.capture()
+            stage, _ = self.vision.detect_stage(frame)
+            if stage == expected:
+                return True
+            self._sleep(0.25)
+        return False
+
+    @staticmethod
+    def _select_turn_plan(
+        plan: BattlePlan,
+        turn_counter: int,
+        wave: int | None,
+    ) -> TurnPlan | None:
+        # First match by exact 1-based turn index
+        for t in plan.turns:
+            if t.turn_index == turn_counter:
+                return t
+        return None
