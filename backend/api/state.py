@@ -10,6 +10,7 @@ from fastapi import WebSocket
 
 from backend.config import AppSettings
 from backend.core.atlas import AtlasService
+from backend.core.chaldea_browser import ChaldeaBrowserManager
 from backend.core.device import AdbDeviceDriver, DeviceStats
 from backend.core.engine import BattleRunner, EngineStatus, RunConfig
 from backend.core.laplace.models import BattlePlan, OrderChangeAction, SkillAction
@@ -62,6 +63,10 @@ class AppContext:
         self.runner: BattleRunner | None = None
         self.monitor_hub = MonitorHub()
         self.updater = AppUpdater(app_dir=self.base_settings.data_dir.parent)
+        self.chaldea_browser = ChaldeaBrowserManager(
+            on_share_captured=self.monitor_hub.publish_from_thread,
+            profile_dir=self.base_settings.data_dir / "chaldea_browser_profile",
+        )
 
     def engine_status(self) -> EngineStatus:
         if self.runner is None:

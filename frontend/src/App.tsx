@@ -9,6 +9,7 @@ import {
   Smartphone,
 } from "lucide-react";
 import { api } from "./lib/api";
+import { ChaldeaShareModal } from "./components/ChaldeaShareModal";
 import { SpotlightTour } from "./components/SpotlightTour";
 import { TutorialModal } from "./components/TutorialModal";
 import { UpdateModal } from "./components/UpdateModal";
@@ -18,6 +19,8 @@ import { DevicesPage } from "./pages/DevicesPage";
 import { CacheSettingsPage } from "./pages/CacheSettingsPage";
 import type {
   BattlePlan,
+  ChaldeaBrowserStatus,
+  ChaldeaSite,
   DeviceStatus,
   PersistedSettings,
   PlanSummary,
@@ -73,6 +76,8 @@ export default function App() {
   const [updateOpen, setUpdateOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateNotice, setUpdateNotice] = useState<string | null>(null);
+  const [chaldeaStatus, setChaldeaStatus] = useState<ChaldeaBrowserStatus | null>(null);
+  const [openingChaldea, setOpeningChaldea] = useState(false);
   const autoCheckedRef = useRef(false);
   const autoDownloadRequestedVersionRef = useRef<string | null>(null);
 
@@ -150,8 +155,24 @@ export default function App() {
       .getDeviceStatus()
       .then(setDeviceStatus)
       .catch(() => undefined);
+    void api
+      .detectChaldeaSite(false)
+      .then(setChaldeaStatus)
+      .catch(() => undefined);
     void refreshPlans();
   }, []);
+
+  // Poll Chaldea subwindow status & captured clipboard share links while subwindow is open
+  useEffect(() => {
+    if (!chaldeaStatus?.is_open) return;
+    const timer = window.setInterval(() => {
+      void api
+        .getChaldeaStatus()
+        .then(setChaldeaStatus)
+        .catch(() => undefined);
+    }, 900);
+    return () => window.clearInterval(timer);
+  }, [chaldeaStatus?.is_open]);
 
   // Silent background update check on startup (or when enabled in settings)
   useEffect(() => {
@@ -281,6 +302,39 @@ export default function App() {
   const handleOpenHelp = () => {
     setTourOpen(false);
     setHelpOpen(true);
+  };
+
+  const handleOpenChaldea = async (site?: ChaldeaSite) => {
+    setOpeningChaldea(true);
+    try {
+      const next = await api.openChaldeaWindow(site);
+      setChaldeaStatus(next);
+    } catch {
+      // ignore; user can retry
+    } finally {
+      setOpeningChaldea(false);
+    }
+  };
+
+  const handleSwitchChaldeaSite = async (site: ChaldeaSite) => {
+    try {
+      const next = await api.switchChaldeaSite(site);
+      setChaldeaStatus(next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDismissChaldeaShare = (captureId: string) => {
+    void api
+      .dismissChaldeaShare(captureId)
+      .then(setChaldeaStatus)
+      .catch(() => undefined);
+  };
+
+  const handleImportedChaldeaShare = (plan: BattlePlan) => {
+    setActivePlan(plan);
+    void refreshPlans();
   };
 
   const handleStartTour = () => {
@@ -452,6 +506,10 @@ export default function App() {
             onNavigate={(target) => setNav(target)}
             onScanDevices={handleOpenDeviceScan}
             onOpenHelp={handleOpenHelp}
+            chaldeaStatus={chaldeaStatus}
+            openingChaldea={openingChaldea}
+            onOpenChaldea={(site) => void handleOpenChaldea(site)}
+            onSwitchChaldeaSite={(site) => void handleSwitchChaldeaSite(site)}
           />
         )}
         {nav === "workbench" && (
@@ -459,6 +517,10 @@ export default function App() {
             defaultServer={settings.server}
             activePlan={activePlan}
             onSelectPlan={setActivePlan}
+            chaldeaStatus={chaldeaStatus}
+            openingChaldea={openingChaldea}
+            onOpenChaldea={(site) => void handleOpenChaldea(site)}
+            onSwitchChaldeaSite={(site) => void handleSwitchChaldeaSite(site)}
           />
         )}
         {nav === "devices" && (
@@ -494,6 +556,12 @@ export default function App() {
         progress={updateProgress}
         onProgressChange={setUpdateProgress}
         onClose={() => setUpdateOpen(false)}
+      />
+      <ChaldeaShareModal
+        share={chaldeaStatus?.pending_share ?? null}
+        defaultServer={settings.server}
+        onImported={handleImportedChaldeaShare}
+        onDismiss={handleDismissChaldeaShare}
       />
     </div>
   );

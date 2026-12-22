@@ -24,6 +24,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { ChaldeaLauncher } from "../components/ChaldeaLauncher";
 import { TeamGrid } from "../components/TeamGrid";
 import { AssistAndTeamCheckCard } from "../components/AssistAndTeamCheckCard";
 import { AppleIcon, CardEmblem, NpSwordIcon, ToggleSwitch } from "../components/GameIcons";
@@ -32,6 +33,8 @@ import type {
   AtlasSyncSummary,
   BattlePlan,
   CardMissPolicy,
+  ChaldeaBrowserStatus,
+  ChaldeaSite,
   DeviceStatus,
   EngineStatus,
   PersistedSettings,
@@ -52,6 +55,10 @@ interface DashboardPageProps {
   onNavigate: (nav: "workbench" | "devices" | "cache") => void;
   onScanDevices: () => void;
   onOpenHelp: () => void;
+  chaldeaStatus: ChaldeaBrowserStatus | null;
+  openingChaldea: boolean;
+  onOpenChaldea: (site?: ChaldeaSite) => void;
+  onSwitchChaldeaSite: (site: ChaldeaSite) => void;
 }
 
 const APPLE_TYPES = [
@@ -88,6 +95,10 @@ export function DashboardPage({
   onNavigate,
   onScanDevices,
   onOpenHelp,
+  chaldeaStatus,
+  openingChaldea,
+  onOpenChaldea,
+  onSwitchChaldeaSite,
 }: DashboardPageProps) {
   const [shareInput, setShareInput] = useState("");
   const [importing, setImporting] = useState(false);
@@ -488,6 +499,14 @@ export function DashboardPage({
                 </button>
               </div>
             </div>
+
+            <ChaldeaLauncher
+              status={chaldeaStatus}
+              opening={openingChaldea}
+              compact
+              onOpen={onOpenChaldea}
+              onSwitchSite={onSwitchChaldeaSite}
+            />
 
             <button
               type="button"

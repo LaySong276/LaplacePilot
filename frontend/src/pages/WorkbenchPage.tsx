@@ -11,6 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { ChaldeaLauncher } from "../components/ChaldeaLauncher";
 import { TeamGrid } from "../components/TeamGrid";
 import { TurnTimeline } from "../components/TurnTimeline";
 import { AssistAndTeamCheckCard } from "../components/AssistAndTeamCheckCard";
@@ -18,6 +19,8 @@ import type {
   AssistFilter,
   AtlasSyncSummary,
   BattlePlan,
+  ChaldeaBrowserStatus,
+  ChaldeaSite,
   PlanSummary,
   ServerRegion,
   TeamCheckConfig,
@@ -28,12 +31,20 @@ interface WorkbenchPageProps {
   defaultServer: ServerRegion;
   activePlan: BattlePlan | null;
   onSelectPlan: (plan: BattlePlan | null) => void;
+  chaldeaStatus: ChaldeaBrowserStatus | null;
+  openingChaldea: boolean;
+  onOpenChaldea: (site?: ChaldeaSite) => void;
+  onSwitchChaldeaSite: (site: ChaldeaSite) => void;
 }
 
 export function WorkbenchPage({
   defaultServer,
   activePlan,
   onSelectPlan,
+  chaldeaStatus,
+  openingChaldea,
+  onOpenChaldea,
+  onSwitchChaldeaSite,
 }: WorkbenchPageProps) {
   const [shareInput, setShareInput] = useState("");
   const [server, setServer] = useState<ServerRegion>(defaultServer);
@@ -63,7 +74,7 @@ export function WorkbenchPage({
 
   useEffect(() => {
     void refreshPlans();
-  }, []);
+  }, [activePlan?.plan_id]);
 
   const handleImport = async () => {
     if (!shareInput.trim()) return;
@@ -252,13 +263,21 @@ export function WorkbenchPage({
       <div className="min-w-0 space-y-4">
         {/* Chaldea Laplace Import Bar */}
         <section className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4 backdrop-blur-md">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-            <Link2 className="h-4 w-4 text-sky-400" />
-            <span>从 Chaldea Laplace 战斗模拟链接导入打法</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+              <Link2 className="h-4 w-4 text-sky-400" />
+              <span>从 Chaldea Laplace 战斗模拟链接导入打法</span>
+            </div>
+            <ChaldeaLauncher
+              status={chaldeaStatus}
+              opening={openingChaldea}
+              onOpen={onOpenChaldea}
+              onSwitchSite={onSwitchChaldeaSite}
+            />
           </div>
           <p className="mt-1 text-xs text-slate-400">
-            粘贴 <code className="text-sky-300">link.chaldea.center/laplace/share?data=...</code>{" "}
-            分享链接，自动解码操作序列并从 Atlas Academy DB 按需拉取从者、礼装与技能素材。
+            可点击右上角打开内置 Chaldea 模拟小窗配队，模拟完点击「分享/复制链接」即会自动弹窗确认导入；也可直接粘贴{" "}
+            <code className="text-sky-300">link.chaldea.center/laplace/share?data=...</code> 链接。
           </p>
 
           <div className="mt-3 flex flex-col gap-2.5 sm:flex-row">

@@ -197,6 +197,24 @@ export function SpotlightTour({ open, onFinish }: SpotlightTourProps) {
     return { top, left, width: CARD_W };
   };
 
+  const computeBadgeClass = (): string => {
+    if (!rect) return "-top-3 right-2.5";
+    // For narrow targets (e.g. icon buttons like "?"), place badge to the side so it never cramps or covers the icon
+    if (rect.width < 110) {
+      if (rect.left >= 110) {
+        return "right-[calc(100%+8px)] top-1/2 -translate-y-1/2";
+      }
+      if (viewport.w - (rect.left + rect.width) >= 110) {
+        return "left-[calc(100%+8px)] top-1/2 -translate-y-1/2";
+      }
+    }
+    // Avoid clipping past the top edge of the viewport
+    if (rect.top < 14) {
+      return "top-1.5 right-2.5";
+    }
+    return "-top-3 right-2.5";
+  };
+
   return (
     <div className="fixed inset-0 z-50">
       {/* SVG Spotlight Mask Backdrop */}
@@ -246,9 +264,11 @@ export function SpotlightTour({ open, onFinish }: SpotlightTourProps) {
           }}
           className="fixed z-50 cursor-pointer rounded-[14px] border-2 border-sky-400 bg-sky-400/[0.03] shadow-[0_0_0_4px_rgba(56,189,248,0.18),0_0_28px_rgba(56,189,248,0.35)] transition-all duration-300 focus:outline-none"
         >
-          <span className="pointer-events-none absolute -top-3 right-2.5 inline-flex items-center gap-1 rounded-full border border-sky-300/60 bg-sky-500 px-2 py-0.5 text-[10px] font-bold text-slate-950 shadow-md">
-            <MousePointerClick className="h-3 w-3 animate-bounce" />
-            {isLast ? "点击完成" : "点击继续"}
+          <span
+            className={`absolute ${computeBadgeClass()} inline-flex w-max items-center gap-1 whitespace-nowrap rounded-full border border-sky-300/60 bg-sky-500 px-2 py-0.5 text-[10px] font-bold leading-none text-slate-950 shadow-md`}
+          >
+            <MousePointerClick className="h-3 w-3 shrink-0 animate-bounce" />
+            <span>{isLast ? "点击完成" : "点击继续"}</span>
           </span>
         </button>
       )}

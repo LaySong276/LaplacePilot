@@ -17,6 +17,7 @@ from backend import __version__
 from backend.api.state import AppContext
 from backend.config import PROJECT_ROOT, AppSettings, ServerRegion
 from backend.core.atlas import import_laplace_share
+from backend.core.chaldea_browser import ChaldeaSite, detect_default_chaldea_site
 from backend.core.device import AdbClient, AdbDeviceDriver, AdbError, resolve_adb_path
 from backend.core.engine import RunConfig
 from backend.core.laplace import LaplaceDecodeError, recompute_assist_and_team_check
@@ -77,6 +78,18 @@ class StartEngineRequest(BaseModel):
 class ApplyUpdateRequest(BaseModel):
     download_url: str = Field(min_length=1)
     latest_version: str = Field(min_length=1)
+
+
+class ChaldeaOpenRequest(BaseModel):
+    site: ChaldeaSite | None = None
+
+
+class ChaldeaSwitchSiteRequest(BaseModel):
+    site: ChaldeaSite
+
+
+class ChaldeaDismissShareRequest(BaseModel):
+    capture_id: str | None = None
 
 
 def create_app(
@@ -487,6 +500,55 @@ def create_app(
     @app.get("/api/updater/progress")
     async def updater_progress() -> dict[str, Any]:
         return ctx.updater.progress().to_dict()
+
+    # ------------------------------------------------------------------
+    # Embedded Chaldea Web Simulator Subwindow & Share Link Capture
+    # ------------------------------------------------------------------
+
+    @app.get("/api/chaldea/status")
+    async def chaldea_status() -> dict[str, Any]:
+        return ctx.chaldea_browser.status()
+
+    @app.get("/api/chaldea/detect-site")
+    async def chaldea_detect_site(force: bool = False) -> dict[str, Any]:
+        if force or ctx.chaldea_browser.ip_region() is None:
+            rt = ctx.runtime_settings()
+            region = await detect_default_chaldea_site(proxy=rt.proxy)
+            ctx.chaldea_browser.set_ip_region(region)
+            if not ctx.chaldea_browser.status()["is_open"]:
+                ctx.chaldea_browser.switch_site(region.default_site)
+        return ctx.chaldea_browser.status()
+
+    @app.post("/api/chaldea/open")
+    async def chaldea_open(req: ChaldeaOpenRequest | None = None) -> dict[str, Any]:
+        ctx.monitor_hub.bind_loop(asyncio.get_running_loop())
+        requested_site = req.site if req is not None else None
+        if requested_site is None and ctx.chaldea_browser.ip_region() is None:
+            rt = ctx.runtime_settings()
+            region = await detect_default_chaldea_site(proxy=rt.proxy)
+            ctx.chaldea_browser.set_ip_region(region)
+            requested_site = region.default_site
+        try:
+            return ctx.chaldea_browser.open_window(site=requested_site)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"打开 Chaldea 模拟器失败：{exc}") from exc
+
+    @app.post("/api/chaldea/switch-site")
+    async def chaldea_switch_site(req: ChaldeaSwitchSiteRequest) -> dict[str, Any]:
+        ctx.monitor_hub.bind_loop(asyncio.get_running_loop())
+        try:
+            return ctx.chaldea_browser.switch_site(req.site)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"切换 Chaldea 节点失败：{exc}") from exc
+
+    @app.post("/api/chaldea/close")
+    async def chaldea_close() -> dict[str, Any]:
+        return ctx.chaldea_browser.close_window()
+
+    @app.post("/api/chaldea/dismiss-share")
+    async def chaldea_dismiss_share(req: ChaldeaDismissShareRequest | None = None) -> dict[str, Any]:
+        capture_id = req.capture_id if req is not None else None
+        return ctx.chaldea_browser.dismiss_pending_share(capture_id)
 
     # ------------------------------------------------------------------
     # Built React Frontend Static Hosting (Production Desktop Mode)

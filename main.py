@@ -190,11 +190,13 @@ def main() -> None:
 
     target_url = "http://127.0.0.1:5173" if args.dev else f"http://{args.host}:{port}"
     icon_path = PROJECT_ROOT / "backend" / "assets" / "app_icon.ico"
+    webview_storage = WRITABLE_ROOT / "data" / "webview_profile"
     try:
         try:
             import webview
 
-            webview.create_window(
+            webview_storage.mkdir(parents=True, exist_ok=True)
+            main_window = webview.create_window(
                 title="LaplacePilot — FGO 现代化智能刷本终端",
                 url=target_url,
                 width=1360,
@@ -202,14 +204,21 @@ def main() -> None:
                 min_size=(1080, 700),
                 background_color="#0B1020",
             )
+            fastapi_app.state.ctx.chaldea_browser.set_webview_enabled(True)
+            if main_window is not None:
+                main_window.events.closing += lambda: fastapi_app.state.ctx.chaldea_browser.shutdown()
             webview.start(
                 gui="edgechromium",
                 debug=args.dev,
+                private_mode=False,
+                storage_path=str(webview_storage),
                 icon=str(icon_path) if icon_path.is_file() else None,
             )
         except Exception as exc:  # noqa: BLE001
+            fastapi_app.state.ctx.chaldea_browser.set_webview_enabled(False)
             _launch_browser_app_fallback(target_url, exc)
     finally:
+        fastapi_app.state.ctx.chaldea_browser.shutdown()
         server.should_exit = True
         thread.join(timeout=3.0)
 

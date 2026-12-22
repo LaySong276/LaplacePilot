@@ -337,4 +337,40 @@ export interface UpdateStatusResponse {
   progress: UpdateProgress;
 }
 
+export type ChaldeaSite = "cn" | "global";
+
+export interface ChaldeaIpRegion {
+  default_site: ChaldeaSite;
+  country_code: string | null;
+  detected: boolean;
+  source: string | null;
+}
+
+export interface CapturedChaldeaShare {
+  capture_id: string;
+  share_input: string;
+  kind: "data" | "short_id";
+  share_id: number | null;
+  quest_id: number | null;
+  turns_count: number | null;
+  detected_at: number;
+}
+
+export interface ChaldeaSiteOption {
+  id: ChaldeaSite;
+  label: string;
+  url: string;
+}
+
+export interface ChaldeaBrowserStatus {
+  is_open: boolean;
+  current_site: ChaldeaSite;
+  current_url: string;
+  mode: "webview" | "browser_app";
+  ip_region: ChaldeaIpRegion | null;
+  pending_share: CapturedChaldeaShare | null;
+  sites: ChaldeaSiteOption[];
+}
+
+
 

@@ -3,6 +3,8 @@ import type {
   BattlePlan,
   CachedEntityRow,
   CardMissPolicy,
+  ChaldeaBrowserStatus,
+  ChaldeaSite,
   DeviceStatus,
   EngineStatus,
   FrameAnalysisResult,
@@ -153,4 +155,30 @@ export const api = {
     }),
 
   getUpdateProgress: () => request<UpdateProgress>("/api/updater/progress"),
+
+  getChaldeaStatus: () => request<ChaldeaBrowserStatus>("/api/chaldea/status"),
+
+  detectChaldeaSite: (force = false) =>
+    request<ChaldeaBrowserStatus>(`/api/chaldea/detect-site?force=${force ? "true" : "false"}`),
+
+  openChaldeaWindow: (site?: ChaldeaSite) =>
+    request<ChaldeaBrowserStatus>("/api/chaldea/open", {
+      method: "POST",
+      body: JSON.stringify(site ? { site } : {}),
+    }),
+
+  switchChaldeaSite: (site: ChaldeaSite) =>
+    request<ChaldeaBrowserStatus>("/api/chaldea/switch-site", {
+      method: "POST",
+      body: JSON.stringify({ site }),
+    }),
+
+  closeChaldeaWindow: () =>
+    request<ChaldeaBrowserStatus>("/api/chaldea/close", { method: "POST" }),
+
+  dismissChaldeaShare: (capture_id?: string) =>
+    request<ChaldeaBrowserStatus>("/api/chaldea/dismiss-share", {
+      method: "POST",
+      body: JSON.stringify({ capture_id: capture_id ?? null }),
+    }),
 };
