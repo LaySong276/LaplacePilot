@@ -185,7 +185,7 @@ export function CacheSettingsPage({
                 )}
               </div>
               <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
-                检测到新版本后自动在后台静默下载并校验更新包（不会自动重启或影响当前刷本），点击左下角【发现新版本】即可立即安装并重启。
+                检测到新版本后自动在后台静默下载并校验更新包（不会自动重启或影响当前刷本）；下载完成后可点击左下角【发现新版本】立即重启安装，或在下次启动软件时自动安装并以新版本启动。
               </p>
             </div>
             <ToggleSwitch
@@ -204,7 +204,7 @@ export function CacheSettingsPage({
                 <span>
                   已发现新版本 <strong className="font-mono">v{updateInfo.latest_version}</strong>
                   {updateProgress?.state === "downloaded"
-                    ? "（已在后台下载完成，随时可安装）"
+                    ? "（已在后台下载完成，可立即安装或下次启动时自动更新）"
                     : updateProgress?.state === "downloading" ||
                         updateProgress?.state === "verifying" ||
                         updateProgress?.state === "extracting"

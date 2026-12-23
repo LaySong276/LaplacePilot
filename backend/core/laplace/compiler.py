@@ -58,6 +58,7 @@ class EntityDisplayHint:
     war_name: str | None = None
     waves: int | None = None
     stage_enemy_counts: list[int] = field(default_factory=list)
+    stage_default_enemy_targets: list[int] = field(default_factory=list)
 
 
 class SkillMetadataProvider(Protocol):
@@ -115,6 +116,7 @@ class LaplaceCompiler:
         # 1. Quest metadata
         quest_info: QuestInfo | None = None
         stage_enemy_counts: list[int] = []
+        stage_default_enemy_targets: list[int] = []
         if share.quest is not None:
             q_hint = (
                 metadata.get_quest_display(share.quest.id, share.quest.phase)
@@ -123,6 +125,8 @@ class LaplaceCompiler:
             )
             if q_hint and q_hint.stage_enemy_counts:
                 stage_enemy_counts = list(q_hint.stage_enemy_counts)
+            if q_hint and q_hint.stage_default_enemy_targets:
+                stage_default_enemy_targets = list(q_hint.stage_default_enemy_targets)
             quest_info = QuestInfo(
                 quest_id=share.quest.id,
                 phase=share.quest.phase,
@@ -172,7 +176,6 @@ class LaplaceCompiler:
         turns: list[TurnPlan] = []
         current_actions: list[TurnAction] = []
         current_notes: list[str] = []
-        current_enemy_target: int = 0
         turn_index = 1
 
         # Detect single-enemy / single-wave Raid replays where Chaldea puts a constant
@@ -190,11 +193,37 @@ class LaplaceCompiler:
             )
         )
 
+        def _expected_wave_for_turn(cur_turn: int) -> int:
+            if quest_info and quest_info.waves:
+                return min(max(1, cur_turn), quest_info.waves)
+            if stage_enemy_counts:
+                return min(max(1, cur_turn), len(stage_enemy_counts))
+            return max(1, cur_turn)
+
         def _is_single_enemy_wave(cur_turn: int) -> bool:
             if not stage_enemy_counts:
                 return is_single_wave_constant_target
-            w_idx = min(max(0, cur_turn - 1), len(stage_enemy_counts) - 1)
+            w_idx = min(max(0, _expected_wave_for_turn(cur_turn) - 1), len(stage_enemy_counts) - 1)
             return stage_enemy_counts[w_idx] <= 1
+
+        def _default_enemy_target_for_turn(cur_turn: int) -> int:
+            if not stage_default_enemy_targets:
+                return 0
+            w_idx = min(
+                max(0, _expected_wave_for_turn(cur_turn) - 1),
+                len(stage_default_enemy_targets) - 1,
+            )
+            return stage_default_enemy_targets[w_idx]
+
+        current_enemy_target: int = _default_enemy_target_for_turn(turn_index)
+
+        def _maybe_switch_enemy_target(target: int | None) -> None:
+            nonlocal current_enemy_target
+            if target is None or _is_single_enemy_wave(turn_index):
+                return
+            if target != current_enemy_target:
+                current_enemy_target = target
+                current_actions.append(EnemyTargetAction(enemy_index=current_enemy_target))
 
         # Track live slot mapping across order-change swaps
         live_slots: list[LaplaceServant | None] = list(slot_svts)
@@ -207,13 +236,7 @@ class LaplaceCompiler:
         for action in share.actions:
             if action.type == "attack":
                 # Check if enemy target changed right before attack
-                if (
-                    action.options.enemyTarget is not None
-                    and action.options.enemyTarget != current_enemy_target
-                ):
-                    current_enemy_target = action.options.enemyTarget
-                    if not _is_single_enemy_wave(turn_index):
-                        current_actions.append(EnemyTargetAction(enemy_index=current_enemy_target))
+                _maybe_switch_enemy_target(action.options.enemyTarget)
 
                 card_plan, card_notes = self._compile_card_plan(
                     action.attacks,
@@ -221,9 +244,7 @@ class LaplaceCompiler:
                 )
                 current_notes.extend(card_notes)
 
-                expected_wave = turn_index
-                if quest_info and quest_info.waves and expected_wave > quest_info.waves:
-                    expected_wave = quest_info.waves
+                expected_wave = _expected_wave_for_turn(turn_index)
 
                 turns.append(
                     TurnPlan(
@@ -235,20 +256,19 @@ class LaplaceCompiler:
                         notes=current_notes,
                     )
                 )
+                prev_wave = expected_wave
                 turn_index += 1
+                next_wave = _expected_wave_for_turn(turn_index)
+                if next_wave != prev_wave:
+                    # FGO resets the focused enemy target whenever a new wave starts
+                    current_enemy_target = _default_enemy_target_for_turn(turn_index)
                 current_actions = []
                 current_notes = []
                 turn_start_frontline = snapshot_frontline_ids()
                 continue
 
             # Enemy target change prior to a skill
-            if (
-                action.options.enemyTarget is not None
-                and action.options.enemyTarget != current_enemy_target
-            ):
-                current_enemy_target = action.options.enemyTarget
-                if not _is_single_enemy_wave(turn_index):
-                    current_actions.append(EnemyTargetAction(enemy_index=current_enemy_target))
+            _maybe_switch_enemy_target(action.options.enemyTarget)
 
             if action.type == "skill":
                 compiled_action, swap_pair, note = self._compile_skill_action(

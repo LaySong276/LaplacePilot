@@ -548,5 +548,126 @@ def test_single_enemy_raid_suppresses_bogus_enemy_target_action(tmp_path: Path) 
     assert plan_multi.turns[0].actions[0].enemy_index == 1
 
 
+def test_wave_transition_resets_enemy_target_and_avoids_spurious_turn3_switch(
+    tmp_path: Path,
+) -> None:
+    """Reproduces 3-1-2 90++ quests where Wave 2 has 1 center enemy (enemyTarget=1) and
+    Wave 3 returns to default front enemy (enemyTarget=0) with NO manual target switch."""
+    import json
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    cache.upsert_entity(
+        "quest",
+        94165510,
+        "JP",
+        {
+            "id": 94165510,
+            "name": "黒くつした集め 尽きせぬ祝宴",
+            "stages": [
+                {"wave": 1, "enemies": [{"deckId": 1}, {"deckId": 2}, {"deckId": 3}]},
+                {"wave": 2, "enemies": [{"deckId": 2}]},
+                {"wave": 3, "enemies": [{"deckId": 1}, {"deckId": 3}]},
+            ],
+        },
+    )
+    provider = AtlasMetadataProvider(cache, primary_region="JP")
+
+    payload = {
+        "quest": {"id": 94165510, "phase": 1},
+        "team": {
+            "mysticCode": {"mysticCodeId": 40, "level": 9},
+            "onFieldSvts": [
+                {"svtId": 3300100, "skillLvs": [10, 10, 10], "tdLv": 5},
+                {"svtId": 2801400, "skillLvs": [10, 10, 10], "tdLv": 2},
+                {"svtId": 604200, "skillLvs": [10, 10, 10], "tdLv": 1, "supportType": "friend"},
+            ],
+            "backupSvts": [None, None, None],
+        },
+        "actions": [
+            # Wave 1 (3 enemies): default enemyTarget=0
+            {"type": "skill", "svt": 0, "skill": 0, "options": {"enemyTarget": 0}},
+            {"type": "attack", "attacks": [{"svt": 1, "isTD": True, "cardType": 1}], "options": {"enemyTarget": 0}},
+            # Wave 2 (1 center enemy, deckId=2): Chaldea records enemyTarget=1
+            {"type": "skill", "svt": 1, "skill": 0, "options": {"enemyTarget": 1}},
+            {"type": "attack", "attacks": [{"svt": 1, "isTD": False, "cardType": 2}], "options": {"enemyTarget": 1}},
+            # Wave 3 (2 enemies, deckId=1,3): Chaldea resets to default enemyTarget=0
+            {"type": "skill", "svt": 1, "skill": 1, "options": {"enemyTarget": 0}},
+            {"type": "attack", "attacks": [{"svt": 0, "isTD": True, "cardType": 1}], "options": {"enemyTarget": 0}},
+        ],
+    }
+
+    # 1. With Atlas quest metadata: NONE of Turn 1/2/3 should emit an EnemyTargetAction
+    plan = LaplaceCompiler().compile(
+        decode_laplace_share(json.dumps(payload)), metadata=provider, server="JP"
+    )
+    assert len(plan.turns) == 3
+    for t in plan.turns:
+        assert not any(isinstance(a, EnemyTargetAction) for a in t.actions)
+
+    # 2. Even WITHOUT Atlas quest metadata: Turn 3 resets to default 0 and emits no bogus target switch
+    plan_no_meta = LaplaceCompiler().compile(
+        decode_laplace_share(json.dumps(payload)), server="JP"
+    )
+    assert not any(isinstance(a, EnemyTargetAction) for a in plan_no_meta.turns[2].actions)
+
+    # 3. Intentional switch on Wave 3 to innermost enemy (deckId=3 -> enemyTarget=2) is preserved
+    payload_boss = json.loads(json.dumps(payload))
+    payload_boss["actions"][4]["options"]["enemyTarget"] = 2
+    payload_boss["actions"][5]["options"]["enemyTarget"] = 2
+    plan_boss = LaplaceCompiler().compile(
+        decode_laplace_share(json.dumps(payload_boss)), metadata=provider, server="JP"
+    )
+    t3_targets = [a for a in plan_boss.turns[2].actions if isinstance(a, EnemyTargetAction)]
+    assert len(t3_targets) == 1 and t3_targets[0].enemy_index == 2
+
+    # 4. Consecutive 3-enemy waves both targeting center (1) must emit EnemyTargetAction on BOTH waves
+    cache.upsert_entity(
+        "quest",
+        94165511,
+        "JP",
+        {
+            "id": 94165511,
+            "name": "双三敌波次",
+            "stages": [
+                {"wave": 1, "enemies": [{"deckId": 1}, {"deckId": 2}, {"deckId": 3}]},
+                {"wave": 2, "enemies": [{"deckId": 1}, {"deckId": 2}, {"deckId": 3}]},
+            ],
+        },
+    )
+    payload_consec = json.loads(json.dumps(payload))
+    payload_consec["quest"]["id"] = 94165511
+    payload_consec["actions"] = [
+        {"type": "skill", "svt": 0, "skill": 0, "options": {"enemyTarget": 1}},
+        {"type": "attack", "attacks": [{"svt": 0, "isTD": True, "cardType": 1}], "options": {"enemyTarget": 1}},
+        {"type": "skill", "svt": 1, "skill": 0, "options": {"enemyTarget": 1}},
+        {"type": "attack", "attacks": [{"svt": 1, "isTD": True, "cardType": 1}], "options": {"enemyTarget": 1}},
+    ]
+    plan_consec = LaplaceCompiler().compile(
+        decode_laplace_share(json.dumps(payload_consec)), metadata=provider, server="JP"
+    )
+    assert [a.enemy_index for a in plan_consec.turns[0].actions if isinstance(a, EnemyTargetAction)] == [1]
+    assert [a.enemy_index for a in plan_consec.turns[1].actions if isinstance(a, EnemyTargetAction)] == [1]
+
+    # 5. Same 1-wave multi-turn 3-enemy battle staying on enemyTarget=1 does NOT re-tap on Turn 2
+    cache.upsert_entity(
+        "quest",
+        94165512,
+        "JP",
+        {
+            "id": 94165512,
+            "name": "单面多回合三敌",
+            "stages": [{"wave": 1, "enemies": [{"deckId": 1}, {"deckId": 2}, {"deckId": 3}]}],
+        },
+    )
+    payload_same_wave = json.loads(json.dumps(payload_consec))
+    payload_same_wave["quest"]["id"] = 94165512
+    plan_same_wave = LaplaceCompiler().compile(
+        decode_laplace_share(json.dumps(payload_same_wave)), metadata=provider, server="JP"
+    )
+    assert [a.enemy_index for a in plan_same_wave.turns[0].actions if isinstance(a, EnemyTargetAction)] == [1]
+    assert not any(isinstance(a, EnemyTargetAction) for a in plan_same_wave.turns[1].actions)
+
+
+
 
 

@@ -18,9 +18,11 @@ from fastapi.testclient import TestClient
 from backend.api.app import create_app
 from backend.config import AppSettings
 from backend.core.updater import (
+    AFTER_UPDATE_ENV_VAR,
     AppUpdater,
     _build_windows_replace_script,
     _safe_extract_zip,
+    apply_pending_startup_update,
     check_github_update,
     is_newer_version,
     select_windows_zip_asset,
@@ -65,6 +67,7 @@ def test_safe_extract_zip_and_replace_script_preserves_data(tmp_path: Path) -> N
     assert "timeout /t" not in script.lower()
     assert "/XD data" in script
     assert "LaplacePilot.exe" in script
+    assert f"$env:{AFTER_UPDATE_ENV_VAR} = '1'" in script
     assert "Start-Process -FilePath $ExePath -WorkingDirectory $AppDir -WindowStyle Normal" in script
 
     # Reject zip-slip traversal
@@ -307,8 +310,10 @@ def test_windows_replace_script_runs_silently_and_preserves_data(tmp_path: Path)
     relaunch_marker = app_dir / "data" / "relaunched.txt"
     helper_py = tmp_path / "probe_relaunch.py"
     helper_py.write_text(
+        "import os\n"
         "from pathlib import Path\n"
-        "(Path.cwd() / 'data' / 'relaunched.txt').write_text(str(Path.cwd()), encoding='utf-8')\n",
+        f"val = os.environ.get('{AFTER_UPDATE_ENV_VAR}', '')\n"
+        "(Path.cwd() / 'data' / 'relaunched.txt').write_text(f'{Path.cwd()}|{val}', encoding='utf-8')\n",
         encoding="utf-8",
     )
     script = script.replace(
@@ -351,4 +356,86 @@ def test_windows_replace_script_runs_silently_and_preserves_data(tmp_path: Path)
     while time.monotonic() < deadline and not relaunch_marker.exists():
         time.sleep(0.05)
     assert relaunch_marker.exists()
-    assert Path(relaunch_marker.read_text(encoding="utf-8").strip()).resolve() == app_dir.resolve()
+    recorded_cwd, recorded_env = relaunch_marker.read_text(encoding="utf-8").strip().split("|", 1)
+    assert Path(recorded_cwd).resolve() == app_dir.resolve()
+    assert recorded_env == "1"
+
+
+def test_apply_pending_startup_update_happy_path_guards_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    app_dir = tmp_path / "portable_app"
+    staging_dir = app_dir / ".update_staging"
+    payload_dir = staging_dir / "extracted" / "LaplacePilot"
+    payload_dir.mkdir(parents=True)
+    (payload_dir / "LaplacePilot.exe").write_bytes(b"MZ-v0.2.0")
+
+    ready_meta = staging_dir / "ready.json"
+    # Deliberately set stale absolute payload_dir (simulating user moved portable folder)
+    # while keeping valid relative payload_rel_dir
+    ready_meta.write_text(
+        json.dumps(
+            {
+                "version": "0.2.0",
+                "payload_dir": str(tmp_path / "moved_old_location" / "LaplacePilot"),
+                "payload_rel_dir": "extracted/LaplacePilot",
+                "startup_attempts": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv(AFTER_UPDATE_ENV_VAR, raising=False)
+
+    # 1. Source (non-frozen) mode must NOT auto-apply
+    with patch("backend.core.updater.subprocess.Popen") as mock_popen:
+        assert apply_pending_startup_update(app_dir=app_dir, current_version="0.1.7") is False
+        mock_popen.assert_not_called()
+
+    # 2. Loop guard #1: env var LAPLACEPILOT_AFTER_UPDATE=1 blocks re-trigger
+    monkeypatch.setenv(AFTER_UPDATE_ENV_VAR, "1")
+    with (
+        patch.object(sys, "frozen", True, create=True),
+        patch("backend.core.updater.os.name", "nt"),
+        patch("backend.core.updater.subprocess.Popen") as mock_popen,
+    ):
+        assert apply_pending_startup_update(app_dir=app_dir, current_version="0.1.7") is False
+        mock_popen.assert_not_called()
+    monkeypatch.delenv(AFTER_UPDATE_ENV_VAR, raising=False)
+
+    # 3. Frozen Windows happy path: resolves via payload_rel_dir, increments startup_attempts, launches script
+    with (
+        patch.object(sys, "frozen", True, create=True),
+        patch("backend.core.updater.os.name", "nt"),
+        patch("backend.core.updater.subprocess.Popen") as mock_popen,
+    ):
+        assert apply_pending_startup_update(app_dir=app_dir, current_version="0.1.7") is True
+        mock_popen.assert_called_once()
+        script_path = staging_dir / "apply_update.ps1"
+        assert script_path.is_file()
+        assert str(payload_dir.resolve()) in script_path.read_text(encoding="utf-8-sig")
+
+    saved_meta = json.loads(ready_meta.read_text(encoding="utf-8"))
+    assert saved_meta["startup_attempts"] == 1
+
+    # 4. Loop guard #2: second startup attempt with same staged build is skipped (no infinite loop)
+    with (
+        patch.object(sys, "frozen", True, create=True),
+        patch("backend.core.updater.os.name", "nt"),
+        patch("backend.core.updater.subprocess.Popen") as mock_popen,
+    ):
+        assert apply_pending_startup_update(app_dir=app_dir, current_version="0.1.7") is False
+        mock_popen.assert_not_called()
+
+    # 5. Once running the target (or newer) version, stale staging folder is automatically cleaned up
+    with (
+        patch.object(sys, "frozen", True, create=True),
+        patch("backend.core.updater.os.name", "nt"),
+        patch("backend.core.updater.subprocess.Popen") as mock_popen,
+    ):
+        assert apply_pending_startup_update(app_dir=app_dir, current_version="0.2.0") is False
+        mock_popen.assert_not_called()
+    assert not staging_dir.exists()

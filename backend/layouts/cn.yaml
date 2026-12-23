@@ -38,10 +38,12 @@ points:
     - { pos: [960, 650], anchor: center }
     - { pos: [1430, 650], anchor: center }
 
+  # Enemy target selector (index 0..2 = FGO/Chaldea front-to-back / right-to-left:
+  # 0 = deckId 1 rightmost/front default, 1 = deckId 2 center, 2 = deckId 3 leftmost/innermost)
   enemy_targets:
-    - { pos: [212, 105], anchor: enemy }
-    - { pos: [512, 105], anchor: enemy }
     - { pos: [812, 105], anchor: enemy }
+    - { pos: [512, 105], anchor: enemy }
+    - { pos: [212, 105], anchor: enemy }
 
   order_change_slots:
     - { pos: [210, 525], anchor: center }

@@ -57,13 +57,16 @@ export function TurnTimeline({ turns, team, onUpdateTurn }: TurnTimelineProps) {
 
   const renderActionChip = (action: TurnAction, idx: number) => {
     if (action.kind === "enemy_target") {
+      const posHint = ["右/前", "中", "左/里"][Math.max(0, Math.min(2, action.enemy_index))];
       return (
         <div
           key={idx}
           className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-200"
         >
           <Crosshair className="h-3.5 w-3.5 text-rose-400" />
-          <span>切集火目标 → 敌方 {action.enemy_index + 1} 号位</span>
+          <span>
+            切集火目标 → 敌方 {action.enemy_index + 1} 号位（{posHint}）
+          </span>
         </div>
       );
     }

@@ -119,6 +119,8 @@ def test_debug_log_export_endpoints(tmp_path: Path) -> None:
     saved = app.state.ctx.plan_store.save(plan)
     assert saved.plan_id is not None
 
+    # Empty progress heartbeat should not clutter exported diagnostic logs
+    app.state.ctx._handle_runner_event({"type": "progress", "message": ""})
     # Emit both normal runner log and verbose debug-only trace
     app.state.ctx._handle_runner_event(
         {
@@ -150,6 +152,8 @@ def test_debug_log_export_endpoints(tmp_path: Path) -> None:
     assert (tmp_path / "logs" / body["filename"]).is_file()
     assert "grand_ce_mismatch" in body["content"]
     assert "当前剧本与助战/校验配置" in body["content"]
+    assert '"turns": [' in body["content"]
+    assert "[engine.progress]" not in body["content"]
 
     dl_resp = client.get(f"/api/logs/export?plan_id={saved.plan_id}")
     assert dl_resp.status_code == 200

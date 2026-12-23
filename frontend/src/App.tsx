@@ -424,7 +424,7 @@ export default function App() {
                   updateInfo?.has_update
                     ? `发现新版本 v${updateInfo.latest_version}${
                         updateProgress?.state === "downloaded"
-                          ? "（已在后台下载就绪，点击安装）"
+                          ? "（已在后台下载就绪，点击立即安装或下次启动自动更新）"
                           : updateProgress?.state === "downloading" ||
                               updateProgress?.state === "verifying" ||
                               updateProgress?.state === "extracting"
@@ -477,7 +477,7 @@ export default function App() {
                 type="button"
                 onClick={() => setUpdateOpen(true)}
                 className="mt-1.5 block w-full truncate text-left text-[10px] text-emerald-300 hover:underline"
-                title={`v${updateInfo.latest_version} 已在后台下载就绪，点击安装并重启`}
+                title={`v${updateInfo.latest_version} 已在后台下载就绪，点击立即安装（或下次启动时自动安装）`}
               >
                 v{updateInfo.latest_version} 已下载就绪
               </button>

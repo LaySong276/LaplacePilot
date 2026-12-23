@@ -146,6 +146,7 @@ class AtlasMetadataProvider:
             war_name=summary["war_name"],
             waves=summary["waves"],
             stage_enemy_counts=list(summary.get("stage_enemy_counts") or []),
+            stage_default_enemy_targets=list(summary.get("stage_default_enemy_targets") or []),
         )
 
     def get_servant_skill_hint(

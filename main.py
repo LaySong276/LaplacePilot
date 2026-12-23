@@ -17,10 +17,8 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-import uvicorn
-
-from backend.api.app import create_app
 from backend.config import PROJECT_ROOT, WRITABLE_ROOT
+from backend.core.updater import apply_pending_startup_update
 
 
 def _find_free_port(host: str = "127.0.0.1") -> int:
@@ -155,6 +153,15 @@ def main() -> None:
         help="Run only the FastAPI backend without opening a pywebview window",
     )
     args = parser.parse_args()
+
+    # If a newer version finished downloading before last exit, replace files and relaunch
+    # immediately before importing FastAPI/OpenCV/pywebview (avoids old UI flash & DLL locks).
+    if not args.headless and not args.dev and apply_pending_startup_update(app_dir=WRITABLE_ROOT):
+        return
+
+    import uvicorn
+
+    from backend.api.app import create_app
 
     port = args.port or (8765 if (args.dev or args.headless) else _find_free_port(args.host))
     fastapi_app = create_app()

@@ -1017,6 +1017,27 @@ def test_enemy_target_popup_dismissed_and_granular_progress_emitted(tmp_path: Pa
     assert any("进入选卡" in lbl for lbl in action_labels)
     card_indices = [s.get("current_card_index") for s in progress_statuses if s.get("current_stage") == "battle_cards"]
     assert 1 in card_indices and 2 in card_indices and 3 in card_indices
+    action_debug_events = [
+        e for e in events if e.get("type") == "debug" and e.get("source") == "engine.action"
+    ]
+    assert any(
+        e.get("detail", {}).get("kind") == "enemy_target"
+        and e.get("detail", {}).get("tap") == [enemy1_pt[0], enemy1_pt[1]]
+        for e in action_debug_events
+    )
+
+
+def test_enemy_target_coordinates_match_fgo_right_to_left_order() -> None:
+    """FGO/Chaldea enemyTarget 0..2 runs front-to-back (right-to-left on screen)."""
+    for server in ("JP", "CN"):
+        mapper = CoordinateMapper(server, screen_size=(1920, 1080))
+        p0 = mapper.get_point("enemy_targets", 0)
+        p1 = mapper.get_point("enemy_targets", 1)
+        p2 = mapper.get_point("enemy_targets", 2)
+        assert p0 == (812, 105)
+        assert p1 == (512, 105)
+        assert p2 == (212, 105)
+        assert p0[0] > p1[0] > p2[0]
 
 
 

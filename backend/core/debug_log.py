@@ -143,6 +143,10 @@ class DebugLogStore:
         """Record any event emitted by `BattleRunner` (including verbose `debug` events)."""
         ev_type = str(payload.get("type") or "event")
         message = str(payload.get("message") or "")
+        raw_detail = payload.get("detail")
+        # Skip empty progress heartbeats to keep diagnostic logs concise and readable
+        if ev_type == "progress" and not message and not raw_detail:
+            return
         level_map = {
             "error": "ERROR",
             "alert": "WARN",
@@ -153,7 +157,6 @@ class DebugLogStore:
         level = level_map.get(ev_type, "INFO")
         source = str(payload.get("source") or f"engine.{ev_type}")
         detail: dict[str, Any] | None = None
-        raw_detail = payload.get("detail")
         if isinstance(raw_detail, dict) and raw_detail:
             detail = raw_detail
         elif ev_type in ("alert", "error"):

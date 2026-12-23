@@ -15,7 +15,12 @@ from backend.core.chaldea_browser import ChaldeaBrowserManager
 from backend.core.debug_log import DebugLogStore
 from backend.core.device import AdbDeviceDriver, DeviceStats
 from backend.core.engine import BattleRunner, EngineStatus, RunConfig
-from backend.core.laplace.models import BattlePlan, OrderChangeAction, SkillAction
+from backend.core.laplace.models import (
+    BattlePlan,
+    EnemyTargetAction,
+    OrderChangeAction,
+    SkillAction,
+)
 from backend.core.plan_store import PersistedSettings, PlanStore, SettingsStore
 from backend.core.updater import AppUpdater
 from backend.core.vision import BattleVision
@@ -150,6 +155,35 @@ class AppContext:
             "assist": plan.assist.model_dump(),
             "team_check": plan.team_check.model_dump(),
             "turns_count": len(plan.turns),
+            "turns": [
+                {
+                    "turn_index": t.turn_index,
+                    "expected_wave": t.expected_wave,
+                    "actions": [
+                        (
+                            {"kind": "enemy_target", "enemy_index": a.enemy_index}
+                            if isinstance(a, EnemyTargetAction)
+                            else (
+                                {
+                                    "kind": "order_change",
+                                    "front_slot": a.front_slot,
+                                    "back_slot": a.back_slot,
+                                }
+                                if isinstance(a, OrderChangeAction)
+                                else {
+                                    "kind": "skill",
+                                    "source": a.source,
+                                    "slot": a.slot,
+                                    "skill_index": a.skill_index,
+                                    "ally_target": a.ally_target if a.needs_ally_target else None,
+                                }
+                            )
+                        )
+                        for a in t.actions
+                    ],
+                }
+                for t in plan.turns
+            ],
             "on_card_miss": plan.on_card_miss,
         }
 

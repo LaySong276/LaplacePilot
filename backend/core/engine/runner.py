@@ -1060,7 +1060,8 @@ class BattleRunner:
     @staticmethod
     def _format_action_label(act: Any, plan: BattlePlan) -> str:
         if isinstance(act, EnemyTargetAction):
-            return f"切集火→敌方{act.enemy_index + 1}号"
+            pos_hint = ("右/前", "中", "左/里")[max(0, min(2, act.enemy_index))]
+            return f"切集火→敌方{act.enemy_index + 1}号({pos_hint})"
         if isinstance(act, OrderChangeAction):
             return f"换人 {act.front_slot + 1}号↔{act.back_slot + 1}号"
         if isinstance(act, SkillAction):
@@ -1134,7 +1135,13 @@ class BattleRunner:
                         current_action_label=action_label,
                     )
                     self._emit("progress", "")
-                    self._execute_action(act, cfg)
+                    self._execute_action(
+                        act,
+                        cfg,
+                        step_index=idx,
+                        total_steps=total_acts,
+                        action_label=action_label,
+                    )
             else:
                 self._update_status(
                     current_action_index=0,
@@ -1204,10 +1211,28 @@ class BattleRunner:
                 return True
         return False
 
-    def _execute_action(self, act: Any, cfg: RunConfig) -> None:
+    def _execute_action(
+        self,
+        act: Any,
+        cfg: RunConfig,
+        *,
+        step_index: int = 0,
+        total_steps: int = 0,
+        action_label: str = "",
+    ) -> None:
+        step_prefix = (
+            f"Turn {self._turn_counter} 动作 {step_index}/{total_steps}: {action_label}"
+            if step_index > 0
+            else f"Turn {self._turn_counter} 动作: {action_label or getattr(act, 'kind', 'action')}"
+        )
         if isinstance(act, EnemyTargetAction):
             idx = max(0, min(2, act.enemy_index))
             x, y = self.device.mapper.get_point("enemy_targets", idx)
+            self._emit_debug(
+                "engine.action",
+                step_prefix,
+                {"kind": "enemy_target", "enemy_index": idx, "tap": [x, y]},
+            )
             self.device.tap(x, y)
             self._sleep(cfg.action_delay_sec)
             # Tapping a single Raid Boss or already-targeted enemy HP bar opens FGO's
@@ -1217,18 +1242,29 @@ class BattleRunner:
 
         if isinstance(act, OrderChangeAction):
             mx, my = self.device.mapper.get_point("master_skill_toggle")
+            sx, sy = self.device.mapper.get_point("master_skills", act.master_skill_index)
+            fx, fy = self.device.mapper.get_point("order_change_slots", act.front_slot)
+            bx, by = self.device.mapper.get_point("order_change_slots", act.back_slot)
+            cx, cy = self.device.mapper.get_point("order_change_confirm")
+            self._emit_debug(
+                "engine.action",
+                step_prefix,
+                {
+                    "kind": "order_change",
+                    "master_skill_index": act.master_skill_index,
+                    "front_slot": act.front_slot,
+                    "back_slot": act.back_slot,
+                    "taps": [[mx, my], [sx, sy], [fx, fy], [bx, by], [cx, cy]],
+                },
+            )
             self.device.tap(mx, my)
             self._sleep(0.35)
-            sx, sy = self.device.mapper.get_point("master_skills", act.master_skill_index)
             self.device.tap(sx, sy)
             self._sleep(0.45)
-            fx, fy = self.device.mapper.get_point("order_change_slots", act.front_slot)
             self.device.tap(fx, fy)
             self._sleep(0.25)
-            bx, by = self.device.mapper.get_point("order_change_slots", act.back_slot)
             self.device.tap(bx, by)
             self._sleep(0.25)
-            cx, cy = self.device.mapper.get_point("order_change_confirm")
             self.device.tap(cx, cy)
             # Update tracked frontline/backline servant IDs & support slot for narrow-pool card matching
             back_idx = act.back_slot - 3
@@ -1251,20 +1287,52 @@ class BattleRunner:
         if isinstance(act, SkillAction):
             if act.source == "master":
                 mx, my = self.device.mapper.get_point("master_skill_toggle")
+                sx, sy = self.device.mapper.get_point("master_skills", act.skill_index)
+                taps: list[list[int]] = [[mx, my], [sx, sy]]
+                target_pt: tuple[int, int] | None = None
+                if act.needs_ally_target and act.ally_target is not None:
+                    target_pt = self.device.mapper.get_point("ally_targets", act.ally_target)
+                    taps.append([target_pt[0], target_pt[1]])
+                self._emit_debug(
+                    "engine.action",
+                    step_prefix,
+                    {
+                        "kind": "skill",
+                        "source": "master",
+                        "skill_index": act.skill_index,
+                        "ally_target": act.ally_target if act.needs_ally_target else None,
+                        "taps": taps,
+                    },
+                )
                 self.device.tap(mx, my)
                 self._sleep(0.35)
-                sx, sy = self.device.mapper.get_point("master_skills", act.skill_index)
                 self.device.tap(sx, sy)
             else:
                 slot = act.slot or 0
                 flat_idx = slot * 3 + act.skill_index
                 sx, sy = self.device.mapper.get_point("servant_skills", flat_idx)
+                taps = [[sx, sy]]
+                target_pt = None
+                if act.needs_ally_target and act.ally_target is not None:
+                    target_pt = self.device.mapper.get_point("ally_targets", act.ally_target)
+                    taps.append([target_pt[0], target_pt[1]])
+                self._emit_debug(
+                    "engine.action",
+                    step_prefix,
+                    {
+                        "kind": "skill",
+                        "source": "servant",
+                        "slot": slot,
+                        "skill_index": act.skill_index,
+                        "ally_target": act.ally_target if act.needs_ally_target else None,
+                        "taps": taps,
+                    },
+                )
                 self.device.tap(sx, sy)
 
             self._sleep(0.35)
-            if act.needs_ally_target and act.ally_target is not None:
-                tx, ty = self.device.mapper.get_point("ally_targets", act.ally_target)
-                self.device.tap(tx, ty)
+            if target_pt is not None:
+                self.device.tap(*target_pt)
 
             # Tap screen lightly to speed up skill animation, then wait for Attack button
             self._sleep(0.4)

@@ -151,7 +151,7 @@ export function UpdateModal({
 
           <div className="rounded-xl border border-sky-500/20 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-200">
             自动更新会自动保留你的本地 <code className="font-mono text-sky-100">data/</code>{" "}
-            目录（已保存剧本、缓存与设置均不会丢失），更新完成后自动重启。
+            目录（已保存剧本、缓存与设置均不会丢失）。下载完成后可立即重启安装，或直接关闭软件——下次启动时会自动安装并启动新版本。
           </div>
 
           {/* Live Download / Extract / Downloaded / Restart Progress */}
@@ -229,9 +229,11 @@ export function UpdateModal({
               >
                 {isManualReady
                   ? "关闭"
-                  : isBackgroundDownloading
-                    ? "后台继续下载"
-                    : "稍后更新"}
+                  : isDownloaded
+                    ? "下次启动自动安装"
+                    : isBackgroundDownloading
+                      ? "后台继续下载"
+                      : "稍后更新"}
               </button>
             )}
 

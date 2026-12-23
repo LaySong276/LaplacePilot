@@ -161,18 +161,31 @@ def extract_mc_assets(mc_json: dict[str, Any]) -> list[AssetDownloadSpec]:
 
 
 def extract_quest_summary(quest_json: dict[str, Any]) -> dict[str, Any]:
-    """Extract human-friendly quest title, spot/war names, wave count, and enemies per wave."""
+    """Extract human-friendly quest title, spot/war names, wave count, and enemy layout per wave."""
     stages = quest_json.get("stages") or []
     stage_enemy_counts: list[int] = []
+    stage_default_enemy_targets: list[int] = []
     for st in stages:
         if isinstance(st, dict):
             enemies = st.get("enemies")
             if isinstance(enemies, list):
                 stage_enemy_counts.append(len(enemies))
+                # In FGO, initial frontline enemy slots use deckId 1 (right/front), 2 (center),
+                # 3 (left/back); on wave entry FGO auto-targets the lowest deckId present.
+                on_field_deck_ids = [
+                    int(e["deckId"])
+                    for e in enemies
+                    if isinstance(e, dict)
+                    and isinstance(e.get("deckId"), int)
+                    and 1 <= int(e["deckId"]) <= 3
+                ]
+                default_target = (min(on_field_deck_ids) - 1) if on_field_deck_ids else 0
+                stage_default_enemy_targets.append(default_target)
     return {
         "name": quest_json.get("name"),
         "spot_name": quest_json.get("spotName"),
         "war_name": quest_json.get("warLongName"),
         "waves": len(stages) if stages else None,
         "stage_enemy_counts": stage_enemy_counts,
+        "stage_default_enemy_targets": stage_default_enemy_targets,
     }

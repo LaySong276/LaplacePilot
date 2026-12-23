@@ -35,6 +35,7 @@ UpdaterState = Literal[
 ]
 
 _SEMVER_RE = re.compile(r"(\d+)")
+AFTER_UPDATE_ENV_VAR = "LAPLACEPILOT_AFTER_UPDATE"
 
 
 def parse_semver(version_str: str) -> tuple[int, ...]:
@@ -279,6 +280,7 @@ def _build_windows_replace_script(
                 "",
                 "if (Test-Path -LiteralPath $ExePath) {",
                 "    try {",
+                f"        $env:{AFTER_UPDATE_ENV_VAR} = '1'",
                 "        Start-Process -FilePath $ExePath -WorkingDirectory $AppDir -WindowStyle Normal",
                 '        Write-Log "relaunched $ExePath"',
                 "    } catch {",
@@ -346,8 +348,8 @@ class AppUpdater:
     def _normalize_version(version: str) -> str:
         return (version or "").strip().lstrip("vV")
 
-    def _resolve_ready_payload(self, latest_version: str) -> Path | None:
-        """Return the extracted payload folder if `latest_version` is already staged on disk."""
+    def _resolve_any_ready_update(self) -> tuple[str, Path, dict[str, Any]] | None:
+        """Inspect `.update_staging/ready.json` and return `(version, payload_dir, meta)` if valid."""
         meta_path = self._ready_meta_path
         if not meta_path.is_file():
             return None
@@ -355,20 +357,137 @@ class AppUpdater:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        if self._normalize_version(str(meta.get("version") or "")) != self._normalize_version(
-            latest_version
-        ):
+        if not isinstance(meta, dict):
             return None
-        raw_payload = str(meta.get("payload_dir") or "").strip()
-        if not raw_payload:
+        staged_ver = self._normalize_version(str(meta.get("version") or ""))
+        if not staged_ver:
             return None
-        payload_dir = Path(raw_payload).resolve()
+
         staging_resolved = self._staging_dir.resolve()
-        if staging_resolved not in payload_dir.parents and payload_dir != staging_resolved:
+        candidates: list[Path] = []
+        raw_rel = str(meta.get("payload_rel_dir") or "").strip()
+        if raw_rel:
+            candidates.append((staging_resolved / raw_rel).resolve())
+        raw_payload = str(meta.get("payload_dir") or "").strip()
+        if raw_payload:
+            candidates.append(Path(raw_payload).resolve())
+
+        for payload_dir in candidates:
+            if staging_resolved not in payload_dir.parents and payload_dir != staging_resolved:
+                continue
+            if (payload_dir / "LaplacePilot.exe").is_file():
+                return staged_ver, payload_dir, meta
+        return None
+
+    def _resolve_ready_payload(self, latest_version: str) -> Path | None:
+        """Return the extracted payload folder if `latest_version` is already staged on disk."""
+        resolved = self._resolve_any_ready_update()
+        if resolved is None:
             return None
-        if not (payload_dir / "LaplacePilot.exe").is_file():
+        staged_ver, payload_dir, _ = resolved
+        if staged_ver != self._normalize_version(latest_version):
             return None
         return payload_dir
+
+    def _launch_windows_replace_script(
+        self,
+        payload_dir: Path,
+        staging_dir: Path,
+        *,
+        pid: int | None = None,
+    ) -> Path:
+        """Write and spawn the silent PowerShell self-replace script for Windows frozen builds."""
+        script_path = staging_dir / "apply_update.ps1"
+        script = _build_windows_replace_script(
+            pid=os.getpid() if pid is None else pid,
+            payload_dir=payload_dir,
+            app_dir=self.app_dir,
+            staging_dir=staging_dir,
+        )
+        # UTF-8 with BOM ensures Windows PowerShell 5.1 parses Unicode paths accurately
+        script_path.write_text(script, encoding="utf-8-sig")
+
+        # Do NOT combine DETACHED_PROCESS with CREATE_NO_WINDOW: they are mutually exclusive
+        # and DETACHED_PROCESS forces Windows Terminal to pop open for console children.
+        creation_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        subprocess.Popen(
+            [
+                _resolve_windows_powershell(),
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(script_path),
+            ],
+            cwd=str(self.app_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creation_flags,
+            close_fds=True,
+        )
+        return script_path
+
+    def apply_pending_startup_update(self, *, current_version: str = __version__) -> bool:
+        """If a newer version was pre-downloaded before last exit, install it now before UI starts.
+
+        Returns True iff the replacement script was launched and the caller should exit immediately
+        so the updated binary can replace files and relaunch cleanly.
+        """
+        if not (getattr(sys, "frozen", False) and os.name == "nt"):
+            return False
+
+        resolved = self._resolve_any_ready_update()
+        if resolved is None:
+            return False
+
+        staged_ver, payload_dir, meta = resolved
+
+        # Clean up stale or already-applied staging folders automatically
+        if not is_newer_version(staged_ver, current_version):
+            shutil.rmtree(self._staging_dir, ignore_errors=True)
+            return False
+
+        # Loop guard #1: never re-trigger immediately inside a process just relaunched by the updater
+        if os.environ.get(AFTER_UPDATE_ENV_VAR) == "1":
+            logger.warning(
+                "Skipping startup auto-update for v%s because %s=1 is set",
+                staged_ver,
+                AFTER_UPDATE_ENV_VAR,
+            )
+            return False
+
+        # Loop guard #2: allow at most one automatic startup attempt per staged build
+        try:
+            attempts = int(meta.get("startup_attempts") or 0)
+        except (TypeError, ValueError):
+            attempts = 0
+        if attempts >= 1:
+            logger.warning(
+                "Skipping startup auto-update for v%s after %d prior startup attempt(s)",
+                staged_ver,
+                attempts,
+            )
+            return False
+
+        try:
+            updated_meta = dict(meta)
+            updated_meta["startup_attempts"] = attempts + 1
+            self._ready_meta_path.write_text(
+                json.dumps(updated_meta, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            self._launch_windows_replace_script(payload_dir, self._staging_dir)
+            return True
+        except Exception:
+            logger.exception("Failed to launch pending startup update for v%s", staged_ver)
+            return False
 
     def start_download(
         self,
@@ -389,7 +508,7 @@ class AppUpdater:
                     state="downloaded",
                     latest_version=clean_ver,
                     percent=100.0,
-                    message=f"v{clean_ver} 已在后台下载完成，可随时安装并重启",
+                    message=f"v{clean_ver} 已在后台下载完成，可立即安装或下次启动时自动更新",
                     error=None,
                     download_path=str(ready_payload),
                     auto_install=False,
@@ -484,41 +603,7 @@ class AppUpdater:
     ) -> None:
         """Launch self-replacing PowerShell updater in frozen Windows mode, or mark ready_manual."""
         if getattr(sys, "frozen", False) and os.name == "nt":
-            script_path = staging_dir / "apply_update.ps1"
-            script = _build_windows_replace_script(
-                pid=os.getpid(),
-                payload_dir=payload_dir,
-                app_dir=self.app_dir,
-                staging_dir=staging_dir,
-            )
-            # UTF-8 with BOM ensures Windows PowerShell 5.1 parses Unicode paths accurately
-            script_path.write_text(script, encoding="utf-8-sig")
-
-            # Do NOT combine DETACHED_PROCESS with CREATE_NO_WINDOW: they are mutually exclusive
-            # and DETACHED_PROCESS forces Windows Terminal to pop open for console children.
-            creation_flags = (
-                getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            )
-            subprocess.Popen(
-                [
-                    _resolve_windows_powershell(),
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-File",
-                    str(script_path),
-                ],
-                cwd=str(self.app_dir),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creation_flags,
-                close_fds=True,
-            )
+            self._launch_windows_replace_script(payload_dir, staging_dir)
             self._set_progress(
                 state="restarting",
                 latest_version=latest_version,
@@ -594,12 +679,20 @@ class AppUpdater:
             )
             payload_dir = _safe_extract_zip(zip_path, extract_dir)
 
-            # Record staged version metadata and remove zip archive
+            # Record staged version metadata (with relative path for portable folder moves) and remove zip
+            payload_resolved = payload_dir.resolve()
+            staging_resolved = staging_dir.resolve()
+            try:
+                payload_rel = payload_resolved.relative_to(staging_resolved).as_posix()
+            except ValueError:
+                payload_rel = ""
             self._ready_meta_path.write_text(
                 json.dumps(
                     {
                         "version": latest_version,
-                        "payload_dir": str(payload_dir.resolve()),
+                        "payload_dir": str(payload_resolved),
+                        "payload_rel_dir": payload_rel,
+                        "startup_attempts": 0,
                     },
                     ensure_ascii=False,
                 ),
@@ -617,7 +710,7 @@ class AppUpdater:
                     self._progress.download_path = str(payload_dir)
                     self._progress.auto_install = False
                     self._progress.message = (
-                        f"v{latest_version} 已在后台下载完成，可随时安装并重启"
+                        f"v{latest_version} 已在后台下载完成，可立即安装或下次启动时自动更新"
                     )
                     self._worker_active = False
                     return
@@ -637,3 +730,14 @@ class AppUpdater:
     def _exit_for_update() -> None:
         time.sleep(0.1)
         os._exit(0)
+
+
+def apply_pending_startup_update(
+    app_dir: Path | None = None,
+    *,
+    current_version: str = __version__,
+) -> bool:
+    """Convenience entry point called early in `main()` before loading FastAPI/WebView."""
+    return AppUpdater(app_dir=app_dir).apply_pending_startup_update(
+        current_version=current_version
+    )
