@@ -6,6 +6,7 @@ import {
   BookmarkCheck,
   Camera,
   Check,
+  Download,
   DownloadCloud,
   Eye,
   HelpCircle,
@@ -116,6 +117,8 @@ export function DashboardPage({
   const [debugOverlay, setDebugOverlay] = useState(true);
   const [frameTick, setFrameTick] = useState(0);
   const [logs, setLogs] = useState<string[]>([]);
+  const [exportingLogs, setExportingLogs] = useState(false);
+  const [exportLogHint, setExportLogHint] = useState<string | null>(null);
   const [alertModal, setAlertModal] = useState<{ title: string; detail: string } | null>(null);
   const [engineStatus, setEngineStatus] = useState<EngineStatus>({
     state: "idle",
@@ -183,6 +186,33 @@ export function DashboardPage({
       setEngineStatus(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleExportDebugLogs = async () => {
+    setExportingLogs(true);
+    setExportLogHint(null);
+    try {
+      const res = await api.exportDebugLogs(activePlan?.plan_id ?? null);
+      const blob = new Blob([res.content], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setExportLogHint(
+        res.saved_rel_path
+          ? `已导出 ${res.entry_count} 条详细日志（已备份至 ${res.saved_rel_path}）`
+          : `已导出 ${res.entry_count} 条详细日志`,
+      );
+      window.setTimeout(() => setExportLogHint(null), 6000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingLogs(false);
     }
   };
 
@@ -621,56 +651,92 @@ export function DashboardPage({
                 onChangeTeamCheck={handleChangeTeamCheck}
               />
 
-              {/* Visual Turn Overview Strip + Per-Run Step Progress Bar */}
+              {/* Visual Turn Overview Strip + Per-Run Granular Skill & Card Progress Bar */}
               <section className="rounded-2xl border border-slate-800/90 bg-slate-900/60 p-3.5">
                 {(() => {
-                  const turnSteps = activePlan.turns.map((t) => ({
-                    key: `t${t.turn_index}`,
-                    label: `T${t.turn_index}`,
-                    turnIndex: t.turn_index,
-                  }));
-                  const pipelineSteps: { key: string; label: string; turnIndex?: number }[] = [
-                    { key: "assist", label: "助战" },
-                    { key: "team", label: "编队" },
-                    ...turnSteps,
-                    { key: "settlement", label: "结算" },
+                  type PipelineStep = {
+                    key: string;
+                    label: string;
+                    kind: "assist" | "team" | "turn_skills" | "turn_cards" | "settlement";
+                    turnIndex?: number;
+                    actionCount?: number;
+                  };
+                  const pipelineSteps: PipelineStep[] = [
+                    { key: "assist", label: "助战", kind: "assist" },
+                    { key: "team", label: "编队", kind: "team" },
                   ];
+                  for (const t of activePlan.turns) {
+                    if (t.actions.length > 0) {
+                      pipelineSteps.push({
+                        key: `t${t.turn_index}-skills`,
+                        label: `T${t.turn_index} 技能`,
+                        kind: "turn_skills",
+                        turnIndex: t.turn_index,
+                        actionCount: t.actions.length,
+                      });
+                    }
+                    pipelineSteps.push({
+                      key: `t${t.turn_index}-cards`,
+                      label: `T${t.turn_index} 选卡`,
+                      kind: "turn_cards",
+                      turnIndex: t.turn_index,
+                    });
+                  }
+                  pipelineSteps.push({ key: "settlement", label: "结算", kind: "settlement" });
 
-                  // Determine active step index in this single run (-1 when idle)
+                  const activeTurnNum = engineStatus.current_turn;
+                  const activeStage = engineStatus.current_stage;
+                  const inCardsPhase =
+                    activeStage === "battle_cards" || (engineStatus.current_card_index ?? 0) > 0;
+                  const actIdx = engineStatus.current_action_index ?? 0;
+                  const actTotal = engineStatus.current_turn_actions ?? 0;
+                  const cardIdx = engineStatus.current_card_index ?? 0;
+
+                  // Determine active granular milestone index in this single run (-1 when idle)
                   let activeStepIdx = -1;
                   if (engineStatus.state === "finished") {
-                    activeStepIdx = pipelineSteps.length; // all done
+                    activeStepIdx = pipelineSteps.length;
                   } else if (isRunning || engineStatus.state === "paused_alert") {
-                    const st = engineStatus.current_stage;
-                    if (st === "assist" || st === "apple") activeStepIdx = 0;
-                    else if (st === "team") activeStepIdx = 1;
-                    else if (st === "settlement") activeStepIdx = pipelineSteps.length - 1;
-                    else if (engineStatus.current_turn > 0) {
-                      const tIdx = Math.min(turnSteps.length, engineStatus.current_turn) - 1;
-                      activeStepIdx = 2 + Math.max(0, tIdx);
+                    if (activeStage === "assist" || activeStage === "apple") {
+                      activeStepIdx = 0;
+                    } else if (activeStage === "team") {
+                      activeStepIdx = 1;
+                    } else if (activeStage === "settlement") {
+                      activeStepIdx = pipelineSteps.length - 1;
+                    } else if (activeTurnNum > 0) {
+                      const clampedTurn = Math.min(activePlan.turns.length, activeTurnNum);
+                      const skillStepIdx = pipelineSteps.findIndex(
+                        (s) => s.kind === "turn_skills" && s.turnIndex === clampedTurn,
+                      );
+                      const cardStepIdx = pipelineSteps.findIndex(
+                        (s) => s.kind === "turn_cards" && s.turnIndex === clampedTurn,
+                      );
+                      if (inCardsPhase || skillStepIdx === -1) {
+                        activeStepIdx = cardStepIdx >= 0 ? cardStepIdx : pipelineSteps.length - 2;
+                      } else {
+                        activeStepIdx = skillStepIdx;
+                      }
                     } else {
                       activeStepIdx = 0;
                     }
                   }
 
-                  // Compute fine-grained single-run step percentage (0..100%)
+                  // Compute fine-grained single-run percentage (0..100%) accurate to skill & card taps
                   let stepPct = 0;
                   if (engineStatus.state === "finished") {
                     stepPct = 100;
-                  } else if (activeStepIdx >= 0) {
-                    let subStep = 0.35;
-                    if (
-                      activeStepIdx >= 2 &&
-                      activeStepIdx < pipelineSteps.length - 1
-                    ) {
-                      if (engineStatus.current_stage === "battle_cards") {
-                        subStep = 0.85;
-                      } else if ((engineStatus.current_turn_actions ?? 0) > 0) {
-                        subStep =
-                          ((engineStatus.current_action_index ?? 0) + 0.5) /
-                          ((engineStatus.current_turn_actions ?? 0) + 1);
-                      }
-                    } else if (activeStepIdx === pipelineSteps.length - 1) {
+                  } else if (activeStepIdx >= 0 && activeStepIdx < pipelineSteps.length) {
+                    const curStep = pipelineSteps[activeStepIdx];
+                    let subStep = 0.4;
+                    if (curStep.kind === "turn_skills") {
+                      const denom = Math.max(1, actTotal || curStep.actionCount || 1);
+                      subStep =
+                        engineStatus.current_action_label === "进入选卡"
+                          ? 0.98
+                          : Math.min(0.95, Math.max(0.12, actIdx / denom));
+                    } else if (curStep.kind === "turn_cards") {
+                      subStep = cardIdx > 0 ? Math.min(0.98, cardIdx / 3) : 0.25;
+                    } else if (curStep.kind === "settlement") {
                       subStep = 0.85;
                     }
                     stepPct = Math.min(
@@ -688,18 +754,59 @@ export function DashboardPage({
                           ? "已暂停"
                           : engineStatus.state === "error"
                             ? "异常"
-                            : engineStatus.current_stage === "battle_main" &&
-                                engineStatus.current_turn > 0
-                              ? `T${engineStatus.current_turn} 技能 ${(engineStatus.current_action_index ?? 0)}/${engineStatus.current_turn_actions ?? 0}`
-                              : engineStatus.current_stage === "battle_cards" &&
-                                  engineStatus.current_turn > 0
-                                ? `T${engineStatus.current_turn} 选卡出击`
-                                : STAGE_LABELS[engineStatus.current_stage] ?? engineStatus.current_stage;
+                            : activeTurnNum > 0 && inCardsPhase
+                              ? `T${activeTurnNum} 选卡 ${cardIdx > 0 ? `${cardIdx}/3` : ""}${
+                                  engineStatus.current_card_label
+                                    ? ` · ${engineStatus.current_card_label}`
+                                    : ""
+                                }`.trim()
+                              : activeTurnNum > 0 && activeStage === "battle_main"
+                                ? engineStatus.current_action_label === "进入选卡"
+                                  ? `T${activeTurnNum} · 进入选卡`
+                                  : `T${activeTurnNum} 技能 ${actIdx}/${actTotal}${
+                                      engineStatus.current_action_label
+                                        ? ` · ${engineStatus.current_action_label}`
+                                        : ""
+                                    }`
+                                : STAGE_LABELS[activeStage] ?? activeStage;
+
+                  const formatCompactAction = (
+                    act: BattlePlan["turns"][number]["actions"][number],
+                  ): { label: string; icon: string | null } => {
+                    if (act.kind === "enemy_target") {
+                      return { label: `集火敌${act.enemy_index + 1}`, icon: null };
+                    }
+                    if (act.kind === "order_change") {
+                      return {
+                        label: `换人 ${act.front_slot + 1}↔${act.back_slot + 1}`,
+                        icon: act.skill_icon ?? null,
+                      };
+                    }
+                    const tgt =
+                      act.needs_ally_target && act.ally_target != null
+                        ? `→${act.ally_target + 1}`
+                        : "";
+                    if (act.source === "master") {
+                      return {
+                        label: `御主S${act.skill_index + 1}${tgt}`,
+                        icon: act.skill_icon ?? null,
+                      };
+                    }
+                    return {
+                      label: `${(act.slot ?? 0) + 1}号S${act.skill_index + 1}${tgt}`,
+                      icon: act.skill_icon ?? null,
+                    };
+                  };
+
+                  const activeTurnPlan =
+                    (isRunning || engineStatus.state === "paused_alert") && activeTurnNum > 0
+                      ? activePlan.turns.find((t) => t.turn_index === activeTurnNum) ?? null
+                      : null;
 
                   return (
                     <>
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <NpSwordIcon className="h-4 w-4 text-sky-400" />
                           <h3 className="text-xs font-semibold tracking-wide text-slate-200">
                             回合轴速览
@@ -734,11 +841,11 @@ export function DashboardPage({
                         </button>
                       </div>
 
-                      {/* Per-Run Step Progress Track + Milestone Nodes */}
+                      {/* Per-Run Granular Progress Track + Skill/Card Milestone Nodes */}
                       <div className="mt-2.5">
                         <div className="h-1.5 overflow-hidden rounded-full bg-slate-950/90 ring-1 ring-slate-800/90">
                           <div
-                            className={`h-full rounded-full transition-all duration-500 ${
+                            className={`h-full rounded-full transition-all duration-300 ${
                               engineStatus.state === "paused_alert"
                                 ? "bg-gradient-to-r from-amber-500 to-orange-400"
                                 : engineStatus.state === "error"
@@ -748,7 +855,7 @@ export function DashboardPage({
                             style={{ width: `${stepPct}%` }}
                           />
                         </div>
-                        <div className="mt-1.5 flex items-center justify-between gap-1">
+                        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1">
                           {pipelineSteps.map((step, idx) => {
                             const done = activeStepIdx > idx;
                             const active = activeStepIdx === idx;
@@ -759,7 +866,9 @@ export function DashboardPage({
                                   active
                                     ? engineStatus.state === "paused_alert"
                                       ? "bg-amber-500/25 font-bold text-amber-200 ring-1 ring-amber-400/45"
-                                      : "bg-sky-500/25 font-bold text-sky-100 ring-1 ring-sky-400/45"
+                                      : step.kind === "turn_cards"
+                                        ? "bg-amber-500/20 font-bold text-amber-100 ring-1 ring-amber-400/45"
+                                        : "bg-sky-500/25 font-bold text-sky-100 ring-1 ring-sky-400/45"
                                     : done
                                       ? "bg-emerald-500/15 text-emerald-300"
                                       : "text-slate-500"
@@ -771,6 +880,85 @@ export function DashboardPage({
                             );
                           })}
                         </div>
+
+                        {/* Live Per-Skill & Per-Card Execution Strip for Active Turn */}
+                        {activeTurnPlan && (
+                          <div className="mt-2 flex flex-wrap items-center gap-1 rounded-xl border border-slate-800/90 bg-slate-950/75 px-2.5 py-1.5 text-[10px]">
+                            <span className="mr-0.5 font-mono font-bold text-sky-300">
+                              T{activeTurnPlan.turn_index}
+                            </span>
+                            {activeTurnPlan.actions.map((act, aIdx) => {
+                              const stepNo = aIdx + 1;
+                              const isActDone =
+                                inCardsPhase ||
+                                engineStatus.current_action_label === "进入选卡" ||
+                                actIdx > stepNo;
+                              const isActNow =
+                                !inCardsPhase &&
+                                engineStatus.current_action_label !== "进入选卡" &&
+                                actIdx === stepNo;
+                              const info = formatCompactAction(act);
+                              return (
+                                <span
+                                  key={`act-${stepNo}`}
+                                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium transition ${
+                                    isActNow
+                                      ? "border-sky-400/70 bg-sky-500/25 text-sky-100 shadow-sm shadow-sky-500/20"
+                                      : isActDone
+                                        ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300"
+                                        : "border-slate-800 bg-slate-900/70 text-slate-500"
+                                  }`}
+                                >
+                                  {info.icon && (
+                                    <img
+                                      src={info.icon}
+                                      alt=""
+                                      className="h-3 w-3 rounded-sm object-cover"
+                                    />
+                                  )}
+                                  {isActDone && <Check className="h-2.5 w-2.5 text-emerald-400" />}
+                                  {isActNow && (
+                                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-300" />
+                                  )}
+                                  {info.label}
+                                </span>
+                              );
+                            })}
+                            {activeTurnPlan.actions.length > 0 && (
+                              <span className="px-0.5 text-slate-600">→</span>
+                            )}
+                            {[0, 1, 2].map((cSlot) => {
+                              const cNo = cSlot + 1;
+                              const liveLabel = engineStatus.current_turn_cards?.[cSlot];
+                              const plannedRule = activeTurnPlan.cards.slots[cSlot];
+                              const fallbackLabel = plannedRule
+                                ? plannedRule.kind === "np"
+                                  ? `${(plannedRule.servant_slot ?? 0) + 1}号宝具`
+                                  : `${(plannedRule.servant_slot ?? 0) + 1}号${plannedRule.preferred_color ?? "卡"}`
+                                : `卡#${cNo}`;
+                              const isCardDone = inCardsPhase && cardIdx > cNo;
+                              const isCardNow = inCardsPhase && cardIdx === cNo;
+                              return (
+                                <span
+                                  key={`card-${cNo}`}
+                                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium transition ${
+                                    isCardNow
+                                      ? "border-amber-400/75 bg-amber-500/25 text-amber-100 shadow-sm shadow-amber-500/20"
+                                      : isCardDone
+                                        ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300"
+                                        : "border-slate-800 bg-slate-900/70 text-slate-500"
+                                  }`}
+                                >
+                                  {isCardDone && <Check className="h-2.5 w-2.5 text-emerald-400" />}
+                                  {isCardNow && (
+                                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
+                                  )}
+                                  {liveLabel || fallbackLabel}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     </>
                   );
@@ -778,11 +966,19 @@ export function DashboardPage({
 
                 <div className="mt-2.5 grid grid-cols-1 gap-2.5 md:grid-cols-3">
                   {activePlan.turns.map((turn) => {
-                    const isActiveTurn = isRunning && engineStatus.current_turn === turn.turn_index;
-                    const isDoneTurn = isRunning && engineStatus.current_turn > turn.turn_index;
-                    const skillIcons = turn.actions
-                      .map((a) => ("skill_icon" in a ? a.skill_icon : null))
-                      .filter((x): x is string => Boolean(x));
+                    const isActiveTurn =
+                      (isRunning || engineStatus.state === "paused_alert") &&
+                      engineStatus.current_turn === turn.turn_index;
+                    const isDoneTurn =
+                      (isRunning || engineStatus.state === "finished") &&
+                      (engineStatus.state === "finished" ||
+                        engineStatus.current_turn > turn.turn_index);
+                    const turnInCards =
+                      isActiveTurn &&
+                      (engineStatus.current_stage === "battle_cards" ||
+                        (engineStatus.current_card_index ?? 0) > 0);
+                    const curActIdx = engineStatus.current_action_index ?? 0;
+                    const curCardIdx = engineStatus.current_card_index ?? 0;
                     return (
                       <div
                         key={turn.turn_index}
@@ -802,28 +998,74 @@ export function DashboardPage({
                                 W{turn.expected_wave}
                               </span>
                             )}
-                            {isDoneTurn && (
-                              <Check className="h-3 w-3 text-emerald-400" />
-                            )}
+                            {isDoneTurn && <Check className="h-3 w-3 text-emerald-400" />}
                             {isActiveTurn && (
-                              <span className="rounded bg-sky-500/30 px-1 py-0.5 text-[9px] font-semibold text-sky-100">
-                                进行中
+                              <span
+                                className={`rounded px-1 py-0.5 text-[9px] font-semibold ${
+                                  turnInCards
+                                    ? "bg-amber-500/30 text-amber-100"
+                                    : "bg-sky-500/30 text-sky-100"
+                                }`}
+                              >
+                                {turnInCards
+                                  ? `选卡 ${curCardIdx}/3`
+                                  : `技能 ${curActIdx}/${turn.actions.length}`}
                               </span>
                             )}
                           </span>
-                          {/* Mini skill icon strip */}
-                          <div className="flex items-center gap-0.5">
-                            {skillIcons.slice(0, 5).map((icon, si) => (
-                              <img
-                                key={si}
-                                src={icon}
-                                alt=""
-                                className="h-4 w-4 rounded border border-slate-700/80 bg-slate-900"
-                              />
-                            ))}
-                            {turn.actions.length > 5 && (
+                          {/* Mini per-action icon strip with live done/active highlights */}
+                          <div className="flex flex-wrap items-center justify-end gap-0.5">
+                            {turn.actions.slice(0, 7).map((act, si) => {
+                              const stepNo = si + 1;
+                              const actDone =
+                                isDoneTurn ||
+                                (isActiveTurn &&
+                                  (turnInCards ||
+                                    engineStatus.current_action_label === "进入选卡" ||
+                                    curActIdx > stepNo));
+                              const actNow =
+                                isActiveTurn &&
+                                !turnInCards &&
+                                engineStatus.current_action_label !== "进入选卡" &&
+                                curActIdx === stepNo;
+                              const icon = "skill_icon" in act ? act.skill_icon : null;
+                              const ringCls = actNow
+                                ? "border-sky-400 ring-1 ring-sky-400/70 animate-pulse"
+                                : actDone
+                                  ? "border-emerald-400/75 opacity-100"
+                                  : isActiveTurn
+                                    ? "border-slate-700/80 opacity-50"
+                                    : "border-slate-700/80";
+                              return icon ? (
+                                <img
+                                  key={si}
+                                  src={icon}
+                                  alt=""
+                                  className={`h-4 w-4 rounded border bg-slate-900 ${ringCls}`}
+                                />
+                              ) : (
+                                <span
+                                  key={si}
+                                  className={`inline-flex h-4 min-w-[16px] items-center justify-center rounded border bg-slate-900 px-0.5 font-mono text-[8px] text-slate-300 ${ringCls}`}
+                                  title={
+                                    act.kind === "enemy_target"
+                                      ? `切集火→敌${act.enemy_index + 1}`
+                                      : act.kind === "order_change"
+                                        ? "换人"
+                                        : `S${act.skill_index + 1}`
+                                  }
+                                >
+                                  {act.kind === "enemy_target"
+                                    ? `敌${act.enemy_index + 1}`
+                                    : act.kind === "order_change"
+                                      ? "换"
+                                      : `S${act.skill_index + 1}`}
+                                </span>
+                              );
+                            })}
+                            {turn.actions.length > 7 && (
                               <span className="ml-0.5 font-mono text-[9px] text-slate-400">
-                                +{turn.actions.length - 5}
+                                +{turn.actions.length - 7}
                               </span>
                             )}
                             {turn.actions.length === 0 && (
@@ -832,9 +1074,12 @@ export function DashboardPage({
                           </div>
                         </div>
 
-                        {/* Visual 3-Card Row with Servant Mini-Avatars + B/A/Q/NP Emblems */}
+                        {/* Visual 3-Card Row with Servant Mini-Avatars + Live Card Selection Highlights */}
                         <div className="mt-2 grid grid-cols-3 gap-1.5">
                           {turn.cards.slots.map((slot, idx) => {
+                            const cNo = idx + 1;
+                            const cardDone = isDoneTurn || (turnInCards && curCardIdx > cNo);
+                            const cardNow = turnInCards && curCardIdx === cNo;
                             const member =
                               activePlan.team.find(
                                 (m) =>
@@ -844,14 +1089,18 @@ export function DashboardPage({
                             return (
                               <div
                                 key={idx}
-                                className={`relative flex items-center gap-1 rounded-lg border px-1.5 py-1 ${
-                                  slot.kind === "np"
-                                    ? "border-amber-400/50 bg-amber-500/15"
-                                    : slot.preferred_color === "B"
-                                      ? "border-rose-500/35 bg-rose-500/12"
-                                      : slot.preferred_color === "A"
-                                        ? "border-blue-500/35 bg-blue-500/12"
-                                        : "border-emerald-500/35 bg-emerald-500/12"
+                                className={`relative flex items-center gap-1 rounded-lg border px-1.5 py-1 transition ${
+                                  cardNow
+                                    ? "border-amber-300 bg-amber-500/25 ring-1 ring-amber-400/70"
+                                    : cardDone
+                                      ? "border-emerald-400/60 bg-emerald-500/15"
+                                      : slot.kind === "np"
+                                        ? "border-amber-400/50 bg-amber-500/15"
+                                        : slot.preferred_color === "B"
+                                          ? "border-rose-500/35 bg-rose-500/12"
+                                          : slot.preferred_color === "A"
+                                            ? "border-blue-500/35 bg-blue-500/12"
+                                            : "border-emerald-500/35 bg-emerald-500/12"
                                 }`}
                                 title={`${member?.name_cn || member?.name || ""} ${
                                   slot.kind === "np" ? "宝具" : slot.preferred_color
@@ -873,11 +1122,13 @@ export function DashboardPage({
                                   isNp={slot.kind === "np"}
                                   size="xs"
                                 />
-                                {slot.kind === "command" && slot.required && (
+                                {cardDone ? (
+                                  <Check className="ml-auto h-3 w-3 text-emerald-300" />
+                                ) : slot.kind === "command" && slot.required ? (
                                   <span className="ml-auto rounded bg-amber-400/25 px-1 text-[8px] font-bold text-amber-200">
                                     必
                                   </span>
-                                )}
+                                ) : null}
                                 {slot.prefer_crit && (
                                   <span className="text-[9px] text-amber-300">★</span>
                                 )}
@@ -1197,9 +1448,30 @@ export function DashboardPage({
 
           {/* Compact Event Stream */}
           <section className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-3.5">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-              <Terminal className="h-3.5 w-3.5 text-sky-400" /> 实时日志
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                <Terminal className="h-3.5 w-3.5 text-sky-400" /> 实时日志
+              </div>
+              <button
+                type="button"
+                disabled={exportingLogs}
+                onClick={() => void handleExportDebugLogs()}
+                title="导出详细调试日志（包含画面映射参数、剧本筛选配置与逐条识别打分）"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/80 px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:border-sky-500/50 hover:bg-sky-500/15 hover:text-sky-200 disabled:opacity-50"
+              >
+                {exportingLogs ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Download className="h-3 w-3 text-sky-400" />
+                )}
+                导出日志
+              </button>
             </div>
+            {exportLogHint && (
+              <div className="mt-1.5 truncate rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-200" title={exportLogHint}>
+                {exportLogHint}
+              </div>
+            )}
             <div className="mt-2 h-32 space-y-1 overflow-y-auto rounded-xl bg-slate-950/80 p-2.5 font-mono text-[10px] text-slate-400">
               {logs.length === 0 ? (
                 <div>等待状态推送...</div>

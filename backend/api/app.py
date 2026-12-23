@@ -92,6 +92,10 @@ class ChaldeaDismissShareRequest(BaseModel):
     capture_id: str | None = None
 
 
+class ExportDebugLogRequest(BaseModel):
+    plan_id: str | None = None
+
+
 def create_app(
     base_settings: AppSettings | None = None,
     *,
@@ -319,6 +323,18 @@ def create_app(
         saved.last_device_serial = req.serial.strip()
         saved.server = target_server
         ctx.settings_store.save(saved)
+        ctx.debug_logs.record(
+            "INFO",
+            "api.device",
+            f"已连接设备 ({target_server}, {stats.capture_backend}, {stats.width}x{stats.height})",
+            detail={
+                "model": stats.model,
+                "server": target_server,
+                "capture_backend": stats.capture_backend,
+                "width": stats.width,
+                "height": stats.height,
+            },
+        )
         return {**asdict(stats), "adb_path": driver.adb.adb_path}
 
     @app.post("/api/devices/disconnect")
@@ -421,6 +437,34 @@ def create_app(
     @app.post("/api/engine/stop")
     async def stop_engine() -> dict[str, Any]:
         return ctx.stop_battle().to_dict()
+
+    @app.get("/api/logs/summary")
+    async def get_logs_summary() -> dict[str, Any]:
+        return {"entry_count": ctx.debug_logs.count()}
+
+    @app.post("/api/logs/export")
+    async def export_debug_logs_post(
+        req: ExportDebugLogRequest | None = None,
+    ) -> dict[str, Any]:
+        plan_id = req.plan_id if req is not None else None
+        filename, saved_path, content, entry_count = ctx.export_debug_log(plan_id)
+        return {
+            "filename": filename,
+            "saved_rel_path": f"data/logs/{filename}" if saved_path is not None else None,
+            "entry_count": entry_count,
+            "content": content,
+        }
+
+    @app.get("/api/logs/export")
+    async def export_debug_logs_download(plan_id: str | None = None) -> Response:
+        filename, _, content, _ = ctx.export_debug_log(plan_id)
+        return Response(
+            content=content.encode("utf-8"),
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
 
     @app.websocket("/ws/monitor")
     async def monitor_ws(ws: WebSocket) -> None:

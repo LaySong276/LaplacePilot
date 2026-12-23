@@ -110,3 +110,49 @@ def test_cache_alias_and_monitor_websocket(tmp_path: Path) -> None:
         assert welcome["type"] == "status"
         ws.send_text("ping")
         assert ws.receive_json() == {"type": "pong"}
+
+
+def test_debug_log_export_endpoints(tmp_path: Path) -> None:
+    app = create_app(AppSettings(data_dir=tmp_path))
+    share = decode_laplace_share(SAMPLE_SHARE_URL)
+    plan = LaplaceCompiler().compile(share, server="CN")
+    saved = app.state.ctx.plan_store.save(plan)
+    assert saved.plan_id is not None
+
+    # Emit both normal runner log and verbose debug-only trace
+    app.state.ctx._handle_runner_event(
+        {
+            "type": "log",
+            "message": "助战第 1 页未命中（#1 礼装不匹配）",
+        }
+    )
+    app.state.ctx._handle_runner_event(
+        {
+            "type": "debug",
+            "source": "engine.assist",
+            "message": "助战扫描第 1 页: 未命中",
+            "detail": {"candidates": [{"y": 660, "reject_code": "grand_ce_mismatch"}]},
+        }
+    )
+
+    client = TestClient(app)
+
+    summary = client.get("/api/logs/summary")
+    assert summary.status_code == 200
+    assert summary.json()["entry_count"] >= 2
+
+    post_resp = client.post("/api/logs/export", json={"plan_id": saved.plan_id})
+    assert post_resp.status_code == 200
+    body = post_resp.json()
+    assert body["filename"].startswith("LaplacePilot-debug-")
+    assert body["filename"].endswith(".log")
+    assert body["saved_rel_path"] == f"data/logs/{body['filename']}"
+    assert (tmp_path / "logs" / body["filename"]).is_file()
+    assert "grand_ce_mismatch" in body["content"]
+    assert "当前剧本与助战/校验配置" in body["content"]
+
+    dl_resp = client.get(f"/api/logs/export?plan_id={saved.plan_id}")
+    assert dl_resp.status_code == 200
+    assert "attachment;" in dl_resp.headers.get("content-disposition", "")
+    assert "grand_ce_mismatch" in dl_resp.text
+

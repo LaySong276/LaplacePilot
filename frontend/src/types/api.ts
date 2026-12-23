@@ -288,6 +288,10 @@ export interface EngineStatus {
   current_turn: number;
   current_action_index?: number;
   current_turn_actions?: number;
+  current_action_label?: string | null;
+  current_card_index?: number;
+  current_card_label?: string | null;
+  current_turn_cards?: string[];
   avg_run_sec: number;
   stuck_restarts: number;
   last_message: string;
@@ -370,6 +374,13 @@ export interface ChaldeaBrowserStatus {
   ip_region: ChaldeaIpRegion | null;
   pending_share: CapturedChaldeaShare | null;
   sites: ChaldeaSiteOption[];
+}
+
+export interface DebugLogExportResponse {
+  filename: string;
+  saved_rel_path: string | null;
+  entry_count: number;
+  content: string;
 }
 
 

@@ -95,7 +95,7 @@ rois:
   team_modal_close: { rect: [740, 820, 1180, 965], anchor: center }
   team_mystic_code: { rect: [15, 940, 155, 1075], anchor: left }
   top_left_close:   { rect: [0, 0, 180, 160], anchor: left }
-  modal_close_x:    { rect: [1480, 20, 1760, 180], anchor: center }
+  modal_close_x:    { rect: [1460, 20, 1780, 220], anchor: center }
   tips_loading:     { rect: [820, 240, 1100, 350], anchor: center }
   connecting:       { rect: [1370, 1000, 1540, 1075], anchor: connecting }
   reconnect:        { rect: [1170, 795, 1350, 895], anchor: center }

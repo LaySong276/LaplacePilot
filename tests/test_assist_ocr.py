@@ -275,3 +275,80 @@ def test_grand_assist_three_ce_order_independent_and_independent_toggles(tmp_pat
     assert hit3 is not None and hit3.is_grand is True
 
 
+def test_detect_grand_row_with_cropped_face_offset_and_bond_ce_left_icon_overlay(
+    tmp_path: Path,
+) -> None:
+    """Regression test for CN Grand Servant Assist rows (e.g. Enkidu with +100% event bonus):
+    1) Cropped central face `[0.22..0.78]` starts ~58-62px below '概念礼装' (`gnlz_y`);
+       `detect_grand_row` must still locate `grand_gnlz.png` even when '+100%' hides the bottom badge.
+    2) Grand Bond CE left ~22% is covered by the orange NP50% sword icon; Grand CE template crop
+       `[0.22..0.78]` must remain immune to that overlay.
+    3) `last_scan_report` records detailed candidate diagnostics and concise rejection reasons.
+    """
+    import cv2
+
+    from backend.config import PROJECT_ROOT
+    from backend.core.vision.matcher import load_image
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("CN")
+    mapper.update_screen_size(1920, 1080)
+    matcher = AssistMatcher(mapper, cache)
+
+    gnlz = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "cn" / "grand_gnlz.png")
+    assert gnlz is not None
+    gh, gw = gnlz.shape[:2]
+
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    gnlz_y = 601
+    frame[gnlz_y : gnlz_y + gh, 321 : 321 + gw] = gnlz
+
+    # Real cropped `[0.22..0.78]` face rect sits +59px below gnlz_y (y1=660) with NO bottom badge
+    cropped_face_rect = (106, gnlz_y + 59, 254, gnlz_y + 188)
+    is_grand, found_y = matcher.detect_grand_row(frame, cropped_face_rect)
+    assert is_grand is True
+    assert found_y == gnlz_y
+
+    # Create a synthetic Bond CE and stamp a bright orange block over its left 22% (NP50% icon)
+    rng = np.random.default_rng(777)
+    bond_ce = rng.integers(40, 220, size=(68, 150, 3), dtype=np.uint8)
+    p = cache.asset_file_path("equip", 9301234, "equip_face", "equip_9301234")
+    cv2.imwrite(str(p), bond_ce)
+    cache.upsert_asset("equip", 9301234, "equip_face", "equip_9301234", "https://local/b", p)
+
+    # Paste full CE strip scaled by 1.56 into Slot 1 (y = gnlz_y + 109) and occlude left 22%
+    ce_rz = cv2.resize(bond_ce, (round(150 * 1.56), round(68 * 1.56)))
+    ch, cw = ce_rz.shape[:2]
+    slot_y = gnlz_y + 94
+    frame[slot_y : slot_y + ch, 322 : 322 + cw] = ce_rz
+    frame[slot_y + 8 : slot_y + ch - 8, 322 : 322 + round(cw * 0.21)] = (0, 140, 255)
+
+    filt = AssistFilter(
+        mode="ce_only",
+        require_grand=True,
+        require_full_ce=False,
+        check_ce=False,
+        bond_ce_id=9301234,
+        check_bond_ce=True,
+    )
+    hit = matcher.find_match(frame, filt)
+    assert hit is not None and hit.is_grand is True
+    assert matcher.last_scan_report is not None
+    assert matcher.last_scan_report.matched is True
+
+    # Now require a different CE -> must record detailed rejection in `last_scan_report`
+    other_ce = rng.integers(40, 220, size=(68, 150, 3), dtype=np.uint8)
+    p2 = cache.asset_file_path("equip", 9309998, "equip_face", "equip_9309998")
+    cv2.imwrite(str(p2), other_ce)
+    cache.upsert_asset("equip", 9309998, "equip_face", "equip_9309998", "https://local/o", p2)
+
+    miss = matcher.find_match(frame, filt.model_copy(update={"bond_ce_id": 9309998}))
+    assert miss is None
+    assert matcher.last_scan_report is not None
+    assert matcher.last_scan_report.matched is False
+    assert len(matcher.last_scan_report.candidates) == 1
+    assert matcher.last_scan_report.candidates[0].reject_code == "grand_ce_mismatch"
+    assert matcher.last_scan_report.concise_reject_summary() is not None
+
+
+

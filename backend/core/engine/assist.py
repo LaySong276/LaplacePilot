@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -77,6 +78,98 @@ class AssistMatch:
     is_grand: bool = False
 
 
+@dataclass(slots=True)
+class AssistCandidateTrace:
+    """Detailed per-row evaluation record captured during an Assist List scan."""
+
+    row_index: int
+    y: int
+    face_score: float | None = None
+    is_grand: bool = False
+    gnlz_y: int | None = None
+    grand_detail: dict[str, Any] = field(default_factory=dict)
+    ocr_text: str | None = None
+    ocr_conf: float | None = None
+    ocr_ok: bool | None = None
+    friend_ok: bool | None = None
+    friend_score: float | None = None
+    ce_ok: bool | None = None
+    ce_detail: list[dict[str, Any]] = field(default_factory=list)
+    bond_np50_ok: bool | None = None
+    bond_np50_score: float | None = None
+    np_ok: bool | None = None
+    detected_np_lv: int | None = None
+    np_scores: dict[int, float] = field(default_factory=dict)
+    skills_ok: bool | None = None
+    skill_scores: dict[str, float | None] = field(default_factory=dict)
+    accepted: bool = False
+    reject_code: str | None = None
+    reject_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class AssistScanReport:
+    """Structured summary of a single `AssistMatcher.find_match` frame evaluation."""
+
+    mode: str
+    server: str
+    frame_size: tuple[int, int]
+    scale: float
+    svt_id: int | None = None
+    svt_name: str | None = None
+    expected_names: list[str] = field(default_factory=list)
+    active_tab: str | None = None
+    svt_template_count: int = 0
+    ce_template_counts: dict[str, int] = field(default_factory=dict)
+    best_raw_face_score: float | None = None
+    grand_headers_found: int = 0
+    matched: bool = False
+    candidates: list[AssistCandidateTrace] = field(default_factory=list)
+    note: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "server": self.server,
+            "frame_size": list(self.frame_size),
+            "scale": round(self.scale, 4),
+            "svt_id": self.svt_id,
+            "svt_name": self.svt_name,
+            "expected_names": self.expected_names,
+            "active_tab": self.active_tab,
+            "svt_template_count": self.svt_template_count,
+            "ce_template_counts": self.ce_template_counts,
+            "best_raw_face_score": (
+                round(self.best_raw_face_score, 3)
+                if self.best_raw_face_score is not None
+                else None
+            ),
+            "grand_headers_found": self.grand_headers_found,
+            "matched": self.matched,
+            "note": self.note,
+            "candidates": [c.to_dict() for c in self.candidates],
+        }
+
+    def concise_reject_summary(self) -> str | None:
+        """Short Chinese summary of rejected candidates suitable for live UI logs."""
+        rejected = [c for c in self.candidates if not c.accepted and c.reject_reason]
+        if not rejected:
+            if self.note:
+                return self.note
+            if self.mode in ("servant_ce", "servant_only") and self.svt_template_count == 0:
+                return "缺少目标从者头像模板缓存"
+            return None
+        parts: list[str] = []
+        for idx, c in enumerate(rejected[:3], 1):
+            parts.append(f"#{idx} {c.reject_reason}")
+        if len(rejected) > 3:
+            parts.append(f"等 {len(rejected)} 项")
+        return "；".join(parts)
+
+
 class AssistMatcher:
     """Finds a matching support row on the Assist List screen per `AssistFilter`."""
 
@@ -85,7 +178,7 @@ class AssistMatcher:
     # Left column containing servant faces & CE thumbnails (prevents spurious full-row hits)
     FACE_COL_RECT = (60, 235, 340, 1050)
     # Column immediately right of face containing Grand Servant '概念礼装' header & 3 CE slots
-    GRAND_HEADER_COL_RECT = (310, 230, 495, 1020)
+    GRAND_HEADER_COL_RECT = (295, 230, 505, 1020)
 
     def __init__(
         self,
@@ -99,6 +192,7 @@ class AssistMatcher:
         base_ui = ui_assets_dir or (PROJECT_ROOT / "backend" / "assets" / "ui")
         self.ui_dir = base_ui / mapper.server.lower()
         self.shared_dir = base_ui / "shared"
+        self.last_scan_report: AssistScanReport | None = None
 
     @staticmethod
     def resolve_class_tab(class_name: str | None) -> str | None:
@@ -145,32 +239,37 @@ class AssistMatcher:
 
         return best_tab if best_ratio >= 0.08 else None
 
-    def detect_grand_row(self, frame: np.ndarray, face_abs_rect: Rect) -> tuple[bool, int | None]:
-        """Detect whether the Assist row at `face_abs_rect` is a Grand Servant row.
+    def _detect_grand_row_detail(
+        self, frame: np.ndarray, face_abs_rect: Rect
+    ) -> tuple[bool, int | None, dict[str, Any]]:
+        """Detect whether the Assist row at `face_abs_rect` is a Grand Servant row with diagnostics.
 
-        Returns `(is_grand, header_y_abs)` where `header_y_abs` is the top Y of the Grand 3-CE
-        '概念礼装' label (used to locate Top / Bond / Reward CE slots accurately).
+        Note: `face_abs_rect` comes from the central `[0.22..0.78]` cropped face template, so
+        `face_abs_rect[1]` sits ~52-62px below the top edge of the portrait & '概念礼装' header.
+        Searching `gy1 = face_abs_rect[1] - 110*scale` keeps generous top margin while staying
+        well below the previous row's header (row pitch is ~300px).
         """
         scale = self.mapper.metrics.scale
         dx = self.mapper.metrics.dx
         h, w = frame.shape[:2]
+        detail: dict[str, Any] = {}
 
         # Primary cue: static '概念礼装' header immediately right of a Grand portrait
         gnlz_tpl = load_image(self.ui_dir / "grand_gnlz.png")
         if gnlz_tpl is not None:
-            gx1 = max(0, round(310 * scale + dx))
-            gx2 = min(w, round(495 * scale + dx))
-            gy1 = max(0, face_abs_rect[1] - round(55 * scale))
+            gx1 = max(0, round(295 * scale + dx))
+            gx2 = min(w, round(505 * scale + dx))
+            gy1 = max(0, face_abs_rect[1] - round(110 * scale))
             gy2 = min(h, face_abs_rect[1] + round(70 * scale))
+            detail["gnlz_roi"] = [gx1, gy1, gx2, gy2]
             if gx2 > gx1 + 4 and gy2 > gy1 + 4:
-                hit = match_template(
-                    crop_roi(frame, (gx1, gy1, gx2, gy2)),
-                    gnlz_tpl,
-                    threshold=0.66,
-                    scale=scale,
-                )
-                if hit is not None:
-                    return True, gy1 + hit[1][1]
+                roi = crop_roi(frame, (gx1, gy1, gx2, gy2))
+                raw_hit = match_template(roi, gnlz_tpl, threshold=0.0, scale=scale)
+                if raw_hit is not None:
+                    detail["gnlz_score"] = round(raw_hit[0], 3)
+                    detail["gnlz_hit_y"] = gy1 + raw_hit[1][1]
+                    if raw_hit[0] >= 0.66:
+                        return True, gy1 + raw_hit[1][1], detail
 
         # Secondary cue: 'Grand Servant' cyan bar below the portrait (grayscale-matched for animation resilience)
         badge_tpl = load_image(self.shared_dir / "grand_servant_badge.png", gray=True)
@@ -180,17 +279,26 @@ class AssistMatcher:
             by1 = max(0, face_abs_rect[3] - round(35 * scale))
             by2 = min(h, face_abs_rect[3] + round(115 * scale))
             if bx2 > bx1 + 4 and by2 > by1 + 4:
-                hit = match_template(
-                    crop_roi(frame, (bx1, by1, bx2, by2)),
-                    badge_tpl,
-                    threshold=0.68,
-                    scale=scale,
-                    gray=True,
-                )
-                if hit is not None:
-                    return True, max(0, face_abs_rect[1] - round(12 * scale))
+                roi = crop_roi(frame, (bx1, by1, bx2, by2))
+                raw_hit = match_template(roi, badge_tpl, threshold=0.0, scale=scale, gray=True)
+                if raw_hit is not None:
+                    detail["badge_score"] = round(raw_hit[0], 3)
+                    if raw_hit[0] >= 0.68:
+                        badge_abs_y = by1 + raw_hit[1][1]
+                        # Badge sits ~235px below '概念礼装' top edge (fallback: ~58px above cropped face_y1)
+                        est_gnlz_y = max(0, badge_abs_y - round(235 * scale))
+                        return True, est_gnlz_y, detail
 
-        return False, None
+        return False, None, detail
+
+    def detect_grand_row(self, frame: np.ndarray, face_abs_rect: Rect) -> tuple[bool, int | None]:
+        """Detect whether the Assist row at `face_abs_rect` is a Grand Servant row.
+
+        Returns `(is_grand, header_y_abs)` where `header_y_abs` is the top Y of the Grand 3-CE
+        '概念礼装' label (used to locate Top / Bond / Reward CE slots accurately).
+        """
+        is_grand, gnlz_y, _ = self._detect_grand_row_detail(frame, face_abs_rect)
+        return is_grand, gnlz_y
 
     def _find_grand_headers(self, frame: np.ndarray) -> list[tuple[float, Rect]]:
         """Locate all visible Grand Servant '概念礼装' headers sorted top-to-bottom."""
@@ -212,32 +320,67 @@ class AssistMatcher:
 
     def find_match(self, frame: np.ndarray, filt: AssistFilter) -> AssistMatch | None:
         scale = self.mapper.metrics.scale
+        fh, fw = frame.shape[:2]
+        report = AssistScanReport(
+            mode=filt.mode,
+            server=self.mapper.server,
+            frame_size=(fw, fh),
+            scale=scale,
+            svt_id=filt.svt_id,
+            svt_name=filt.svt_name,
+            active_tab=self.detect_active_class_tab(frame),
+        )
+        self.last_scan_report = report
 
         # Mode 1: "any" -> click first support row (or first matching Grand row if require_grand)
         if filt.mode == "any":
             if filt.require_grand:
-                for score, hdr_rect in self._find_grand_headers(frame):
+                headers = self._find_grand_headers(frame)
+                report.grand_headers_found = len(headers)
+                for row_idx, (score, hdr_rect) in enumerate(headers, 1):
                     gnlz_y = hdr_rect[1]
                     row_y1 = max(0, gnlz_y - round(20 * scale))
-                    row_y2 = min(frame.shape[0], gnlz_y + round(265 * scale))
-                    if filt.only_friend and not self._check_friend_row(frame, row_y1, row_y2):
-                        continue
-                    if (
-                        filt.require_grand
-                        and filt.require_bond_np50
-                        and not self._check_grand_bond_np50(frame, gnlz_y)
-                    ):
-                        continue
+                    row_y2 = min(fh, gnlz_y + round(265 * scale))
+                    trace = AssistCandidateTrace(
+                        row_index=row_idx,
+                        y=gnlz_y,
+                        is_grand=True,
+                        gnlz_y=gnlz_y,
+                        grand_detail={"gnlz_score": round(score, 3)},
+                    )
+                    report.candidates.append(trace)
+
+                    if filt.only_friend:
+                        fr_ok, fr_sc = self._check_friend_row_detail(frame, row_y1, row_y2)
+                        trace.friend_ok = fr_ok
+                        trace.friend_score = fr_sc
+                        if not fr_ok:
+                            trace.reject_code = "not_friend"
+                            trace.reject_reason = "非好友"
+                            continue
+                    if filt.require_grand and filt.require_bond_np50:
+                        np50_ok, np50_sc = self._check_grand_bond_np50_detail(frame, gnlz_y)
+                        trace.bond_np50_ok = np50_ok
+                        trace.bond_np50_score = np50_sc
+                        if not np50_ok:
+                            trace.reject_code = "no_bond_np50"
+                            trace.reject_reason = "无羁绊NP50%"
+                            continue
+                    trace.accepted = True
+                    report.matched = True
                     cx = round(650 * scale + self.mapper.metrics.dx)
-                    cy = min(frame.shape[0] - 10, gnlz_y + round(120 * scale))
+                    cy = min(fh - 10, gnlz_y + round(120 * scale))
                     return AssistMatch(
                         click_pos=(cx, cy),
                         score=score,
                         boxes=[DetectionBox("Assist Grand(Any)", hdr_rect, score, category="assist")],
                         is_grand=True,
                     )
+                if not headers:
+                    report.note = "当前页未检测到冠位助战"
                 return None
 
+            report.matched = True
             pos = self.mapper.map_point((650, 360), "assistHead")
             return AssistMatch(
                 click_pos=pos,
@@ -260,17 +403,37 @@ class AssistMatcher:
             grand_req_ces = self._resolve_grand_required_ces(filt)
             if not filt.require_grand and filt.check_ce and filt.ce_id is not None and len(grand_req_ces) <= 1:
                 ce_tpls = self._load_ce_templates(filt.ce_id)
+                report.ce_template_counts[str(filt.ce_id)] = len(ce_tpls)
                 ce_scale = scale * (242.0 / 150.0)
                 for tpl in ce_tpls:
                     hits = match_template_all(list_roi, tpl, threshold=0.70, scale=ce_scale, max_hits=6)
-                    for score, local_rect in hits:
+                    for row_idx, (score, local_rect) in enumerate(hits, 1):
                         abs_rect = self._offset(list_rect, local_rect)
-                        if filt.require_full_ce and not self._check_mlb_star(frame, abs_rect):
-                            continue
+                        trace = AssistCandidateTrace(row_index=row_idx, y=abs_rect[1], is_grand=False)
+                        report.candidates.append(trace)
+                        if filt.require_full_ce:
+                            mlb_ok, mlb_sc = self._check_mlb_star_detail(frame, abs_rect)
+                            trace.ce_detail.append(
+                                {"ce_id": filt.ce_id, "score": round(score, 3), "mlb_ok": mlb_ok, "mlb_score": mlb_sc}
+                            )
+                            if not mlb_ok:
+                                trace.ce_ok = False
+                                trace.reject_code = "ce_not_mlb"
+                                trace.reject_reason = "礼装未满破"
+                                continue
                         row_y1 = max(0, abs_rect[1] - round(150 * scale))
-                        row_y2 = min(frame.shape[0], abs_rect[3] + round(40 * scale))
-                        if filt.only_friend and not self._check_friend_row(frame, row_y1, row_y2):
-                            continue
+                        row_y2 = min(fh, abs_rect[3] + round(40 * scale))
+                        if filt.only_friend:
+                            fr_ok, fr_sc = self._check_friend_row_detail(frame, row_y1, row_y2)
+                            trace.friend_ok = fr_ok
+                            trace.friend_score = fr_sc
+                            if not fr_ok:
+                                trace.reject_code = "not_friend"
+                                trace.reject_reason = "非好友"
+                                continue
+                        trace.ce_ok = True
+                        trace.accepted = True
+                        report.matched = True
                         cx = (abs_rect[0] + abs_rect[2]) // 2
                         cy = (abs_rect[1] + abs_rect[3]) // 2
                         return AssistMatch(
@@ -281,21 +444,47 @@ class AssistMatcher:
 
             # Search Grand Servant rows across all 3 CE slots (order-independent!)
             if grand_req_ces:
-                for _, hdr_rect in self._find_grand_headers(frame):
+                headers = self._find_grand_headers(frame)
+                report.grand_headers_found = len(headers)
+                for row_idx, (h_score, hdr_rect) in enumerate(headers, 1):
                     gnlz_y = hdr_rect[1]
                     row_y1 = max(0, gnlz_y - round(20 * scale))
-                    row_y2 = min(frame.shape[0], gnlz_y + round(265 * scale))
-                    if filt.only_friend and not self._check_friend_row(frame, row_y1, row_y2):
-                        continue
-                    if (
-                        filt.require_grand
-                        and filt.require_bond_np50
-                        and not self._check_grand_bond_np50(frame, gnlz_y)
-                    ):
-                        continue
-                    ce_hit = self._match_grand_ces_any_slot(frame, gnlz_y, grand_req_ces)
+                    row_y2 = min(fh, gnlz_y + round(265 * scale))
+                    trace = AssistCandidateTrace(
+                        row_index=row_idx,
+                        y=gnlz_y,
+                        is_grand=True,
+                        gnlz_y=gnlz_y,
+                        grand_detail={"gnlz_score": round(h_score, 3)},
+                    )
+                    report.candidates.append(trace)
+                    if filt.only_friend:
+                        fr_ok, fr_sc = self._check_friend_row_detail(frame, row_y1, row_y2)
+                        trace.friend_ok = fr_ok
+                        trace.friend_score = fr_sc
+                        if not fr_ok:
+                            trace.reject_code = "not_friend"
+                            trace.reject_reason = "非好友"
+                            continue
+                    if filt.require_grand and filt.require_bond_np50:
+                        np50_ok, np50_sc = self._check_grand_bond_np50_detail(frame, gnlz_y)
+                        trace.bond_np50_ok = np50_ok
+                        trace.bond_np50_score = np50_sc
+                        if not np50_ok:
+                            trace.reject_code = "no_bond_np50"
+                            trace.reject_reason = "无羁绊NP50%"
+                            continue
+                    ce_hit, ce_details, ce_reason = self._match_grand_ces_any_slot_detail(
+                        frame, gnlz_y, grand_req_ces
+                    )
+                    trace.ce_detail = ce_details
+                    trace.ce_ok = ce_hit is not None
                     if ce_hit is None:
+                        trace.reject_code = "grand_ce_mismatch"
+                        trace.reject_reason = ce_reason or "冠位礼装不匹配"
                         continue
+                    trace.accepted = True
+                    report.matched = True
                     ce_score, ce_rect = ce_hit
                     cx = (ce_rect[0] + ce_rect[2]) // 2
                     cy = (ce_rect[1] + ce_rect[3]) // 2
@@ -307,31 +496,53 @@ class AssistMatcher:
                     )
             return None
 
-        # Mode 3 & 4: "servant_only" / "servant_ce" (Atlas face 128x128 -> ~230..242px on 1080p)
+        # Mode 3 & 4: "servant_only" / "servant_ce" (Atlas face 128x128 -> ~222..242px on 1080p)
         if filt.svt_id is None:
+            report.note = "剧本未指定助战从者 ID"
             return None
 
         svt_tpls = self._load_servant_face_templates(filt.svt_id)
+        report.svt_template_count = len(svt_tpls)
         expected_names = self._resolve_expected_servant_names(filt.svt_id, filt.svt_name)
+        report.expected_names = expected_names
         ce_tpls = (
             self._load_ce_templates(filt.ce_id)
             if (filt.mode == "servant_ce" and filt.check_ce and filt.ce_id is not None)
             else []
         )
+        if filt.ce_id is not None and filt.mode == "servant_ce" and filt.check_ce:
+            report.ce_template_counts[str(filt.ce_id)] = len(ce_tpls)
         grand_req_ces = (
             self._resolve_grand_required_ces(filt)
             if filt.mode == "servant_ce"
             else self._resolve_grand_extra_only_ces(filt)
         )
-        face_scales = (scale * (230.0 / 128.0), scale * (242.0 / 128.0))
+        for cid, _ in grand_req_ces:
+            if str(cid) not in report.ce_template_counts:
+                report.ce_template_counts[str(cid)] = len(self._load_grand_ce_templates(cid))
+
+        face_scales = (
+            scale * (222.0 / 128.0),
+            scale * (230.0 / 128.0),
+            scale * (242.0 / 128.0),
+        )
 
         # Stage 1: Image template pre-screening across all cached ascension faces
         raw_hits: list[tuple[float, Rect]] = []
+        best_raw_face: float | None = None
         for tpl in svt_tpls:
             for f_sc in face_scales:
-                raw_hits.extend(
-                    match_template_all(list_roi, tpl, threshold=0.70, scale=f_sc, max_hits=6)
-                )
+                hits = match_template_all(list_roi, tpl, threshold=0.70, scale=f_sc, max_hits=6)
+                if hits:
+                    raw_hits.extend(hits)
+                    top_sc = hits[0][0]
+                    if best_raw_face is None or top_sc > best_raw_face:
+                        best_raw_face = top_sc
+                else:
+                    probe = match_template(list_roi, tpl, threshold=0.0, scale=f_sc)
+                    if probe is not None and (best_raw_face is None or probe[0] > best_raw_face):
+                        best_raw_face = probe[0]
+        report.best_raw_face_score = best_raw_face
         raw_hits.sort(key=lambda item: item[0], reverse=True)
 
         # Deduplicate overlapping hits on the same Assist row (keep best score per row)
@@ -343,24 +554,68 @@ class AssistMatcher:
                 continue
             dedup_hits.append((score, local_rect))
 
-        for score, local_rect in dedup_hits:
+        if not dedup_hits:
+            if not svt_tpls:
+                report.note = f"缺少从者 {filt.svt_id} 头像模板"
+            else:
+                report.note = (
+                    f"当前页未匹配到目标头像（最高相似度 {(best_raw_face or 0.0):.2f} < 0.70）"
+                )
+            logger.debug(
+                "Assist scan: 0 face hits for svt=%s (tpls=%d, best_raw=%.3f, tab=%s)",
+                filt.svt_id,
+                len(svt_tpls),
+                best_raw_face or 0.0,
+                report.active_tab,
+            )
+            return None
+
+        for row_idx, (score, local_rect) in enumerate(dedup_hits, 1):
             abs_rect = self._offset(list_rect, local_rect)
-            is_grand, gnlz_y = self.detect_grand_row(frame, abs_rect)
+            is_grand, gnlz_y, grand_detail = self._detect_grand_row_detail(frame, abs_rect)
+            trace = AssistCandidateTrace(
+                row_index=row_idx,
+                y=abs_rect[1],
+                face_score=round(score, 3),
+                is_grand=is_grand,
+                gnlz_y=gnlz_y,
+                grand_detail=grand_detail,
+            )
+            report.candidates.append(trace)
+
             if filt.require_grand and not is_grand:
+                trace.reject_code = "not_grand"
+                trace.reject_reason = "非冠位助战"
                 logger.info(
-                    "Assist candidate at y=%d rejected (require_grand=True, row is normal)",
+                    "Assist candidate at y=%d rejected (require_grand=True, row is normal, detail=%s)",
                     abs_rect[1],
+                    grand_detail,
                 )
                 continue
 
-            row_y1 = max(0, (gnlz_y - round(20 * scale)) if gnlz_y is not None else (abs_rect[1] - round(35 * scale)))
-            row_y2 = min(frame.shape[0], (gnlz_y + round(265 * scale)) if gnlz_y is not None else (abs_rect[3] + round(150 * scale)))
+            row_y1 = max(
+                0,
+                (gnlz_y - round(20 * scale))
+                if gnlz_y is not None
+                else (abs_rect[1] - round(70 * scale)),
+            )
+            row_y2 = min(
+                fh,
+                (gnlz_y + round(265 * scale))
+                if gnlz_y is not None
+                else (abs_rect[3] + round(150 * scale)),
+            )
 
             # Stage 2: Offline local OCR servant-name verification (rejects look-alike servants)
             ocr_ok, ocr_text, ocr_conf = self._verify_servant_name_ocr(
                 frame, abs_rect, expected_names, score, is_grand=is_grand
             )
+            trace.ocr_ok = ocr_ok
+            trace.ocr_text = ocr_text
+            trace.ocr_conf = ocr_conf
             if not ocr_ok:
+                trace.reject_code = "ocr_mismatch"
+                trace.reject_reason = f"名称不符(OCR「{ocr_text or '?'}」)"
                 logger.info(
                     "Assist OCR rejected candidate at y=%d (grand=%s, face=%.3f, ocr=%r conf=%.2f, expected=%s)",
                     abs_rect[1],
@@ -372,37 +627,128 @@ class AssistMatcher:
                 )
                 continue
 
-            if filt.only_friend and not self._check_friend_row(frame, row_y1, row_y2):
-                continue
+            if filt.only_friend:
+                fr_ok, fr_sc = self._check_friend_row_detail(frame, row_y1, row_y2)
+                trace.friend_ok = fr_ok
+                trace.friend_score = fr_sc
+                if not fr_ok:
+                    trace.reject_code = "not_friend"
+                    trace.reject_reason = "非好友"
+                    logger.info(
+                        "Assist candidate at y=%d rejected (only_friend=True, friend_score=%.3f)",
+                        abs_rect[1],
+                        fr_sc or 0.0,
+                    )
+                    continue
 
             if is_grand and gnlz_y is not None:
-                if grand_req_ces and self._match_grand_ces_any_slot(frame, gnlz_y, grand_req_ces) is None:
-                    continue
-                if (
-                    filt.require_grand
-                    and filt.require_bond_np50
-                    and not self._check_grand_bond_np50(frame, gnlz_y)
-                ):
-                    continue
+                if grand_req_ces:
+                    ce_hit, ce_details, ce_reason = self._match_grand_ces_any_slot_detail(
+                        frame, gnlz_y, grand_req_ces
+                    )
+                    trace.ce_detail = ce_details
+                    trace.ce_ok = ce_hit is not None
+                    if ce_hit is None:
+                        trace.reject_code = "grand_ce_mismatch"
+                        trace.reject_reason = ce_reason or "礼装不匹配"
+                        logger.info(
+                            "Assist Grand candidate at y=%d rejected (CE mismatch: %s)",
+                            abs_rect[1],
+                            ce_details,
+                        )
+                        continue
+                if filt.require_grand and filt.require_bond_np50:
+                    np50_ok, np50_sc = self._check_grand_bond_np50_detail(frame, gnlz_y)
+                    trace.bond_np50_ok = np50_ok
+                    trace.bond_np50_score = np50_sc
+                    if not np50_ok:
+                        trace.reject_code = "no_bond_np50"
+                        trace.reject_reason = "无羁绊NP50%"
+                        logger.info(
+                            "Assist Grand candidate at y=%d rejected (bond_np50_score=%.3f)",
+                            abs_rect[1],
+                            np50_sc or 0.0,
+                        )
+                        continue
             elif filt.mode == "servant_ce" and ce_tpls:
-                ce_rect = self._find_ce_below_face(frame, abs_rect, ce_tpls)
+                ce_rect, ce_sc = self._find_ce_below_face_detail(frame, abs_rect, ce_tpls)
                 if ce_rect is None:
+                    trace.ce_ok = False
+                    trace.ce_detail = [{"ce_id": filt.ce_id, "best_score": ce_sc}]
+                    trace.reject_code = "ce_mismatch"
+                    trace.reject_reason = "礼装不匹配"
+                    logger.info(
+                        "Assist candidate at y=%d rejected (CE mismatch, best=%.3f)",
+                        abs_rect[1],
+                        ce_sc or 0.0,
+                    )
                     continue
-                if filt.require_full_ce and not self._check_mlb_star(frame, ce_rect):
+                if filt.require_full_ce:
+                    mlb_ok, mlb_sc = self._check_mlb_star_detail(frame, ce_rect)
+                    trace.ce_detail = [
+                        {"ce_id": filt.ce_id, "score": ce_sc, "mlb_ok": mlb_ok, "mlb_score": mlb_sc}
+                    ]
+                    if not mlb_ok:
+                        trace.ce_ok = False
+                        trace.reject_code = "ce_not_mlb"
+                        trace.reject_reason = "礼装未满破"
+                        logger.info(
+                            "Assist candidate at y=%d rejected (CE not MLB, star=%.3f)",
+                            abs_rect[1],
+                            mlb_sc or 0.0,
+                        )
+                        continue
+                trace.ce_ok = True
+
+            if filt.check_td_lv and filt.min_td_lv > 1:
+                np_ok, det_lv, np_scores = self._check_np_level_detail(
+                    frame, row_y1, row_y2, filt.min_td_lv
+                )
+                trace.np_ok = np_ok
+                trace.detected_np_lv = det_lv
+                trace.np_scores = np_scores
+                if not np_ok:
+                    trace.reject_code = "np_lv_low"
+                    trace.reject_reason = (
+                        f"宝具等级不足(识别{det_lv}宝<{filt.min_td_lv}宝)"
+                        if det_lv is not None
+                        else f"未识别到{filt.min_td_lv}宝"
+                    )
+                    logger.info(
+                        "Assist candidate at y=%d rejected (NP lv=%s < %d, scores=%s)",
+                        abs_rect[1],
+                        det_lv,
+                        filt.min_td_lv,
+                        np_scores,
+                    )
                     continue
 
-            if (
-                filt.check_td_lv
-                and filt.min_td_lv > 1
-                and not self._check_np_level(frame, row_y1, row_y2, filt.min_td_lv)
-            ):
-                continue
+            if any(lv > 0 for lv in filt.min_skill_lvs[:3]):
+                sk_ok, sk_scores = self._check_row_skills_min_detail(
+                    frame, row_y1, row_y2, filt.min_skill_lvs
+                )
+                trace.skills_ok = sk_ok
+                trace.skill_scores = sk_scores
+                if not sk_ok:
+                    failed_slots = [
+                        f"S{i + 1}"
+                        for i, lv in enumerate(filt.min_skill_lvs[:3])
+                        if lv >= 10 and (sk_scores.get(f"S{i + 1}") or 0.0) < 0.70
+                    ]
+                    trace.reject_code = "skill_lv_low"
+                    trace.reject_reason = (
+                        f"技能未满10({'/'.join(failed_slots)})" if failed_slots else "技能未满10"
+                    )
+                    logger.info(
+                        "Assist candidate at y=%d rejected (skills=%s, req=%s)",
+                        abs_rect[1],
+                        sk_scores,
+                        filt.min_skill_lvs[:3],
+                    )
+                    continue
 
-            if any(lv > 0 for lv in filt.min_skill_lvs[:3]) and not self._check_row_skills_min(
-                frame, row_y1, row_y2, filt.min_skill_lvs
-            ):
-                continue
-
+            trace.accepted = True
+            report.matched = True
             cx = (abs_rect[0] + abs_rect[2]) // 2
             cy = (abs_rect[1] + abs_rect[3]) // 2
             prefix = "Assist Grand Hit" if is_grand else "Assist Hit"
@@ -486,34 +832,67 @@ class AssistMatcher:
         gnlz_y: int,
         required_ces: list[tuple[int, bool]],
     ) -> tuple[float, Rect] | None:
+        hit, _, _ = self._match_grand_ces_any_slot_detail(frame, gnlz_y, required_ces)
+        return hit
+
+    def _match_grand_ces_any_slot_detail(
+        self,
+        frame: np.ndarray,
+        gnlz_y: int,
+        required_ces: list[tuple[int, bool]],
+    ) -> tuple[tuple[float, Rect] | None, list[dict[str, Any]], str | None]:
         """Match 1..3 required CEs against ANY distinct slots `(0, 1, 2)` of a Grand Assist row.
 
-        Allows Grand CEs to appear in any slot order (e.g. Teatime in Slot 1 or Slot 3).
+        Allows Grand CEs to appear in any slot order (e.g. Teatime in Slot 1 or Slot 3) and
+        returns per-CE slot/MLB diagnostic details.
         """
         if not required_ces:
-            return None
+            return None, [], None
 
-        # Gather valid (slot_idx, score, rect) candidates per required CE
         per_ce_candidates: list[list[tuple[int, float, Rect]]] = []
+        diagnostics: list[dict[str, Any]] = []
+        first_fail_reason: str | None = None
+
         for ce_id, need_mlb in required_ces:
             tpls = self._load_grand_ce_templates(ce_id)
             if not tpls:
+                diagnostics.append({"ce_id": ce_id, "need_mlb": need_mlb, "templates": 0})
                 continue
             slot_hits: list[tuple[int, float, Rect]] = []
+            slot_probe: dict[str, Any] = {}
+            any_matched_without_mlb = False
             for slot_idx in (0, 1, 2):
-                hit = self._find_ce_in_grand_column(frame, gnlz_y, tpls, slot_index=slot_idx)
+                hit, raw_sc = self._find_ce_in_grand_column_detail(
+                    frame, gnlz_y, tpls, slot_index=slot_idx
+                )
+                slot_probe[f"slot{slot_idx}"] = raw_sc
                 if hit is None:
                     continue
                 sc, rect = hit
-                if need_mlb and not self._check_mlb_star(frame, rect):
-                    continue
+                if need_mlb:
+                    mlb_ok, mlb_sc = self._check_mlb_star_detail(frame, rect)
+                    slot_probe[f"slot{slot_idx}_mlb"] = {"ok": mlb_ok, "score": mlb_sc}
+                    if not mlb_ok:
+                        any_matched_without_mlb = True
+                        continue
                 slot_hits.append((slot_idx, sc, rect))
+
+            diagnostics.append(
+                {
+                    "ce_id": ce_id,
+                    "need_mlb": need_mlb,
+                    "matched_slots": [s for s, _, _ in slot_hits],
+                    "scores": slot_probe,
+                }
+            )
             if not slot_hits:
-                return None
+                if first_fail_reason is None:
+                    first_fail_reason = "礼装未满破" if any_matched_without_mlb else "礼装不匹配"
+                return None, diagnostics, first_fail_reason
             per_ce_candidates.append(slot_hits)
 
         if not per_ce_candidates:
-            return None
+            return None, diagnostics, "缺少礼装模板"
 
         # Find highest-scoring distinct-slot assignment over the 3 Grand CE slots
         best_total = -1.0
@@ -537,8 +916,8 @@ class AssistMatcher:
 
         _backtrack(0, set(), 0.0, None)
         if best_first_rect is None:
-            return None
-        return best_total / len(per_ce_candidates), best_first_rect
+            return None, diagnostics, "冠位多礼装槽位冲突"
+        return (best_total / len(per_ce_candidates), best_first_rect), diagnostics, None
 
     def _load_grand_ce_templates(self, ce_id: int) -> list[np.ndarray]:
         """Load middle-strip CE templates tailored for Grand Servant's 3-slot thin CE column."""
@@ -548,19 +927,22 @@ class AssistMatcher:
             img = load_image(p)
             if img is not None:
                 h, w = img.shape[:2]
-                # Grand 3-CE strips crop top/bottom edges of equip_face; middle [0.20..0.80] matches ~0.99
-                crop = img[int(h * 0.20) : int(h * 0.80), int(w * 0.08) : int(w * 0.78)]
+                # Grand 3-CE strips crop top/bottom edges and overlay an NP50%/Bond+20% icon on the
+                # left ~22% of the Bond CE slot plus an MLB star on the right ~22%.
+                # Cropping [0.20..0.80, 0.22..0.78] avoids BOTH overlays while preserving right-edge
+                # alignment for `_check_mlb_star`.
+                crop = img[int(h * 0.20) : int(h * 0.80), int(w * 0.22) : int(w * 0.78)]
                 loaded.append(crop)
         return loaded
 
-    def _find_ce_in_grand_column(
+    def _find_ce_in_grand_column_detail(
         self,
         frame: np.ndarray,
         gnlz_y: int,
         grand_ce_tpls: list[np.ndarray],
         *,
         slot_index: int = 0,
-    ) -> tuple[float, Rect] | None:
+    ) -> tuple[tuple[float, Rect] | None, float | None]:
         """Match a CE inside slot 0 (normal), 1 (bond), or 2 (reward) of a Grand Assist row."""
         scale = self.mapper.metrics.scale
         dx = self.mapper.metrics.dx
@@ -574,33 +956,65 @@ class AssistMatcher:
             min(frame.shape[0], gnlz_y + round(dy2 * scale)),
         )
         roi = crop_roi(frame, search_rect)
+        best_raw: float | None = None
+        best_hit: tuple[float, Rect] | None = None
         for tpl in grand_ce_tpls:
             for ce_sc in (scale * 1.56, scale * 1.62):
-                hit = match_template(roi, tpl, threshold=0.68, scale=ce_sc)
-                if hit is not None:
-                    return hit[0], self._offset(search_rect, hit[1])
-        return None
+                probe = match_template(roi, tpl, threshold=0.0, scale=ce_sc)
+                if probe is None:
+                    continue
+                if best_raw is None or probe[0] > best_raw:
+                    best_raw = probe[0]
+                if probe[0] >= 0.68 and (best_hit is None or probe[0] > best_hit[0]):
+                    best_hit = (probe[0], self._offset(search_rect, probe[1]))
+        return best_hit, (round(best_raw, 3) if best_raw is not None else None)
 
-    def _check_grand_bond_np50(self, frame: np.ndarray, gnlz_y: int) -> bool:
-        """Return True if the Grand Servant's Bond CE slot shows the orange NP50% sword icon."""
+    def _find_ce_in_grand_column(
+        self,
+        frame: np.ndarray,
+        gnlz_y: int,
+        grand_ce_tpls: list[np.ndarray],
+        *,
+        slot_index: int = 0,
+    ) -> tuple[float, Rect] | None:
+        hit, _ = self._find_ce_in_grand_column_detail(
+            frame, gnlz_y, grand_ce_tpls, slot_index=slot_index
+        )
+        return hit
+
+    def _check_grand_bond_np50_detail(
+        self, frame: np.ndarray, gnlz_y: int
+    ) -> tuple[bool, float | None]:
+        """Return `(matched, best_score)` for the Grand Bond CE orange NP50% sword icon."""
         tpl = load_image(self.shared_dir / "grand_bond_np50.png")
         msk = load_image(self.shared_dir / "grand_bond_np50_mask.png")
         if tpl is None:
-            return True
+            return True, None
         scale = self.mapper.metrics.scale
         dx = self.mapper.metrics.dx
         icon_rect: Rect = (
-            max(0, round(320 * scale + dx)),
+            max(0, round(308 * scale + dx)),
             max(0, gnlz_y + round(88 * scale)),
             min(frame.shape[1], round(405 * scale + dx)),
             min(frame.shape[0], gnlz_y + round(176 * scale)),
         )
         roi = crop_roi(frame, icon_rect)
-        return match_template(roi, tpl, mask=msk, threshold=0.68, scale=scale) is not None
+        best_score: float | None = None
+        for mul in (0.95, 1.0):
+            probe = match_template(roi, tpl, mask=msk, threshold=0.0, scale=scale * mul)
+            if probe is not None and (best_score is None or probe[0] > best_score):
+                best_score = probe[0]
+        passed = best_score is not None and best_score >= 0.68
+        return passed, (round(best_score, 3) if best_score is not None else None)
 
-    def _find_ce_below_face(
+    def _check_grand_bond_np50(self, frame: np.ndarray, gnlz_y: int) -> bool:
+        """Return True if the Grand Servant's Bond CE slot shows the orange NP50% sword icon."""
+        ok, _ = self._check_grand_bond_np50_detail(frame, gnlz_y)
+        return ok
+
+    def _find_ce_below_face_detail(
         self, frame: np.ndarray, face_rect: Rect, ce_tpls: list[np.ndarray]
-    ) -> Rect | None:
+    ) -> tuple[Rect | None, float | None]:
         scale = self.mapper.metrics.scale
         ce_scale = scale * (242.0 / 150.0)
         search_rect: Rect = (
@@ -610,17 +1024,30 @@ class AssistMatcher:
             min(frame.shape[0], face_rect[3] + round(160 * scale)),
         )
         roi = crop_roi(frame, search_rect)
+        best_raw: float | None = None
         for tpl in ce_tpls:
-            hit = match_template(roi, tpl, threshold=0.66, scale=ce_scale)
-            if hit is not None:
-                return self._offset(search_rect, hit[1])
-        return None
+            probe = match_template(roi, tpl, threshold=0.0, scale=ce_scale)
+            if probe is None:
+                continue
+            if best_raw is None or probe[0] > best_raw:
+                best_raw = probe[0]
+            if probe[0] >= 0.66:
+                return self._offset(search_rect, probe[1]), round(probe[0], 3)
+        return None, (round(best_raw, 3) if best_raw is not None else None)
 
-    def _check_mlb_star(self, frame: np.ndarray, ce_rect: Rect) -> bool:
+    def _find_ce_below_face(
+        self, frame: np.ndarray, face_rect: Rect, ce_tpls: list[np.ndarray]
+    ) -> Rect | None:
+        rect, _ = self._find_ce_below_face_detail(frame, face_rect, ce_tpls)
+        return rect
+
+    def _check_mlb_star_detail(
+        self, frame: np.ndarray, ce_rect: Rect
+    ) -> tuple[bool, float | None]:
         star_tpl = load_image(self.shared_dir / "star.png")
         star_mask = load_image(self.shared_dir / "starMask.png")
         if star_tpl is None:
-            return True
+            return True, None
         scale = self.mapper.metrics.scale
         star_rect: Rect = (
             max(0, ce_rect[2] - round(60 * scale)),
@@ -629,7 +1056,13 @@ class AssistMatcher:
             min(frame.shape[0], ce_rect[3] + round(35 * scale)),
         )
         roi = crop_roi(frame, star_rect)
-        return match_template(roi, star_tpl, mask=star_mask, threshold=0.72, scale=scale) is not None
+        probe = match_template(roi, star_tpl, mask=star_mask, threshold=0.0, scale=scale)
+        score = round(probe[0], 3) if probe is not None else None
+        return (probe is not None and probe[0] >= 0.72), score
+
+    def _check_mlb_star(self, frame: np.ndarray, ce_rect: Rect) -> bool:
+        ok, _ = self._check_mlb_star_detail(frame, ce_rect)
+        return ok
 
     def _resolve_expected_servant_names(
         self, svt_id: int, fallback_name: str | None = None
@@ -695,10 +1128,12 @@ class AssistMatcher:
             return True, ocr_text, round(ocr_conf, 3)
         return False, ocr_text, round(ocr_conf, 3)
 
-    def _check_friend_row(self, frame: np.ndarray, row_y1: int, row_y2: int | None = None) -> bool:
+    def _check_friend_row_detail(
+        self, frame: np.ndarray, row_y1: int, row_y2: int | None = None
+    ) -> tuple[bool, float | None]:
         tpl = load_image(self.ui_dir / "is_friend.png")
         if tpl is None:
-            return True
+            return True, None
         scale = self.mapper.metrics.scale
         dx = self.mapper.metrics.dx
         # Green friend handshake icon sits at the bottom-right of each Assist row (virtual x=1672..1776)
@@ -709,41 +1144,59 @@ class AssistMatcher:
             (row_y2 + round(80 * scale)) if row_y2 is not None else (row_y1 + round(310 * scale)),
         )
         roi = crop_roi(frame, (x1, max(0, row_y1), max(x1 + 2, x2), max(row_y1 + 2, y2)))
+        best_score: float | None = None
         for mul in (1.0, 1.15, 1.25):
-            if match_template(roi, tpl, threshold=0.65, scale=scale * mul) is not None:
-                return True
-        return False
+            probe = match_template(roi, tpl, threshold=0.0, scale=scale * mul)
+            if probe is not None and (best_score is None or probe[0] > best_score):
+                best_score = probe[0]
+        passed = best_score is not None and best_score >= 0.65
+        return passed, (round(best_score, 3) if best_score is not None else None)
 
-    def _check_np_level(
+    def _check_friend_row(self, frame: np.ndarray, row_y1: int, row_y2: int | None = None) -> bool:
+        ok, _ = self._check_friend_row_detail(frame, row_y1, row_y2)
+        return ok
+
+    def _check_np_level_detail(
         self, frame: np.ndarray, row_y1: int, row_y2: int, min_td_lv: int
-    ) -> bool:
+    ) -> tuple[bool, int | None, dict[int, float]]:
         scale = self.mapper.metrics.scale
         x1 = round(380 * scale + self.mapper.metrics.dx)
         x2 = min(frame.shape[1], round(1260 * scale + self.mapper.metrics.dx))
         roi = crop_roi(frame, (max(0, x1), row_y1, max(x1 + 2, x2), row_y2))
         best_lv: int | None = None
         best_score = -1.0
+        scores: dict[int, float] = {}
         for lv in range(1, 6):
             tpl = load_image(self.ui_dir / "np_level" / f"level{lv}.png")
             if tpl is None:
                 continue
-            hit = match_template(roi, tpl, threshold=0.66, scale=scale)
-            if hit is not None and hit[0] > best_score:
-                best_score = hit[0]
-                best_lv = lv
-        return best_lv is not None and best_lv >= min_td_lv
+            probe = match_template(roi, tpl, threshold=0.0, scale=scale)
+            if probe is not None:
+                scores[lv] = round(probe[0], 3)
+                if probe[0] >= 0.66 and probe[0] > best_score:
+                    best_score = probe[0]
+                    best_lv = lv
+        return (best_lv is not None and best_lv >= min_td_lv), best_lv, scores
 
-    def _check_row_skills_min(
-        self, frame: np.ndarray, row_y1: int, row_y2: int, min_skill_lvs: list[int]
+    def _check_np_level(
+        self, frame: np.ndarray, row_y1: int, row_y2: int, min_td_lv: int
     ) -> bool:
-        # Check Lv.10 per required skill slot using calibrated 0.90x scale on shared 10.png
+        ok, _, _ = self._check_np_level_detail(frame, row_y1, row_y2, min_td_lv)
+        return ok
+
+    def _check_row_skills_min_detail(
+        self, frame: np.ndarray, row_y1: int, row_y2: int, min_skill_lvs: list[int]
+    ) -> tuple[bool, dict[str, float | None]]:
+        # Check Lv.10 per required skill slot using calibrated 0.90-1.0x scale on shared 10.png
         tpl_10 = load_image(self.shared_dir / "10.png")
         if tpl_10 is None:
-            return True
+            return True, {}
         scale = self.mapper.metrics.scale
         dx = self.mapper.metrics.dx
         # Exact virtual X bands for S1 / S2 / S3 skill level badges on 1920x1080 Assist rows
-        slot_x_bands = [(1225, 1300), (1295, 1368), (1365, 1445)]
+        slot_x_bands = [(1220, 1295), (1290, 1365), (1358, 1445)]
+        scores: dict[str, float | None] = {}
+        all_ok = True
         for idx, min_lv in enumerate(min_skill_lvs[:3]):
             if min_lv < 10:
                 continue
@@ -751,13 +1204,21 @@ class AssistMatcher:
             rx1 = max(0, round(vx1 * scale + dx))
             rx2 = min(frame.shape[1], round(vx2 * scale + dx))
             roi = crop_roi(frame, (rx1, row_y1, max(rx1 + 2, rx2), row_y2))
-            found = any(
-                match_template(roi, tpl_10, threshold=0.70, scale=scale * mul) is not None
-                for mul in (0.90, 1.0)
-            )
-            if not found:
-                return False
-        return True
+            best_sc: float | None = None
+            for mul in (0.90, 0.95, 1.0):
+                probe = match_template(roi, tpl_10, threshold=0.0, scale=scale * mul)
+                if probe is not None and (best_sc is None or probe[0] > best_sc):
+                    best_sc = probe[0]
+            scores[f"S{idx + 1}"] = round(best_sc, 3) if best_sc is not None else None
+            if best_sc is None or best_sc < 0.70:
+                all_ok = False
+        return all_ok, scores
+
+    def _check_row_skills_min(
+        self, frame: np.ndarray, row_y1: int, row_y2: int, min_skill_lvs: list[int]
+    ) -> bool:
+        ok, _ = self._check_row_skills_min_detail(frame, row_y1, row_y2, min_skill_lvs)
+        return ok
 
     @staticmethod
     def _offset(base: Rect, local: Rect) -> Rect:

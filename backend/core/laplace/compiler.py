@@ -57,6 +57,7 @@ class EntityDisplayHint:
     spot_name: str | None = None
     war_name: str | None = None
     waves: int | None = None
+    stage_enemy_counts: list[int] = field(default_factory=list)
 
 
 class SkillMetadataProvider(Protocol):
@@ -113,12 +114,15 @@ class LaplaceCompiler:
 
         # 1. Quest metadata
         quest_info: QuestInfo | None = None
+        stage_enemy_counts: list[int] = []
         if share.quest is not None:
             q_hint = (
                 metadata.get_quest_display(share.quest.id, share.quest.phase)
                 if metadata
                 else None
             )
+            if q_hint and q_hint.stage_enemy_counts:
+                stage_enemy_counts = list(q_hint.stage_enemy_counts)
             quest_info = QuestInfo(
                 quest_id=share.quest.id,
                 phase=share.quest.phase,
@@ -171,6 +175,27 @@ class LaplaceCompiler:
         current_enemy_target: int = 0
         turn_index = 1
 
+        # Detect single-enemy / single-wave Raid replays where Chaldea puts a constant
+        # center slot enemyTarget (e.g. always 1) on every action — emitting an EnemyTargetAction
+        # on a single Raid Boss bar opens FGO's "Buff & Debuff" detail modal instead of targeting!
+        attack_count = sum(1 for a in share.actions if a.type == "attack")
+        distinct_enemy_targets = {
+            a.options.enemyTarget for a in share.actions if a.options.enemyTarget is not None
+        }
+        is_single_wave_constant_target = (
+            len(distinct_enemy_targets) == 1
+            and (
+                (quest_info is not None and quest_info.waves == 1)
+                or attack_count <= 1
+            )
+        )
+
+        def _is_single_enemy_wave(cur_turn: int) -> bool:
+            if not stage_enemy_counts:
+                return is_single_wave_constant_target
+            w_idx = min(max(0, cur_turn - 1), len(stage_enemy_counts) - 1)
+            return stage_enemy_counts[w_idx] <= 1
+
         # Track live slot mapping across order-change swaps
         live_slots: list[LaplaceServant | None] = list(slot_svts)
 
@@ -187,7 +212,8 @@ class LaplaceCompiler:
                     and action.options.enemyTarget != current_enemy_target
                 ):
                     current_enemy_target = action.options.enemyTarget
-                    current_actions.append(EnemyTargetAction(enemy_index=current_enemy_target))
+                    if not _is_single_enemy_wave(turn_index):
+                        current_actions.append(EnemyTargetAction(enemy_index=current_enemy_target))
 
                 card_plan, card_notes = self._compile_card_plan(
                     action.attacks,
@@ -221,7 +247,8 @@ class LaplaceCompiler:
                 and action.options.enemyTarget != current_enemy_target
             ):
                 current_enemy_target = action.options.enemyTarget
-                current_actions.append(EnemyTargetAction(enemy_index=current_enemy_target))
+                if not _is_single_enemy_wave(turn_index):
+                    current_actions.append(EnemyTargetAction(enemy_index=current_enemy_target))
 
             if action.type == "skill":
                 compiled_action, swap_pair, note = self._compile_skill_action(

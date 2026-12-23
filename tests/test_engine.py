@@ -902,6 +902,124 @@ def test_battle_cards_retries_missed_np_tap_before_command_fallback(tmp_path: Pa
     assert not any("降级重选 3 张指令卡" in str(e.get("message", "")) for e in events)
 
 
+def test_enemy_target_popup_dismissed_and_granular_progress_emitted(tmp_path: Path) -> None:
+    """Reproduces Raid Boss detail modal opening on top of battle_main (Attack still visible)
+    and verifies granular skill/card progress events are emitted in real time."""
+    from unittest.mock import patch
+
+    from backend.core.laplace.models import (
+        BattlePlan,
+        EnemyTargetAction,
+        SkillAction,
+        TeamMember,
+        TurnPlan,
+    )
+
+    mapper = CoordinateMapper("CN", screen_size=(1920, 1080))
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+
+    # Build CN battle_main frame + battle_main WITH enemy status popup 'X' overlaid (Attack still visible!)
+    ui_cn = PROJECT_ROOT / "backend" / "assets" / "ui" / "cn"
+    atk_tpl = load_image(ui_cn / "attack.png")
+    back_tpl = load_image(ui_cn / "back.png")
+    x_tpl = load_image(ui_cn / "x.png")
+    assert atk_tpl is not None and back_tpl is not None and x_tpl is not None
+
+    f_main = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    ax1, ay1, _, _ = mapper.get_roi("attack_btn")
+    f_main[ay1 + 5 : ay1 + 5 + atk_tpl.shape[0], ax1 + 5 : ax1 + 5 + atk_tpl.shape[1]] = atk_tpl
+
+    f_main_popup = f_main.copy()
+    mx1, my1, _, _ = mapper.get_roi("modal_close_x")
+    # Stamp X button near empirical (1680, 141) inside modal_close_x ROI
+    f_main_popup[my1 + 90 : my1 + 90 + x_tpl.shape[0], mx1 + 180 : mx1 + 180 + x_tpl.shape[1]] = x_tpl
+
+    f_cards = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    bx1, by1, _, _ = mapper.get_roi("back_btn")
+    f_cards[by1 + 5 : by1 + 5 + back_tpl.shape[0], bx1 + 5 : bx1 + 5 + back_tpl.shape[1]] = back_tpl
+
+    f_anim = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    enemy1_pt = mapper.get_point("enemy_targets", 1)
+    skill_pt = mapper.get_point("servant_skills", 6)  # slot 2 skill 0
+    attack_pt = mapper.get_point("attack_btn")
+
+    class _PopupDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([f_main])
+            self.mapper = mapper
+            self.popup_open = False
+            self.in_cards = False
+            self.cards_left = False
+            self.popup_closed_before_skill = False
+            self.card_taps = 0
+
+        def capture(self) -> np.ndarray:
+            if self.cards_left:
+                return f_anim
+            if self.in_cards:
+                return f_cards
+            return f_main_popup if self.popup_open else f_main
+
+        def tap(self, x: int, y: int) -> None:
+            self.taps.append((x, y))
+            if (x, y) == enemy1_pt:
+                # Tapping Raid Boss HP bar pops open "Buff & Debuff" detail modal!
+                self.popup_open = True
+            elif self.popup_open and mx1 <= x <= mx1 + 320 and my1 <= y <= my1 + 200:
+                self.popup_open = False
+            elif (x, y) == skill_pt:
+                self.popup_closed_before_skill = not self.popup_open
+            elif (x, y) == attack_pt and not self.popup_open:
+                self.in_cards = True
+            elif self.in_cards:
+                self.card_taps += 1
+                if self.card_taps >= 3:
+                    self.cards_left = True
+
+    plan = BattlePlan(
+        name="CN Raid Boss Popup Guard",
+        server="CN",
+        team=[
+            TeamMember(slot=2, svt_id=300800, name_cn="恩奇都"),
+        ],
+        turns=[
+            TurnPlan(
+                turn_index=1,
+                expected_wave=1,
+                actions=[
+                    EnemyTargetAction(enemy_index=1),
+                    SkillAction(source="servant", slot=2, svt_id=300800, skill_index=0),
+                ],
+                cards=CardSelectionPlan(
+                    slots=[CardSlotRule(kind="np", servant_slot=2, required=True)]
+                ),
+            )
+        ],
+    )
+
+    drv = _PopupDriver()
+    events: list[dict] = []
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+
+    with patch.object(runner, "_sleep", return_value=None):
+        runner._handle_battle_main(plan, 1, [None, None, None], RunConfig(action_delay_sec=0.01))
+        assert drv.popup_closed_before_skill is True
+        assert drv.in_cards is True
+        runner._handle_battle_cards(f_cards, plan, [None, None, None], RunConfig(action_delay_sec=0.01))
+
+    # Verify popup close was logged and granular progress updates covered both skills and cards
+    assert any("详情弹窗" in str(e.get("message", "")) for e in events)
+    progress_statuses = [e["status"] for e in events if e.get("type") == "progress"]
+    action_labels = [s.get("current_action_label") for s in progress_statuses if s.get("current_action_label")]
+    assert any("切集火→敌方2号" in lbl for lbl in action_labels)
+    assert any("3号·恩奇都 S1" in lbl for lbl in action_labels)
+    assert any("进入选卡" in lbl for lbl in action_labels)
+    card_indices = [s.get("current_card_index") for s in progress_statuses if s.get("current_stage") == "battle_cards"]
+    assert 1 in card_indices and 2 in card_indices and 3 in card_indices
+
+
+
 
 
 

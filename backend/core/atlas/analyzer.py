@@ -161,11 +161,18 @@ def extract_mc_assets(mc_json: dict[str, Any]) -> list[AssetDownloadSpec]:
 
 
 def extract_quest_summary(quest_json: dict[str, Any]) -> dict[str, Any]:
-    """Extract human-friendly quest title, spot/war names, and wave count."""
+    """Extract human-friendly quest title, spot/war names, wave count, and enemies per wave."""
     stages = quest_json.get("stages") or []
+    stage_enemy_counts: list[int] = []
+    for st in stages:
+        if isinstance(st, dict):
+            enemies = st.get("enemies")
+            if isinstance(enemies, list):
+                stage_enemy_counts.append(len(enemies))
     return {
         "name": quest_json.get("name"),
         "spot_name": quest_json.get("spotName"),
         "war_name": quest_json.get("warLongName"),
         "waves": len(stages) if stages else None,
+        "stage_enemy_counts": stage_enemy_counts,
     }

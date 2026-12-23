@@ -59,6 +59,10 @@ class EngineStatus:
     current_turn: int = 0
     current_action_index: int = 0
     current_turn_actions: int = 0
+    current_action_label: str | None = None
+    current_card_index: int = 0
+    current_card_label: str | None = None
+    current_turn_cards: list[str] = field(default_factory=list)
     avg_run_sec: float = 0.0
     stuck_restarts: int = 0
     last_message: str = "空闲"
@@ -110,6 +114,8 @@ class BattleRunner:
         self._team_checked_once = False
         self._saw_settlement = False
         self._last_known_stage: BattleStage = "unknown"
+        self._last_logged_stage: BattleStage | None = None
+        self._last_assist_log_key: str | None = None
         self._run_start_ts = 0.0
         self._run_durations: list[float] = []
         self._last_frame_sig: np.ndarray | None = None
@@ -170,6 +176,8 @@ class BattleRunner:
         self._assist_tab_checked_all = False
         self._saw_settlement = False
         self._last_known_stage = "unknown"
+        self._last_logged_stage = None
+        self._last_assist_log_key = None
         self._run_start_ts = time.monotonic()
         self._live_frontline_ids = [None, None, None]
         self._live_backline_ids = [None, None, None]
@@ -200,6 +208,26 @@ class BattleRunner:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Event subscriber error: %s", exc)
 
+    def _emit_debug(
+        self,
+        source: str,
+        message: str,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Emit a verbose debug-only trace (captured by DebugLogStore, hidden from concise UI stream)."""
+        if self._on_event is None:
+            return
+        payload: dict[str, Any] = {
+            "type": "debug",
+            "source": source,
+            "message": message,
+            "detail": detail or {},
+        }
+        try:
+            self._on_event(payload)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Debug event subscriber error: %s", exc)
+
     def _update_status(self, **kwargs: Any) -> None:
         with self._lock:
             for k, v in kwargs.items():
@@ -227,6 +255,21 @@ class BattleRunner:
                     support_slot=self._live_support_slot,
                 )
                 stage: BattleStage = analysis.stage
+                stage_changed = stage != self._last_logged_stage
+                if stage_changed:
+                    self._last_logged_stage = stage
+                    self._emit_debug(
+                        "engine.stage",
+                        f"画面阶段切换 -> {stage}",
+                        {
+                            "stage": stage,
+                            "wave": analysis.wave,
+                            "total_waves": analysis.total_waves,
+                            "np_gauges": analysis.np_gauges,
+                            "boxes": [b.to_dict() for b in analysis.boxes],
+                            "frame_size": [frame.shape[1], frame.shape[0]],
+                        },
+                    )
                 if stage != "unknown":
                     self._last_known_stage = stage
                 # Only trust NP gauges read on battle_main (battle_cards hides the bottom NP bar);
@@ -239,6 +282,8 @@ class BattleRunner:
                     current_stage=stage,
                     current_wave=analysis.wave,
                 )
+                if stage_changed:
+                    self._emit("progress", "")
 
                 if stage == "data_update":
                     self._handle_data_update()
@@ -258,6 +303,8 @@ class BattleRunner:
                     if self._handle_team(frame, plan):
                         break
                 elif stage == "battle_main":
+                    if self._dismiss_stray_popup(frame, context="战斗界面"):
+                        continue
                     self._handle_battle_main(plan, analysis.wave, self._last_np_gauges, cfg)
                 elif stage == "battle_cards":
                     if self._handle_battle_cards(frame, plan, self._last_np_gauges, cfg):
@@ -412,6 +459,20 @@ class BattleRunner:
                 return
 
         match = self.assist_matcher.find_match(frame, plan.assist)
+        scan_report = self.assist_matcher.last_scan_report
+        if scan_report is not None:
+            self._emit_debug(
+                "engine.assist",
+                (
+                    f"助战扫描第 {self._assist_scroll_count + 1} 页: "
+                    f"{'命中' if match is not None else '未命中'} "
+                    f"(tab={scan_report.active_tab}, candidates={len(scan_report.candidates)})"
+                ),
+                {
+                    "scroll_index": self._assist_scroll_count,
+                    "report": scan_report.to_dict(),
+                },
+            )
         if match is not None:
             if match.ocr_text:
                 ocr_part = f" / OCR「{match.ocr_text}」{match.ocr_score or 0.0:.2f}"
@@ -423,8 +484,19 @@ class BattleRunner:
             self._assist_scroll_count = 0
             self._assist_tab_checked_extra = False
             self._assist_tab_checked_all = False
+            self._last_assist_log_key = None
             self._sleep(0.9)
             return
+
+        reject_summary = scan_report.concise_reject_summary() if scan_report is not None else None
+        if reject_summary:
+            log_key = f"{self._assist_scroll_count}:{scan_report.active_tab if scan_report else ''}:{reject_summary}"
+            if log_key != self._last_assist_log_key:
+                self._last_assist_log_key = log_key
+                self._emit(
+                    "log",
+                    f"助战第 {self._assist_scroll_count + 1} 页未命中（{reject_summary}）",
+                )
 
         if (
             self._assist_scroll_count >= cfg.max_assist_scrolls
@@ -968,6 +1040,52 @@ class BattleRunner:
         self._sleep(1.2)
         return False
 
+    def _dismiss_stray_popup(
+        self,
+        frame: np.ndarray | None = None,
+        *,
+        context: str = "",
+    ) -> bool:
+        """Detect & close enemy/servant 'Buff & Debuff' detail popup even when Attack btn is visible."""
+        cur = frame if frame is not None else self.device.capture()
+        close_pt = self.vision.detect_stray_popup_close(cur)
+        if close_pt is None:
+            return False
+        prefix = f"{context}" if context else ""
+        self._emit("log", f"{prefix}检测到详情弹窗（状态变化详细），已自动点击关闭")
+        self.device.tap(*close_pt)
+        self._sleep(0.35)
+        return True
+
+    @staticmethod
+    def _format_action_label(act: Any, plan: BattlePlan) -> str:
+        if isinstance(act, EnemyTargetAction):
+            return f"切集火→敌方{act.enemy_index + 1}号"
+        if isinstance(act, OrderChangeAction):
+            return f"换人 {act.front_slot + 1}号↔{act.back_slot + 1}号"
+        if isinstance(act, SkillAction):
+            target_suffix = (
+                f"→{act.ally_target + 1}号"
+                if (act.needs_ally_target and act.ally_target is not None)
+                else ""
+            )
+            if act.source == "master":
+                return f"御主S{act.skill_index + 1}{target_suffix}"
+            slot = act.slot or 0
+            member = next(
+                (
+                    m
+                    for m in plan.team
+                    if (act.svt_id is not None and m.svt_id == act.svt_id) or m.slot == slot
+                ),
+                None,
+            )
+            raw_name = (member.name_cn or member.name) if member is not None else None
+            short_name = (raw_name[:6] + "…") if (raw_name and len(raw_name) > 7) else raw_name
+            who = f"{slot + 1}号·{short_name}" if short_name else f"{slot + 1}号位"
+            return f"{who} S{act.skill_index + 1}{target_suffix}"
+        return "技能操作"
+
     def _handle_battle_main(
         self,
         plan: BattlePlan,
@@ -975,6 +1093,7 @@ class BattleRunner:
         np_gauges: list[int | None],
         cfg: RunConfig,
     ) -> None:
+        total_acts = 0
         if not self._turn_actions_done:
             # Brief settle delay so Wave 2/3 entry animations unlock before tapping target/skills/Attack
             settle_sec = min(0.45, max(0.0, cfg.action_delay_sec * 1.4))
@@ -984,12 +1103,22 @@ class BattleRunner:
                 return
 
             self._turn_counter += 1
-            self._update_status(current_turn=self._turn_counter)
+            self._update_status(
+                current_stage="battle_main",
+                current_turn=self._turn_counter,
+                current_card_index=0,
+                current_card_label=None,
+                current_turn_cards=[],
+            )
 
             turn_plan = self._select_turn_plan(plan, self._turn_counter, wave)
             if turn_plan is not None:
                 total_acts = len(turn_plan.actions)
-                self._update_status(current_action_index=0, current_turn_actions=total_acts)
+                self._update_status(
+                    current_action_index=0,
+                    current_turn_actions=total_acts,
+                    current_action_label=None,
+                )
                 self._emit(
                     "log",
                     f"执行 Turn {self._turn_counter}（第 {wave or '?'} 面，{total_acts} 步技能操作）",
@@ -997,10 +1126,21 @@ class BattleRunner:
                 for idx, act in enumerate(turn_plan.actions, start=1):
                     if self._stop_event.is_set():
                         return
-                    self._update_status(current_action_index=idx)
+                    action_label = self._format_action_label(act, plan)
+                    self._update_status(
+                        current_stage="battle_main",
+                        current_action_index=idx,
+                        current_turn_actions=total_acts,
+                        current_action_label=action_label,
+                    )
+                    self._emit("progress", "")
                     self._execute_action(act, cfg)
             else:
-                self._update_status(current_action_index=0, current_turn_actions=0)
+                self._update_status(
+                    current_action_index=0,
+                    current_turn_actions=0,
+                    current_action_label="补刀回合",
+                )
                 self._emit(
                     "log",
                     f"进入补刀回合 Turn {self._turn_counter}（使用兜底策略 {plan.extra_turn_fallback}）",
@@ -1008,6 +1148,7 @@ class BattleRunner:
             self._turn_actions_done = True
         else:
             # Previous Attack tap did not reach battle_cards; retry Attack WITHOUT advancing turn!
+            total_acts = self.status().current_turn_actions
             self._emit(
                 "log",
                 f"Turn {self._turn_counter} 尚未进入选卡界面，重试点击 Attack（不跳过当前回合）",
@@ -1015,6 +1156,8 @@ class BattleRunner:
 
         # Refresh post-skill NP gauges right before opening battle_cards
         post_frame = self.device.capture()
+        if self._dismiss_stray_popup(post_frame, context="点击 Attack 前"):
+            post_frame = self.device.capture()
         post_stage, _ = self.vision.detect_stage(post_frame)
         if post_stage == "battle_cards":
             return
@@ -1022,6 +1165,12 @@ class BattleRunner:
             fresh_nps, _ = self.vision.detect_np_gauges(post_frame)
             if fresh_nps:
                 self._last_np_gauges = list(fresh_nps[:3])
+
+        self._update_status(
+            current_action_index=total_acts,
+            current_action_label="进入选卡",
+        )
+        self._emit("progress", "")
 
         # Open card selection screen with retry so a single swallowed Attack tap never skips a turn
         self._open_battle_cards(cfg)
@@ -1061,6 +1210,9 @@ class BattleRunner:
             x, y = self.device.mapper.get_point("enemy_targets", idx)
             self.device.tap(x, y)
             self._sleep(cfg.action_delay_sec)
+            # Tapping a single Raid Boss or already-targeted enemy HP bar opens FGO's
+            # "Buff & Debuff" detail modal while leaving the Attack button visible — dismiss it!
+            self._dismiss_stray_popup(context="切集火目标后")
             return
 
         if isinstance(act, OrderChangeAction):
@@ -1141,6 +1293,18 @@ class BattleRunner:
             else CardSelectionPlan(fallback_mode=plan.extra_turn_fallback)
         )
         pick_res = self.card_picker.evaluate_and_pick(card_plan, cards, np_gauges)
+        self._emit_debug(
+            "engine.cards",
+            f"Turn {effective_turn} 发牌识别与选卡决策",
+            {
+                "turn": effective_turn,
+                "np_gauges": list(np_gauges),
+                "cards": [c.to_dict() for c in cards],
+                "matched_required": pick_res.matched_required,
+                "fallback_reason": pick_res.fallback_reason,
+                "picks": [{"kind": p.kind, "index": p.index} for p in pick_res.picks],
+            },
+        )
         miss_policy: CardMissPolicy = cfg.on_card_miss or plan.on_card_miss
 
         if not pick_res.matched_required:
@@ -1180,15 +1344,24 @@ class BattleRunner:
             )
 
         picks = pick_res.picks
-        self._emit(
-            "log",
-            "出卡选择："
-            + " → ".join(
-                f"{p.index + 1}号宝具" if p.kind == "np" else f"指令卡#{p.index + 1}"
-                for p in picks
-            ),
+        card_labels = [
+            f"{p.index + 1}号宝具" if p.kind == "np" else f"指令卡#{p.index + 1}"
+            for p in picks
+        ]
+        self._update_status(
+            current_stage="battle_cards",
+            current_turn_cards=list(card_labels),
+            current_card_index=0,
+            current_card_label="准备出卡",
         )
-        for pick in picks:
+        self._emit("log", "出卡选择：" + " → ".join(card_labels))
+        for card_pos, pick in enumerate(picks, start=1):
+            self._update_status(
+                current_stage="battle_cards",
+                current_card_index=card_pos,
+                current_card_label=card_labels[card_pos - 1],
+            )
+            self._emit("progress", "")
             if pick.kind == "np":
                 x, y = self.device.mapper.get_point("np_cards", pick.index)
             else:
@@ -1203,6 +1376,7 @@ class BattleRunner:
         if stage == "battle_cards":
             np_picks = [p for p in picks if p.kind == "np"]
             if np_picks:
+                self._update_status(current_card_label="补点宝具卡")
                 self._emit("log", "出卡未离开选卡界面，优先补点计划宝具卡")
                 for np_pick in np_picks:
                     nx, ny = self.device.mapper.get_point("np_cards", np_pick.index)
@@ -1213,11 +1387,17 @@ class BattleRunner:
                 stage, _ = self.vision.detect_stage(next_frame)
 
         if stage == "battle_cards":
+            self._update_status(current_card_label="降级指令卡")
             self._emit("log", "出卡未离开选卡界面，触发降级重选 3 张指令卡")
             fallback_picks = self.card_picker.pick_cards(
                 CardSelectionPlan(fallback_mode="max_damage"), cards, [0, 0, 0]
             )
-            for pick in fallback_picks:
+            for fb_pos, pick in enumerate(fallback_picks, start=1):
+                self._update_status(
+                    current_card_index=fb_pos,
+                    current_card_label=f"补选指令卡#{pick.index + 1}",
+                )
+                self._emit("progress", "")
                 x, y = self.device.mapper.get_point("command_cards", pick.index)
                 self.device.tap(x, y)
                 self._sleep(0.22)
@@ -1236,6 +1416,13 @@ class BattleRunner:
         with self._lock:
             self._status.runs_completed += 1
             self._status.avg_run_sec = avg_sec
+            self._status.current_turn = 0
+            self._status.current_action_index = 0
+            self._status.current_turn_actions = 0
+            self._status.current_action_label = None
+            self._status.current_card_index = 0
+            self._status.current_card_label = None
+            self._status.current_turn_cards = []
             done = self._status.runs_completed
         self._emit("log", f"完成第 {done}/{cfg.target_runs} 次周回（耗时 {elapsed:.1f}s）")
         self._reset_battle_state(plan)
@@ -1323,6 +1510,9 @@ class BattleRunner:
             frame = self.device.capture()
             stage, _ = self.vision.detect_stage(frame)
             if stage == expected:
+                # Never treat battle_main as ready while a detail popup ('X') sits on top of it!
+                if expected == "battle_main" and self._dismiss_stray_popup(frame, context="战斗界面"):
+                    continue
                 return True
             self._sleep(0.25)
         return False

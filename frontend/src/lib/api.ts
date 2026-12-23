@@ -5,6 +5,7 @@ import type {
   CardMissPolicy,
   ChaldeaBrowserStatus,
   ChaldeaSite,
+  DebugLogExportResponse,
   DeviceStatus,
   EngineStatus,
   FrameAnalysisResult,
@@ -134,6 +135,12 @@ export const api = {
     }),
 
   stopEngine: () => request<EngineStatus>("/api/engine/stop", { method: "POST" }),
+
+  exportDebugLogs: (plan_id?: string | null) =>
+    request<DebugLogExportResponse>("/api/logs/export", {
+      method: "POST",
+      body: JSON.stringify({ plan_id: plan_id ?? null }),
+    }),
 
   getHealth: () =>
     request<{ status: string; version: string; server: ServerRegion }>("/api/health"),

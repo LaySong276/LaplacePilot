@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ from fastapi import WebSocket
 from backend.config import AppSettings
 from backend.core.atlas import AtlasService
 from backend.core.chaldea_browser import ChaldeaBrowserManager
+from backend.core.debug_log import DebugLogStore
 from backend.core.device import AdbDeviceDriver, DeviceStats
 from backend.core.engine import BattleRunner, EngineStatus, RunConfig
 from backend.core.laplace.models import BattlePlan, OrderChangeAction, SkillAction
@@ -62,6 +64,8 @@ class AppContext:
         self.device: AdbDeviceDriver | None = None
         self.runner: BattleRunner | None = None
         self.monitor_hub = MonitorHub()
+        self.debug_logs = DebugLogStore(logs_dir=self.base_settings.logs_dir)
+        self.debug_logs.attach_python_logger("backend")
         self.updater = AppUpdater(app_dir=self.base_settings.data_dir.parent)
         self.chaldea_browser = ChaldeaBrowserManager(
             on_share_captured=self.monitor_hub.publish_from_thread,
@@ -73,18 +77,114 @@ class AppContext:
             return EngineStatus()
         return self.runner.status()
 
+    def _handle_runner_event(self, payload: dict[str, Any]) -> None:
+        self.debug_logs.record_runner_event(payload)
+        if payload.get("type") != "debug":
+            self.monitor_hub.publish_from_thread(payload)
+
     def start_battle(self, plan: BattlePlan, run_cfg: RunConfig) -> EngineStatus:
         if self.device is None or not self.device.stats().connected:
             raise RuntimeError("请先在顶部连接 ADB 设备后再启动刷本")
         if self.runner is not None and self.runner.is_running():
             raise RuntimeError("已有刷本任务正在运行中")
+        self.debug_logs.record(
+            "INFO",
+            "api.engine",
+            f"启动刷本请求: plan={plan.name} (id={plan.plan_id}, server={plan.server})",
+            detail={
+                "run_config": asdict(run_cfg),
+                "assist_filter": plan.assist.model_dump(),
+                "team_check": plan.team_check.model_dump(),
+            },
+        )
         self.runner = BattleRunner(
             self.device,
             self.atlas_service().cache,
             logs_dir=self.base_settings.logs_dir,
-            on_event=self.monitor_hub.publish_from_thread,
+            on_event=self._handle_runner_event,
         )
         return self.runner.start(plan, run_cfg)
+
+    def build_plan_debug_snapshot(self, plan_id: str | None) -> dict[str, Any] | None:
+        target_id = plan_id or self.engine_status().plan_id
+        if not target_id:
+            return None
+        plan = self.plan_store.get(target_id)
+        if plan is None:
+            return None
+        return {
+            "plan_id": plan.plan_id,
+            "name": plan.name,
+            "server": plan.server,
+            "quest": plan.quest.model_dump() if plan.quest else None,
+            "mystic_code": (
+                {
+                    "mc_id": plan.mystic_code.mc_id,
+                    "level": plan.mystic_code.level,
+                    "name": plan.mystic_code.name_cn or plan.mystic_code.name,
+                }
+                if plan.mystic_code
+                else None
+            ),
+            "team": [
+                {
+                    "slot": m.slot,
+                    "svt_id": m.svt_id,
+                    "name": m.name_cn or m.name,
+                    "class_name": m.class_name,
+                    "is_support": m.is_support,
+                    "is_grand": m.is_grand,
+                    "ce_id": m.ce_id,
+                    "ce_name": m.ce_name_cn or m.ce_name,
+                    "check_ce": m.check_ce,
+                    "bond_ce_id": m.bond_ce_id,
+                    "bond_ce_name": m.bond_ce_name_cn or m.bond_ce_name,
+                    "check_bond_ce": m.check_bond_ce,
+                    "grand_bond_np50": m.grand_bond_np50,
+                    "reward_ce_id": m.reward_ce_id,
+                    "reward_ce_name": m.reward_ce_name_cn or m.reward_ce_name,
+                    "check_reward_ce": m.check_reward_ce,
+                }
+                for m in plan.team
+            ],
+            "assist": plan.assist.model_dump(),
+            "team_check": plan.team_check.model_dump(),
+            "turns_count": len(plan.turns),
+            "on_card_miss": plan.on_card_miss,
+        }
+
+    def export_debug_log(
+        self, plan_id: str | None = None
+    ) -> tuple[str, Path | None, str, int]:
+        stats = self.device_stats()
+        device_info = {
+            "connected": stats.connected,
+            "model": stats.model,
+            "server": stats.server,
+            "capture_backend": stats.capture_backend,
+            "resolution": f"{stats.width}x{stats.height}",
+            "last_capture_ms": stats.last_capture_ms,
+            "error": stats.error,
+        }
+        mapper_info: dict[str, Any] | None = None
+        if self.device is not None:
+            m = self.device.mapper.metrics
+            mapper_info = {
+                "server": self.device.mapper.server,
+                "width": m.width,
+                "height": m.height,
+                "scale": round(m.scale, 5),
+                "dx": round(m.dx, 2),
+                "dy": round(m.dy, 2),
+                "extra_wide_px": round(m.extra_wide_px, 2),
+            }
+        return self.debug_logs.export_to_file(
+            server=self.current_persisted_settings().server,
+            device_info=device_info,
+            mapper_info=mapper_info,
+            engine_status=self.engine_status().to_dict(),
+            plan_snapshot=self.build_plan_debug_snapshot(plan_id),
+        )
 
     def stop_battle(self) -> EngineStatus:
         if self.runner is None:

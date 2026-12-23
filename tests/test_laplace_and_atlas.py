@@ -493,4 +493,60 @@ def test_grand_duel_servant_and_three_ce_compilation() -> None:
     assert plan.assist.check_reward_ce is True
 
 
+def test_single_enemy_raid_suppresses_bogus_enemy_target_action(tmp_path: Path) -> None:
+    import json
+
+    payload = {
+        "quest": {"id": 94199999, "phase": 1},
+        "team": {
+            "mysticCode": {"mysticCodeId": 20, "level": 10},
+            "onFieldSvts": [
+                {"svtId": 3300200, "skillLvs": [10, 10, 10], "tdLv": 1},
+                {"svtId": 200200, "skillLvs": [10, 10, 10], "tdLv": 1},
+                {"svtId": 300800, "skillLvs": [10, 10, 10], "tdLv": 5, "supportType": "friend"},
+            ],
+            "backupSvts": [None, None, None],
+        },
+        "actions": [
+            {"type": "skill", "svt": 2, "skill": 0, "options": {"enemyTarget": 1}},
+            {"type": "skill", "svt": 2, "skill": 1, "options": {"enemyTarget": 1}},
+            {"type": "attack", "attacks": [{"svt": 2, "isTD": True, "cardType": 2}], "options": {"enemyTarget": 1}},
+        ],
+    }
+
+    # 1. Without Atlas quest metadata: 1-turn replay with constant enemyTarget=1 suppresses EnemyTargetAction
+    plan_no_meta = LaplaceCompiler().compile(decode_laplace_share(json.dumps(payload)), server="CN")
+    assert not any(isinstance(a, EnemyTargetAction) for a in plan_no_meta.turns[0].actions)
+
+    # 2. With Atlas quest metadata showing 1 enemy in Wave 1: suppresses even across multi-turn Raid
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    cache.upsert_entity(
+        "quest",
+        94199999,
+        "CN",
+        {"id": 94199999, "name": "大蛇·冻土", "stages": [{"enemies": [{"id": 1}]}]},
+    )
+    provider = AtlasMetadataProvider(cache, primary_region="CN")
+    plan_meta = LaplaceCompiler().compile(
+        decode_laplace_share(json.dumps(payload)), metadata=provider, server="CN"
+    )
+    assert not any(isinstance(a, EnemyTargetAction) for a in plan_meta.turns[0].actions)
+
+    # 3. With Atlas quest metadata showing 3 enemies in Wave 1: preserves intentional target switch to slot 1!
+    cache.upsert_entity(
+        "quest",
+        94199998,
+        "CN",
+        {"id": 94199998, "name": "三敌周回", "stages": [{"enemies": [{"id": 1}, {"id": 2}, {"id": 3}]}]},
+    )
+    payload_multi = json.loads(json.dumps(payload))
+    payload_multi["quest"]["id"] = 94199998
+    plan_multi = LaplaceCompiler().compile(
+        decode_laplace_share(json.dumps(payload_multi)), metadata=provider, server="CN"
+    )
+    assert isinstance(plan_multi.turns[0].actions[0], EnemyTargetAction)
+    assert plan_multi.turns[0].actions[0].enemy_index == 1
+
+
+
 
