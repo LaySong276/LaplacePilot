@@ -723,6 +723,186 @@ def test_bond10_ce_popup_top_left_close_button(tmp_path: Path) -> None:
     assert 0 <= pt[0] <= 180 and 0 <= pt[1] <= 160
 
 
+def test_swallowed_attack_tap_retries_without_skipping_turn(tmp_path: Path) -> None:
+    """Reproduces Turn 2 (enemy_target only) where the 1st Attack tap is swallowed on Wave 2."""
+    from unittest.mock import patch
+
+    from backend.core.laplace.models import (
+        BattlePlan,
+        EnemyTargetAction,
+        SkillAction,
+        TurnPlan,
+    )
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    f_main = _make_screen_with_template(mapper, "attack_btn", "attack.png")
+    f_cards = _make_screen_with_template(mapper, "back_btn", "back.png")
+
+    plan = BattlePlan(
+        name="Turn2 Attack Retry Regression",
+        turns=[
+            TurnPlan(
+                turn_index=1,
+                expected_wave=1,
+                actions=[],
+                cards=CardSelectionPlan(
+                    slots=[CardSlotRule(kind="np", servant_slot=2, required=True)]
+                ),
+            ),
+            TurnPlan(
+                turn_index=2,
+                expected_wave=2,
+                actions=[EnemyTargetAction(enemy_index=1)],
+                cards=CardSelectionPlan(
+                    slots=[CardSlotRule(kind="np", servant_slot=0, required=True)]
+                ),
+            ),
+            TurnPlan(
+                turn_index=3,
+                expected_wave=3,
+                actions=[SkillAction(source="servant", slot=1, skill_index=0)],
+                cards=CardSelectionPlan(
+                    slots=[
+                        CardSlotRule(kind="np", servant_slot=1, required=True),
+                        CardSlotRule(kind="np", servant_slot=0, required=True),
+                    ]
+                ),
+            ),
+        ],
+    )
+
+    attack_pt = mapper.get_point("attack_btn")
+
+    class _SwallowAttackDriver(_FakeDriver):
+        def __init__(self, swallow_count: int) -> None:
+            super().__init__([f_main])
+            self.swallow_remaining = swallow_count
+            self.attack_taps = 0
+            self.in_cards = False
+
+        def capture(self) -> np.ndarray:
+            return f_cards if self.in_cards else f_main
+
+        def tap(self, x: int, y: int) -> None:
+            self.taps.append((x, y))
+            if (x, y) == attack_pt:
+                self.attack_taps += 1
+                if self.swallow_remaining > 0:
+                    self.swallow_remaining -= 1
+                else:
+                    self.in_cards = True
+
+    # Case 1: 1st Attack tap on Turn 2 is swallowed -> retries Attack inside Turn 2 & enters cards!
+    drv1 = _SwallowAttackDriver(swallow_count=1)
+    events1: list[dict] = []
+    runner1 = BattleRunner(drv1, cache, logs_dir=tmp_path, on_event=events1.append)
+    runner1._turn_counter = 1  # Already completed Turn 1
+    runner1._last_np_gauges = [0, 20, 20]  # Stale Turn 1 NP gauge must NOT block Turn 2 NP!
+
+    with (
+        patch.object(runner1, "_sleep", return_value=None),
+        patch.object(
+            runner1,
+            "_wait_for_stage",
+            side_effect=lambda exp, timeout=10.0: drv1.in_cards if exp == "battle_cards" else True,
+        ),
+    ):
+        runner1._handle_battle_main(plan, 2, runner1._last_np_gauges, RunConfig(action_delay_sec=0.01))
+
+    assert runner1._turn_counter == 2  # Never jumped to Turn 3!
+    assert drv1.attack_taps == 2  # Retried Attack once and entered battle_cards
+    assert drv1.in_cards is True
+    # Stale Turn 1 [0, 20, 20] was refreshed to [None, None, None] from post-skill frame
+    assert runner1._last_np_gauges == [None, None, None]
+
+    # Case 2: Even if ALL 4 retries miss and main loop re-enters _handle_battle_main on Wave 2,
+    # _turn_counter must STAY at 2 (never execute Turn 3 skills on Wave 2)!
+    drv2 = _SwallowAttackDriver(swallow_count=4)
+    events2: list[dict] = []
+    runner2 = BattleRunner(drv2, cache, logs_dir=tmp_path, on_event=events2.append)
+    runner2._turn_counter = 1
+
+    with (
+        patch.object(runner2, "_sleep", return_value=None),
+        patch.object(
+            runner2,
+            "_wait_for_stage",
+            side_effect=lambda exp, timeout=10.0: drv2.in_cards if exp == "battle_cards" else True,
+        ),
+    ):
+        runner2._handle_battle_main(plan, 2, [None, None, None], RunConfig(action_delay_sec=0.01))
+        assert runner2._turn_counter == 2
+        assert drv2.in_cards is False
+        # Re-entering battle_main must retry Attack for Turn 2 instead of advancing to Turn 3!
+        runner2._handle_battle_main(plan, 2, [None, None, None], RunConfig(action_delay_sec=0.01))
+
+    assert runner2._turn_counter == 2
+    assert drv2.in_cards is True
+    assert not any("执行 Turn 3" in str(e.get("message", "")) for e in events2)
+
+
+def test_battle_cards_retries_missed_np_tap_before_command_fallback(tmp_path: Path) -> None:
+    """If the 1st tap on an NP card is swallowed, retry the NP tap instead of dropping to 3 cmds."""
+    from unittest.mock import patch
+
+    from backend.core.laplace.models import BattlePlan, TurnPlan
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    f_cards = _make_screen_with_template(mapper, "back_btn", "back.png")
+    f_anim = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    np0_pt = mapper.get_point("np_cards", 0)
+
+    class _SwallowFirstNpDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([f_cards])
+            self.np0_taps = 0
+            self.left_cards = False
+
+        def capture(self) -> np.ndarray:
+            return f_anim if self.left_cards else f_cards
+
+        def tap(self, x: int, y: int) -> None:
+            self.taps.append((x, y))
+            if (x, y) == np0_pt:
+                self.np0_taps += 1
+                # 1st tap swallowed by animation; 2nd retry tap registers and leaves battle_cards!
+                if self.np0_taps >= 2:
+                    self.left_cards = True
+
+    plan = BattlePlan(
+        name="NP Retry Test",
+        turns=[
+            TurnPlan(
+                turn_index=2,
+                expected_wave=2,
+                actions=[],
+                cards=CardSelectionPlan(
+                    slots=[CardSlotRule(kind="np", servant_slot=0, required=True)]
+                ),
+            )
+        ],
+    )
+
+    drv = _SwallowFirstNpDriver()
+    events: list[dict] = []
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+    runner._turn_counter = 2
+    runner._turn_actions_done = True
+
+    with patch.object(runner, "_sleep", return_value=None):
+        stopped = runner._handle_battle_cards(f_cards, plan, [None, None, None], RunConfig())
+
+    assert stopped is False
+    assert drv.np0_taps == 2
+    assert drv.left_cards is True
+    assert runner._turn_actions_done is False
+    assert any("优先补点计划宝具卡" in str(e.get("message", "")) for e in events)
+    assert not any("降级重选 3 张指令卡" in str(e.get("message", "")) for e in events)
+
+
+
 
 
 

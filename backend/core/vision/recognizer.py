@@ -745,10 +745,17 @@ class BattleVision:
 
                 best_d: int | None = None
                 best_score = -1.0
-                for d, tpl, msk in digit_tpls:
+                # Hundreds place in FGO NP gauge can only be 1..3 (100%..300%) and glows brightly
+                digit_candidates = (
+                    [(d, tpl, msk) for d, tpl, msk in digit_tpls if d in (1, 2, 3)]
+                    if place == 2
+                    else digit_tpls
+                )
+                place_thresh = max(0.55, thresh - 0.12) if place == 2 else thresh
+                for d, tpl, msk in digit_candidates:
                     if tpl is None:
                         continue
-                    hit = match_template(roi, tpl, mask=msk, threshold=thresh, scale=1.0)
+                    hit = match_template(roi, tpl, mask=msk, threshold=place_thresh, scale=1.0)
                     if hit is not None and hit[0] > best_score:
                         best_score = hit[0]
                         best_d = d
@@ -770,6 +777,11 @@ class BattleVision:
                     break
 
             if digits_found[0] is None:
+                results.append(None)
+            elif digits_found[1] == 0 and digits_found[2] is None:
+                # FGO never renders leading-zero 2-digit NP (e.g. '00%' or '05%'):
+                # a matched tens '0' with missing hundreds digit means >=100% whose '1'/'2'/'3'
+                # missed matching — report None (uncertain) instead of falsely reporting 0%..9%!
                 results.append(None)
             else:
                 val = (

@@ -325,3 +325,42 @@ def test_verify_team_ce_matching_and_mismatch(tmp_path: Path) -> None:
     assert ok_bad is False and score_bad < 0.62
 
 
+def test_detect_np_gauges_handles_100_percent_and_missing_hundreds_digit() -> None:
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = BattleVision(mapper)
+    ui_jp = PROJECT_ROOT / "backend" / "assets" / "ui" / "jp"
+    d0 = load_image(ui_jp / "digits" / "0.png")
+    d1 = load_image(ui_jp / "digits" / "1.png")
+    assert d0 is not None and d1 is not None
+
+    cfg = mapper.layout["rois"]["np_digits"]
+    base_x1 = int(cfg["base_x1"])
+    y1 = int(cfg["y1"])
+    stride = int(cfg["servant_stride"])
+    step_dx = int(cfg["digit_step_dx"])
+
+    # Slot 0: crisp '100' -> 100
+    # Slot 1: '00' with missing hundreds digit (simulates glowing 100% missing '1') -> None (NOT 0!)
+    # Slot 2: single '0' -> 0
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    def _stamp(svt_i: int, place: int, tpl: np.ndarray) -> None:
+        vx1 = base_x1 + svt_i * stride - place * step_dx + 2
+        vy1 = y1 + 2
+        h, w = tpl.shape[:2]
+        frame[vy1 : vy1 + h, vx1 : vx1 + w] = tpl
+
+    _stamp(0, 0, d0)
+    _stamp(0, 1, d0)
+    _stamp(0, 2, d1)
+
+    _stamp(1, 0, d0)
+    _stamp(1, 1, d0)
+
+    _stamp(2, 0, d0)
+
+    nps, _ = vision.detect_np_gauges(frame)
+    assert nps == [100, None, 0]
+
+
+

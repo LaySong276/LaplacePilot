@@ -98,6 +98,7 @@ class BattleRunner:
 
         # Per-run dynamic state
         self._turn_counter = 0
+        self._turn_actions_done = False
         self._live_frontline_ids: list[int | None] = [None, None, None]
         self._live_backline_ids: list[int | None] = [None, None, None]
         self._live_support_slot: int | None = None
@@ -163,6 +164,7 @@ class BattleRunner:
 
     def _reset_battle_state(self, plan: BattlePlan) -> None:
         self._turn_counter = 0
+        self._turn_actions_done = False
         self._assist_scroll_count = 0
         self._assist_tab_checked_extra = False
         self._assist_tab_checked_all = False
@@ -227,11 +229,10 @@ class BattleRunner:
                 stage: BattleStage = analysis.stage
                 if stage != "unknown":
                     self._last_known_stage = stage
-                if analysis.np_gauges:
-                    self._last_np_gauges = [
-                        g if g is not None else self._last_np_gauges[i]
-                        for i, g in enumerate(analysis.np_gauges[:3])
-                    ]
+                # Only trust NP gauges read on battle_main (battle_cards hides the bottom NP bar);
+                # replace rather than preserving stale <100% values from earlier turns.
+                if stage == "battle_main" and analysis.np_gauges:
+                    self._last_np_gauges = list(analysis.np_gauges[:3])
                 if self._live_support_slot is None and analysis.support_slot is not None:
                     self._live_support_slot = analysis.support_slot
                 self._update_status(
@@ -974,33 +975,85 @@ class BattleRunner:
         np_gauges: list[int | None],
         cfg: RunConfig,
     ) -> None:
-        self._turn_counter += 1
-        self._update_status(current_turn=self._turn_counter)
+        if not self._turn_actions_done:
+            # Brief settle delay so Wave 2/3 entry animations unlock before tapping target/skills/Attack
+            settle_sec = min(0.45, max(0.0, cfg.action_delay_sec * 1.4))
+            if settle_sec > 0:
+                self._sleep(settle_sec)
+            if self._stop_event.is_set():
+                return
 
-        turn_plan = self._select_turn_plan(plan, self._turn_counter, wave)
-        if turn_plan is not None:
-            total_acts = len(turn_plan.actions)
-            self._update_status(current_action_index=0, current_turn_actions=total_acts)
-            self._emit(
-                "log",
-                f"执行 Turn {self._turn_counter}（第 {wave or '?'} 面，{total_acts} 步技能操作）",
-            )
-            for idx, act in enumerate(turn_plan.actions, start=1):
-                if self._stop_event.is_set():
-                    return
-                self._update_status(current_action_index=idx)
-                self._execute_action(act, cfg)
+            self._turn_counter += 1
+            self._update_status(current_turn=self._turn_counter)
+
+            turn_plan = self._select_turn_plan(plan, self._turn_counter, wave)
+            if turn_plan is not None:
+                total_acts = len(turn_plan.actions)
+                self._update_status(current_action_index=0, current_turn_actions=total_acts)
+                self._emit(
+                    "log",
+                    f"执行 Turn {self._turn_counter}（第 {wave or '?'} 面，{total_acts} 步技能操作）",
+                )
+                for idx, act in enumerate(turn_plan.actions, start=1):
+                    if self._stop_event.is_set():
+                        return
+                    self._update_status(current_action_index=idx)
+                    self._execute_action(act, cfg)
+            else:
+                self._update_status(current_action_index=0, current_turn_actions=0)
+                self._emit(
+                    "log",
+                    f"进入补刀回合 Turn {self._turn_counter}（使用兜底策略 {plan.extra_turn_fallback}）",
+                )
+            self._turn_actions_done = True
         else:
-            self._update_status(current_action_index=0, current_turn_actions=0)
+            # Previous Attack tap did not reach battle_cards; retry Attack WITHOUT advancing turn!
             self._emit(
                 "log",
-                f"进入补刀回合 Turn {self._turn_counter}（使用兜底策略 {plan.extra_turn_fallback}）",
+                f"Turn {self._turn_counter} 尚未进入选卡界面，重试点击 Attack（不跳过当前回合）",
             )
 
-        # Open card selection screen
+        # Refresh post-skill NP gauges right before opening battle_cards
+        post_frame = self.device.capture()
+        post_stage, _ = self.vision.detect_stage(post_frame)
+        if post_stage == "battle_cards":
+            return
+        if post_stage == "battle_main":
+            fresh_nps, _ = self.vision.detect_np_gauges(post_frame)
+            if fresh_nps:
+                self._last_np_gauges = list(fresh_nps[:3])
+
+        # Open card selection screen with retry so a single swallowed Attack tap never skips a turn
+        self._open_battle_cards(cfg)
+
+    def _open_battle_cards(self, cfg: RunConfig, *, max_attempts: int = 4) -> bool:
         ax, ay = self.device.mapper.get_point("attack_btn")
-        self.device.tap(ax, ay)
-        self._wait_for_stage("battle_cards", timeout=6.0)
+        for attempt in range(max_attempts):
+            if self._stop_event.is_set():
+                return False
+            if attempt > 0:
+                check_frame = self.device.capture()
+                cur_stage, _ = self.vision.detect_stage(check_frame)
+                if cur_stage == "battle_cards":
+                    return True
+                close_pt = self.vision.detect_stray_popup_close(check_frame)
+                if close_pt is not None:
+                    self._emit("log", "点击 Attack 前检测到意外弹窗，已自动关闭并重试")
+                    self.device.tap(*close_pt)
+                    self._sleep(0.35)
+                else:
+                    self._emit(
+                        "log",
+                        f"Turn {self._turn_counter} 点击 Attack 未响应，第 {attempt + 1}/{max_attempts} 次重试",
+                    )
+            self.device.tap(ax, ay)
+            if self._wait_for_stage("battle_cards", timeout=1.8):
+                # Let NP & command cards finish sliding in so the 1st tap (usually NP) is never dropped
+                card_settle = min(0.45, max(0.0, cfg.action_delay_sec * 1.6))
+                if card_settle > 0:
+                    self._sleep(card_settle)
+                return True
+        return False
 
     def _execute_action(self, act: Any, cfg: RunConfig) -> None:
         if isinstance(act, EnemyTargetAction):
@@ -1143,10 +1196,22 @@ class BattleRunner:
             self.device.tap(x, y)
             self._sleep(0.22)
 
-        # Wait briefly and verify card screen dismissed; retry with fallback if stuck
+        # Wait briefly and verify card screen dismissed; retry planned NP first before command fallback
         self._sleep(1.0)
         next_frame = self.device.capture()
         stage, _ = self.vision.detect_stage(next_frame)
+        if stage == "battle_cards":
+            np_picks = [p for p in picks if p.kind == "np"]
+            if np_picks:
+                self._emit("log", "出卡未离开选卡界面，优先补点计划宝具卡")
+                for np_pick in np_picks:
+                    nx, ny = self.device.mapper.get_point("np_cards", np_pick.index)
+                    self.device.tap(nx, ny)
+                    self._sleep(0.25)
+                self._sleep(0.9)
+                next_frame = self.device.capture()
+                stage, _ = self.vision.detect_stage(next_frame)
+
         if stage == "battle_cards":
             self._emit("log", "出卡未离开选卡界面，触发降级重选 3 张指令卡")
             fallback_picks = self.card_picker.pick_cards(
@@ -1159,6 +1224,8 @@ class BattleRunner:
         else:
             has_np = any(p.kind == "np" for p in picks)
             self._sleep(4.5 if has_np else 2.0)
+
+        self._turn_actions_done = False
         return False
 
     def _record_completed_run(self, plan: BattlePlan, cfg: RunConfig) -> bool:
