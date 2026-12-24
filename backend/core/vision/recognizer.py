@@ -176,10 +176,39 @@ class BattleVision:
 
     def detect_stage(self, frame: np.ndarray) -> tuple[BattleStage, list[DetectionBox]]:
         boxes: list[DetectionBox] = []
+        # 1) Highest priority: modal "Data Update" popup can appear over Assist/Team/Battle screens
+        upd_hit = self._match_in_roi(
+            frame, "data_update_dialog", "data_update.png", threshold=0.78
+        )
+        if upd_hit is not None:
+            score, rect = upd_hit
+            boxes.append(
+                DetectionBox(
+                    label="Data Update",
+                    rect=rect,
+                    score=score,
+                    category="stage",
+                    color_bgr=COLOR_STAGE,
+                )
+            )
+            return "data_update", boxes
+
+        # 2) Network disconnect retry dialog ('やり直す / 重试') — handles both 2-button right & 1-button center
+        reconn_hit = self.detect_reconnect_button(frame)
+        if reconn_hit is not None:
+            score, rect = reconn_hit
+            boxes.append(
+                DetectionBox(
+                    label="Reconnect",
+                    rect=rect,
+                    score=score,
+                    category="stage",
+                    color_bgr=COLOR_STAGE,
+                )
+            )
+            return "connecting", boxes
+
         checks: list[tuple[BattleStage, str, str, float, str]] = [
-            # Highest priority: modal "Data Update" popup can appear over Assist/Team/Battle screens
-            ("data_update", "data_update_dialog", "data_update.png", 0.78, "Data Update"),
-            ("connecting", "reconnect", "reconnect.png", 0.76, "Reconnect"),
             ("connecting", "connecting", "connecting.png", 0.76, "Connecting"),
             ("apple", "apple_dialog", "apple_close.png", 0.76, "AP Dialog"),
             ("quest_confirm", "quest_confirm_btn", "grantrwks.png", 0.78, "Quest Confirm"),
@@ -226,6 +255,118 @@ class BattleVision:
             return "settlement", boxes
 
         return "unknown", boxes
+
+    def detect_reconnect_button(self, frame: np.ndarray) -> tuple[float, Rect] | None:
+        """Detect the 'やり直す / 重试' network retry button (never matches left 'タイトルへ').
+
+        Checks the tight right-side 2-button ROI first, then falls back to `reconnect_wide`
+        to handle centered 1-button or vertically shifted communication error dialogs.
+        """
+        hit = self._match_in_roi(frame, "reconnect", "reconnect.png", threshold=0.74)
+        if hit is not None:
+            return hit
+        if "reconnect_wide" in self.mapper.layout.get("rois", {}):
+            return self._match_in_roi(frame, "reconnect_wide", "reconnect.png", threshold=0.78)
+        return None
+
+    def detect_battle_menu_button(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Detect the in-battle 'バトルメニュー / 战斗菜单' button and return its tap center."""
+        hit = self._match_in_roi(frame, "battle_menu_btn", "fight_menu_button.png", threshold=0.72)
+        if hit is None:
+            return None
+        _, rect = hit
+        return ((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+
+    def is_battle_menu_open(self, frame: np.ndarray) -> bool:
+        """Return True if the Battle Menu modal ('撤退する / 撤退') is currently open."""
+        return (
+            self._match_in_roi(frame, "battle_menu_panel", "fight_menu.png", threshold=0.76)
+            is not None
+        )
+
+    def detect_battle_menu_close(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Detect the Battle Menu modal's top-right 'X' close button and return its tap center."""
+        x_tpl = self._ui_tpl("x.png")
+        if x_tpl is None:
+            return None
+        roi_rect = self.mapper.get_roi("battle_menu_close")
+        roi = crop_roi(frame, roi_rect)
+        base_scale = self.mapper.metrics.scale
+        best_hit: tuple[float, Rect] | None = None
+        for mul in (0.85, 1.0):
+            hit = match_template(roi, x_tpl, threshold=0.78, scale=base_scale * mul)
+            if hit is not None and (best_hit is None or hit[0] > best_hit[0]):
+                best_hit = hit
+        if best_hit is None:
+            return None
+        _, local_rect = best_hit
+        abs_rect = _offset_rect(roi_rect, local_rect)
+        return ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
+
+    def detect_skill_confirm_state(
+        self, frame: np.ndarray
+    ) -> tuple[Literal["on", "off", "unknown"], tuple[int, int] | None]:
+        """Inspect 'スキル使用確認 / 技能使用确认' toggle inside the Battle Menu modal."""
+        on_tpl = self._ui_tpl("on.png")
+        off_tpl = self._ui_tpl("off.png")
+        if on_tpl is None and off_tpl is None:
+            return "unknown", None
+        roi_rect = self.mapper.get_roi("skill_confirm_toggle")
+        roi = crop_roi(frame, roi_rect)
+        scale = self.mapper.metrics.scale
+
+        on_hit = (
+            match_template(roi, on_tpl, threshold=0.70, scale=scale) if on_tpl is not None else None
+        )
+        off_hit = (
+            match_template(roi, off_tpl, threshold=0.70, scale=scale)
+            if off_tpl is not None
+            else None
+        )
+        on_score = on_hit[0] if on_hit is not None else -1.0
+        off_score = off_hit[0] if off_hit is not None else -1.0
+
+        if on_hit is not None and on_score > off_score:
+            abs_rect = _offset_rect(roi_rect, on_hit[1])
+            return "on", ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
+        if off_hit is not None and off_score >= on_score:
+            abs_rect = _offset_rect(roi_rect, off_hit[1])
+            return "off", ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
+        return "unknown", None
+
+    def detect_battle_speed_state(
+        self, frame: np.ndarray
+    ) -> tuple[Literal["fast", "normal", "unknown"], tuple[int, int] | None]:
+        """Inspect top-right 'BATTLE SPEED' indicator on battle_cards (`▶▶` fast vs `▶` normal)."""
+        fast_tpl = self._ui_tpl("speed_on.png")
+        normal_tpl = self._ui_tpl("speed_off.png")
+        if fast_tpl is None and normal_tpl is None:
+            return "unknown", None
+        roi_rect = self.mapper.get_roi("battle_speed")
+        roi = crop_roi(frame, roi_rect)
+        scale = self.mapper.metrics.scale
+
+        # Grayscale matching keeps triangle shape recognition invariant to stage background hue
+        fast_hit = (
+            match_template(roi, fast_tpl, threshold=0.70, scale=scale, gray=True)
+            if fast_tpl is not None
+            else None
+        )
+        normal_hit = (
+            match_template(roi, normal_tpl, threshold=0.70, scale=scale, gray=True)
+            if normal_tpl is not None
+            else None
+        )
+        fast_score = fast_hit[0] if fast_hit is not None else -1.0
+        normal_score = normal_hit[0] if normal_hit is not None else -1.0
+
+        if normal_hit is not None and normal_score > fast_score + 0.05:
+            abs_rect = _offset_rect(roi_rect, normal_hit[1])
+            return "normal", ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
+        if fast_hit is not None and fast_score >= normal_score:
+            abs_rect = _offset_rect(roi_rect, fast_hit[1])
+            return "fast", ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
+        return "unknown", None
 
     def detect_run_again(self, frame: np.ndarray) -> tuple[float, Rect] | None:
         """Multi-scale detection of the 'Run Again' (连续出击) button inside `run_again_btn` ROI."""

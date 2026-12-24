@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "laplace-pilot"
-version = "0.1.9"
+version = "0.1.10"
 description = "Modern FGO automation framework powered by Chaldea Laplace replay compilation and Atlas Academy on-demand assets"
 readme = "docs/ARCHITECTURE.md"
 requires-python = ">=3.11"

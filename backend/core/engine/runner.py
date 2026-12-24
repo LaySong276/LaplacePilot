@@ -44,6 +44,8 @@ class RunConfig:
     on_card_miss: CardMissPolicy | None = None
     action_delay_sec: float = 0.25
     stuck_timeout_sec: float = 45.0
+    auto_restart_on_stuck: bool = False
+    check_first_battle_settings: bool = True
     max_assist_scrolls: int = 20
 
 
@@ -113,6 +115,8 @@ class BattleRunner:
         self._assist_tab_checked_all = False
         self._assist_any_tap_streak = 0
         self._team_checked_once = False
+        self._skill_confirm_checked = False
+        self._battle_speed_checked = False
         self._saw_settlement = False
         self._last_known_stage: BattleStage = "unknown"
         self._last_logged_stage: BattleStage | None = None
@@ -121,6 +125,8 @@ class BattleRunner:
         self._run_durations: list[float] = []
         self._last_frame_sig: np.ndarray | None = None
         self._last_change_ts = 0.0
+        self._loading_wait_since: float | None = None
+        self._loading_wait_last_log = 0.0
 
     def status(self) -> EngineStatus:
         with self._lock:
@@ -138,6 +144,10 @@ class BattleRunner:
         self._alert_triggered = False
         self._run_durations.clear()
         self._team_checked_once = False
+        self._skill_confirm_checked = False
+        self._battle_speed_checked = False
+        self._loading_wait_since = None
+        self._loading_wait_last_log = 0.0
         self._reset_battle_state(plan)
 
         with self._lock:
@@ -249,7 +259,6 @@ class BattleRunner:
         try:
             while not self._stop_event.is_set():
                 frame = self.device.capture()
-                self._check_stuck_watchdog(frame, cfg)
 
                 analysis = self.vision.analyze_frame(
                     frame,
@@ -288,6 +297,11 @@ class BattleRunner:
                 )
                 if stage_changed:
                     self._emit("progress", "")
+
+                # Evaluate watchdog AFTER stage detection so connecting/loading/reconnect dialogs
+                # are handled first and never falsely force-restart the game to Title Screen.
+                if self._check_stuck_watchdog(frame, stage, cfg):
+                    break
 
                 if stage == "data_update":
                     self._handle_data_update()
@@ -356,30 +370,107 @@ class BattleRunner:
             self._update_status(state="error", last_error=str(exc), last_message=f"异常中止: {exc}")
             self._emit("error", f"刷本异常中止: {exc}")
 
-    def _check_stuck_watchdog(self, frame: np.ndarray, cfg: RunConfig) -> None:
+    def _save_stuck_snapshot(self, frame: np.ndarray) -> Path | None:
+        if not self.logs_dir:
+            return None
+        stuck_dir = self.logs_dir / "stuck"
+        stuck_dir.mkdir(parents=True, exist_ok=True)
+        out_path = stuck_dir / f"stuck_{int(time.time())}.png"
+        ok, buf = cv2.imencode(".png", frame)
+        if ok:
+            out_path.write_bytes(buf.tobytes())
+            return out_path
+        return None
+
+    def _check_stuck_watchdog(
+        self, frame: np.ndarray, stage: BattleStage, cfg: RunConfig
+    ) -> bool:
+        now = time.monotonic()
         tiny = cv2.resize(frame, (96, 54), interpolation=cv2.INTER_AREA)
+
+        # Never force-restart during active network loading / connecting / data update screens:
+        # JP server loading & timeout-to-reconnect commonly exceed 45s while only tiny Fou animates.
+        if stage in ("connecting", "loading", "data_update"):
+            self._last_frame_sig = tiny
+            self._last_change_ts = now
+            if stage in ("connecting", "loading"):
+                if self._loading_wait_since is None:
+                    self._loading_wait_since = now
+                    self._loading_wait_last_log = now
+                elif (now - self._loading_wait_last_log) >= max(15.0, cfg.stuck_timeout_sec):
+                    waited = int(now - self._loading_wait_since)
+                    self._emit(
+                        "log",
+                        f"画面持续处于加载/通信中（已等待 {waited}s），继续等待网络恢复或「やり直す / 重试」弹窗...",
+                    )
+                    self._loading_wait_last_log = now
+            return False
+
+        self._loading_wait_since = None
+
         if self._last_frame_sig is None:
             self._last_frame_sig = tiny
-            self._last_change_ts = time.monotonic()
-            return
+            self._last_change_ts = now
+            return False
 
         diff = float(np.mean(np.abs(tiny.astype(np.float32) - self._last_frame_sig.astype(np.float32))))
         if diff > 2.0:
             self._last_frame_sig = tiny
-            self._last_change_ts = time.monotonic()
-            return
+            self._last_change_ts = now
+            return False
 
-        if (time.monotonic() - self._last_change_ts) > cfg.stuck_timeout_sec:
-            if self.logs_dir:
-                stuck_dir = self.logs_dir / "stuck"
-                stuck_dir.mkdir(parents=True, exist_ok=True)
-                cv2.imwrite(str(stuck_dir / f"stuck_{int(time.time())}.png"), frame)
-            self._emit("log", f"画面超过 {cfg.stuck_timeout_sec:.0f}s 无变化，尝试重启恢复...")
+        if (now - self._last_change_ts) <= cfg.stuck_timeout_sec:
+            return False
+
+        # Final safeguard: if a 'やり直す / 重试' dialog is visible, click it instead of treating as stuck!
+        reconn_hit = self.vision.detect_reconnect_button(frame)
+        if reconn_hit is not None:
+            _, rect = reconn_hit
+            x, y = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+            self.device.tap(x, y)
+            self._last_change_ts = now
+            self._emit("log", "检测到网络重连提示，已点击「やり直す / 重试」")
+            self._sleep(1.5)
+            return False
+
+        self._save_stuck_snapshot(frame)
+
+        if cfg.auto_restart_on_stuck:
+            self._emit("log", f"画面超过 {cfg.stuck_timeout_sec:.0f}s 无变化，按设置尝试重启恢复...")
             self.device.restart_game()
             with self._lock:
                 self._status.stuck_restarts += 1
             self._last_change_ts = time.monotonic()
             self._sleep(8.0)
+            return False
+
+        # Safe default: pause with alert instead of force-restarting FGO into Title Screen loop
+        title = "画面长时间无变化，已自动暂停"
+        detail = (
+            f"画面已超过 {cfg.stuck_timeout_sec:.0f} 秒无变化（当前阶段：{stage}）。\n"
+            "为避免强制重启游戏退回标题画面导致卡死，已自动暂停并保存诊断截图。\n"
+            "请检查游戏画面（如网络弹窗、公告或意外界面）后重新启动刷本。"
+        )
+        self._alert_triggered = True
+        self._stop_event.set()
+        self._update_status(
+            state="paused_alert",
+            last_message=title,
+            last_error=f"画面超过 {cfg.stuck_timeout_sec:.0f}s 无变化（stage={stage}）",
+            alert_title=title,
+            alert_detail=detail,
+        )
+        self._emit(
+            "alert",
+            title,
+            extra={
+                "title": title,
+                "detail": detail,
+                "reason": "screen_stuck",
+                "stage": stage,
+            },
+        )
+        return True
 
     def _handle_data_update(self) -> None:
         title = "检测到游戏数据更新，已自动暂停"
@@ -407,9 +498,9 @@ class BattleRunner:
         )
 
     def _handle_connecting(self, frame: np.ndarray) -> None:
-        # Tap exact matched 'やり直す / 重试' button repeatedly until reconnected;
+        # Tap exact matched 'やり直す / 重试' button repeatedly until reconnected (never 'タイトルへ');
         # reset stuck watchdog timer so prolonged JP network retries don't force-restart the app.
-        hit = self.vision._match_in_roi(frame, "reconnect", "reconnect.png", threshold=0.74)
+        hit = self.vision.detect_reconnect_button(frame)
         if hit is not None:
             _, rect = hit
             x, y = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
@@ -1152,6 +1243,121 @@ class BattleRunner:
             return f"{who} S{act.skill_index + 1}{target_suffix}"
         return "技能操作"
 
+    def _ensure_battle_speed_fast(self, frame: np.ndarray) -> None:
+        """Ensure top-right BATTLE SPEED toggle is set to fast-forward (`▶▶`) once per session."""
+        if self._battle_speed_checked:
+            return
+        state, pt = self.vision.detect_battle_speed_state(frame)
+        if state == "unknown":
+            return
+        if state == "normal":
+            tx, ty = pt if pt is not None else self.device.mapper.get_point("battle_speed_btn")
+            self._emit("log", "初次入战检测：「BATTLE SPEED」当前为等速（▶），自动切换为倍速快进（▶▶）")
+            self.device.tap(tx, ty)
+            self._sleep(0.4)
+            recheck = self.device.capture()
+            state2, pt2 = self.vision.detect_battle_speed_state(recheck)
+            if state2 == "normal":
+                tx2, ty2 = pt2 if pt2 is not None else (tx, ty)
+                self.device.tap(tx2, ty2)
+                self._sleep(0.35)
+            self._battle_speed_checked = True
+            return
+        self._emit("log", "初次入战检测：「BATTLE SPEED」已处于倍速快进（▶▶）")
+        self._battle_speed_checked = True
+
+    def _ensure_first_battle_settings(
+        self,
+        plan: BattlePlan,
+        wave: int | None,
+        cfg: RunConfig,
+    ) -> None:
+        """On first battle entry of a session (BBChannel-style), verify two critical FGO settings:
+        1. 'スキル使用確認 / 技能使用确认' is OFF inside Battle Menu (otherwise skill taps open modals).
+        2. 'BATTLE SPEED' is ON (`▶▶` fast-forward) on battle_cards before executing Turn 1 skills.
+        """
+        if not cfg.check_first_battle_settings:
+            return
+        if self._skill_confirm_checked and self._battle_speed_checked:
+            return
+
+        cur = self.device.capture()
+        menu_already_open = self.vision.is_battle_menu_open(cur)
+        menu_btn_pt = None if menu_already_open else self.vision.detect_battle_menu_button(cur)
+
+        # 1) Check & turn OFF 'スキル使用確認 / 技能使用确认' in Battle Menu
+        if not self._skill_confirm_checked and (menu_already_open or menu_btn_pt is not None):
+            menu_frame = cur
+            menu_open = menu_already_open
+            if not menu_open and menu_btn_pt is not None:
+                self._emit("log", "初次入战检测：打开战斗菜单检查「スキル使用確認 / 技能使用确认」")
+                self.device.tap(*menu_btn_pt)
+                open_deadline = time.monotonic() + 2.5
+                while not self._stop_event.is_set() and time.monotonic() < open_deadline:
+                    self._sleep(0.25)
+                    menu_frame = self.device.capture()
+                    if self.vision.is_battle_menu_open(menu_frame):
+                        menu_open = True
+                        break
+
+            if menu_open and not self._stop_event.is_set():
+                sc_state, sc_pt = self.vision.detect_skill_confirm_state(menu_frame)
+                if sc_state == "on":
+                    tx, ty = (
+                        sc_pt
+                        if sc_pt is not None
+                        else self.device.mapper.get_point("skill_confirm_toggle")
+                    )
+                    self._emit(
+                        "log",
+                        "初次入战检测：「スキル使用確認 / 技能使用确认」当前为开启状态，自动点击关闭",
+                    )
+                    self.device.tap(tx, ty)
+                    self._sleep(0.4)
+                    recheck = self.device.capture()
+                    sc_state2, sc_pt2 = self.vision.detect_skill_confirm_state(recheck)
+                    if sc_state2 == "on":
+                        tx2, ty2 = sc_pt2 if sc_pt2 is not None else (tx, ty)
+                        self.device.tap(tx2, ty2)
+                        self._sleep(0.4)
+                        recheck = self.device.capture()
+                    menu_frame = recheck
+                elif sc_state == "off":
+                    self._emit("log", "初次入战检测：「スキル使用確認 / 技能使用确认」已处于关闭状态")
+
+                close_pt = (
+                    self.vision.detect_battle_menu_close(menu_frame)
+                    or self.device.mapper.get_point("battle_menu_close")
+                )
+                self.device.tap(*close_pt)
+                close_deadline = time.monotonic() + 2.5
+                while not self._stop_event.is_set() and time.monotonic() < close_deadline:
+                    self._sleep(0.25)
+                    after_close = self.device.capture()
+                    if not self.vision.is_battle_menu_open(after_close):
+                        break
+                self._sleep(0.25)
+
+            self._skill_confirm_checked = True
+
+        if self._stop_event.is_set() or self._battle_speed_checked:
+            return
+
+        # 2) Check & enable 'BATTLE SPEED' (`▶▶`) before Turn 1 skills so skill animations run at 2x
+        # If Turn 1 has no actions at all, skip Attack->Back round-trip and let _handle_battle_cards check it.
+        first_turn = self._select_turn_plan(plan, 1, wave)
+        if first_turn is not None and not first_turn.actions:
+            return
+        if not menu_already_open and menu_btn_pt is None:
+            return
+
+        if self._open_battle_cards(cfg, max_attempts=2) and not self._stop_event.is_set():
+            self._ensure_battle_speed_fast(self.device.capture())
+            bx, by = self.device.mapper.get_point("back_btn")
+            self.device.tap(bx, by)
+            self._wait_for_stage("battle_main", timeout=3.0)
+            self._sleep(0.25)
+
     def _handle_battle_main(
         self,
         plan: BattlePlan,
@@ -1167,6 +1373,11 @@ class BattleRunner:
                 self._sleep(settle_sec)
             if self._stop_event.is_set():
                 return
+
+            if self._turn_counter == 0:
+                self._ensure_first_battle_settings(plan, wave, cfg)
+                if self._stop_event.is_set():
+                    return
 
             self._turn_counter += 1
             self._update_status(
@@ -1395,7 +1606,7 @@ class BattleRunner:
                 )
                 self.device.tap(sx, sy)
 
-            self._sleep(0.35)
+            self._sleep(0.45 if target_pt is not None else 0.35)
             if target_pt is not None:
                 self.device.tap(*target_pt)
 
@@ -1413,6 +1624,8 @@ class BattleRunner:
         np_gauges: list[int | None],
         cfg: RunConfig,
     ) -> bool:
+        if cfg.check_first_battle_settings and not self._battle_speed_checked:
+            self._ensure_battle_speed_fast(frame)
         cards, _ = self.vision.recognize_command_cards(
             frame,
             self._live_frontline_ids,

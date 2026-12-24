@@ -1040,6 +1040,251 @@ def test_enemy_target_coordinates_match_fgo_right_to_left_order() -> None:
         assert p0[0] > p1[0] > p2[0]
 
 
+def test_loading_and_reconnect_never_restart_game_and_handle_centered_retry(tmp_path: Path) -> None:
+    """Prolonged JP loading or disconnect dialogs must wait/click 'やり直す', never force-restart."""
+    from unittest.mock import patch
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+
+    class _CountingDriver(_FakeDriver):
+        def __init__(self, frames: list[np.ndarray]) -> None:
+            super().__init__(frames)
+            self.restarts = 0
+
+        def restart_game(self) -> None:
+            self.restarts += 1
+
+    # 1. Prolonged 'loading' screen (> stuck_timeout_sec) MUST NOT call restart_game() or pause!
+    f_loading = _make_screen_with_template(mapper, "tips_loading", "tips.png")
+    drv_load = _CountingDriver([f_loading])
+    events_load: list[dict] = []
+    runner_load = BattleRunner(drv_load, cache, logs_dir=tmp_path, on_event=events_load.append)
+    st, _ = runner_load.vision.detect_stage(f_loading)
+    assert st == "loading"
+
+    cfg = RunConfig(stuck_timeout_sec=15.0)
+    # Simulate waiting 60s on TIPS/LOADING screen
+    assert runner_load._check_stuck_watchdog(f_loading, "loading", cfg) is False
+    runner_load._loading_wait_since = time.monotonic() - 60.0
+    runner_load._loading_wait_last_log = time.monotonic() - 60.0
+    runner_load._last_change_ts = time.monotonic() - 60.0
+    assert runner_load._check_stuck_watchdog(f_loading, "loading", cfg) is False
+    assert drv_load.restarts == 0
+    assert runner_load.status().state != "paused_alert"
+    assert any("加载/通信中" in str(e.get("message", "")) for e in events_load)
+
+    # 2. Centered 1-button 'やり直す' dialog (x ~ 960, y ~ 845) matches via reconnect_wide ROI
+    f_reconn_center = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    reconn_tpl = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "reconnect.png")
+    assert reconn_tpl is not None
+    rh, rw = reconn_tpl.shape[:2]
+    f_reconn_center[815 : 815 + rh, 902 : 902 + rw] = reconn_tpl
+
+    drv_rc = _CountingDriver([f_reconn_center])
+    runner_rc = BattleRunner(drv_rc, cache, logs_dir=tmp_path)
+    st_rc, _ = runner_rc.vision.detect_stage(f_reconn_center)
+    assert st_rc == "connecting"
+    with patch.object(runner_rc, "_sleep", return_value=None):
+        runner_rc._handle_connecting(f_reconn_center)
+    assert len(drv_rc.taps) == 1
+    assert 900 <= drv_rc.taps[0][0] <= 1020
+    assert 815 <= drv_rc.taps[0][1] <= 880
+    assert drv_rc.restarts == 0
+
+    # 3. Truly frozen unknown screen with default auto_restart_on_stuck=False pauses safely (no restart!)
+    f_unknown = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    drv_unk = _CountingDriver([f_unknown])
+    events_unk: list[dict] = []
+    runner_unk = BattleRunner(drv_unk, cache, logs_dir=tmp_path, on_event=events_unk.append)
+    assert runner_unk._check_stuck_watchdog(f_unknown, "unknown", cfg) is False
+    runner_unk._last_change_ts = time.monotonic() - 60.0
+    paused = runner_unk._check_stuck_watchdog(f_unknown, "unknown", cfg)
+    assert paused is True
+    assert drv_unk.restarts == 0
+    assert runner_unk.status().state == "paused_alert"
+    assert any(e.get("type") == "alert" and e.get("reason") == "screen_stuck" for e in events_unk)
+    assert list((tmp_path / "stuck").glob("stuck_*.png"))
+
+
+def test_first_battle_settings_disables_skill_confirm_and_enables_battle_speed(
+    tmp_path: Path,
+) -> None:
+    """First battle entry must turn OFF Skill Confirmation and turn ON 2x Battle Speed before Turn 1 skills."""
+    from unittest.mock import patch
+
+    from backend.core.laplace.models import BattlePlan, SkillAction, TurnPlan
+
+    def _run_for_server(server: str) -> None:
+        mapper = CoordinateMapper(server, screen_size=(1920, 1080))  # type: ignore[arg-type]
+        cache = AtlasCacheStore(tmp_path / f"index_{server}.sqlite", tmp_path / f"assets_{server}")
+        ui_dir = PROJECT_ROOT / "backend" / "assets" / "ui" / server.lower()
+
+        def _stamp(canvas: np.ndarray, tpl_name: str, x: int, y: int) -> None:
+            tpl = load_image(ui_dir / tpl_name)
+            assert tpl is not None, f"Missing {server}/{tpl_name}"
+            h, w = tpl.shape[:2]
+            canvas[y : y + h, x : x + w] = tpl
+
+        def _build_main() -> np.ndarray:
+            f = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            _stamp(f, "attack.png", 1682, 959)
+            _stamp(f, "fight_menu_button.png", 1754, 279)
+            return f
+
+        def _build_menu(skill_confirm_on: bool) -> np.ndarray:
+            f = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            _stamp(f, "attack.png", 1682, 959)
+            _stamp(f, "fight_menu.png", 1285, 337)
+            _stamp(f, "on.png" if skill_confirm_on else "off.png", 1320, 540)
+            _stamp(f, "x.png", 1737, 130)
+            return f
+
+        def _build_cards(speed_fast: bool) -> np.ndarray:
+            f = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            _stamp(f, "back.png", 1731, 997)
+            _stamp(f, "speed_on.png" if speed_fast else "speed_off.png", 1672, 70)
+            return f
+
+        attack_pt = mapper.get_point("attack_btn")
+        back_pt = mapper.get_point("back_btn")
+        skill0_pt = mapper.get_point("servant_skills", 0)
+
+        class _BattleSettingsDriver(_FakeDriver):
+            def __init__(self) -> None:
+                super().__init__([_build_main()])
+                self.mapper = mapper
+                self.menu_open = False
+                self.in_cards = False
+                self.skill_confirm_on = True
+                self.speed_fast = False
+                self.skill_tapped_with_valid_settings = False
+                self.menu_open_count = 0
+
+            def capture(self) -> np.ndarray:
+                if self.in_cards:
+                    return _build_cards(self.speed_fast)
+                if self.menu_open:
+                    return _build_menu(self.skill_confirm_on)
+                return _build_main()
+
+            def tap(self, x: int, y: int) -> None:
+                self.taps.append((x, y))
+                if not self.in_cards and not self.menu_open:
+                    if 1710 <= x <= 1885 and 240 <= y <= 385:
+                        self.menu_open = True
+                        self.menu_open_count += 1
+                    elif (x, y) == attack_pt:
+                        self.in_cards = True
+                    elif (x, y) == skill0_pt:
+                        self.skill_tapped_with_valid_settings = (
+                            not self.skill_confirm_on and self.speed_fast
+                        )
+                elif self.menu_open:
+                    if 1270 <= x <= 1430 and 505 <= y <= 630:
+                        self.skill_confirm_on = not self.skill_confirm_on
+                    elif 1690 <= x <= 1845 and 95 <= y <= 230:
+                        self.menu_open = False
+                elif self.in_cards:
+                    if 1585 <= x <= 1825 and 50 <= y <= 155:
+                        self.speed_fast = not self.speed_fast
+                    elif (x, y) == back_pt:
+                        self.in_cards = False
+
+        plan = BattlePlan(
+            name=f"First Battle Settings {server}",
+            server=server,  # type: ignore[arg-type]
+            turns=[
+                TurnPlan(
+                    turn_index=1,
+                    expected_wave=1,
+                    actions=[SkillAction(source="servant", slot=0, skill_index=0)],
+                )
+            ],
+        )
+
+        drv = _BattleSettingsDriver()
+        events: list[dict] = []
+        runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+        cfg = RunConfig(action_delay_sec=0.01)
+
+        with patch.object(runner, "_sleep", return_value=None):
+            runner._handle_battle_main(plan, 1, [None, None, None], cfg)
+
+        assert drv.skill_confirm_on is False
+        assert drv.speed_fast is True
+        assert drv.skill_tapped_with_valid_settings is True
+        assert drv.menu_open_count == 1
+        assert drv.in_cards is True  # Ended Turn 1 inside battle_cards ready for card selection
+        assert any("自动点击关闭" in str(e.get("message", "")) for e in events)
+        assert any("倍速快进" in str(e.get("message", "")) for e in events)
+
+        # Second battle run in the same session should skip the first-battle check completely!
+        drv.in_cards = False
+        runner._reset_battle_state(plan)
+        with patch.object(runner, "_sleep", return_value=None):
+            runner._handle_battle_main(plan, 1, [None, None, None], cfg)
+        assert drv.menu_open_count == 1
+
+    for srv in ("JP", "CN"):
+        _run_for_server(srv)
+
+
+def test_battle_cards_enables_battle_speed_when_turn1_has_no_skills(tmp_path: Path) -> None:
+    """When Turn 1 has no skills (or runner enters directly on battle_cards), battle_cards flips speed."""
+    from unittest.mock import patch
+
+    from backend.core.laplace.models import BattlePlan, TurnPlan
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    ui_jp = PROJECT_ROOT / "backend" / "assets" / "ui" / "jp"
+
+    def _cards(fast: bool) -> np.ndarray:
+        f = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        back = load_image(ui_jp / "back.png")
+        sp = load_image(ui_jp / ("speed_on.png" if fast else "speed_off.png"))
+        assert back is not None and sp is not None
+        f[997 : 997 + back.shape[0], 1731 : 1731 + back.shape[1]] = back
+        f[70 : 70 + sp.shape[0], 1672 : 1672 + sp.shape[1]] = sp
+        return f
+
+    f_anim = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    class _CardsSpeedDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([_cards(False)])
+            self.speed_fast = False
+            self.card_taps = 0
+
+        def capture(self) -> np.ndarray:
+            if self.card_taps >= 3:
+                return f_anim
+            return _cards(self.speed_fast)
+
+        def tap(self, x: int, y: int) -> None:
+            self.taps.append((x, y))
+            if 1585 <= x <= 1825 and 50 <= y <= 155:
+                self.speed_fast = True
+            else:
+                self.card_taps += 1
+
+    plan = BattlePlan(
+        name="No-Skill Turn 1 Speed Check",
+        turns=[TurnPlan(turn_index=1, expected_wave=1, actions=[])],
+    )
+    drv = _CardsSpeedDriver()
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path)
+    runner._turn_counter = 1
+    runner._turn_actions_done = True
+
+    with patch.object(runner, "_sleep", return_value=None):
+        stopped = runner._handle_battle_cards(_cards(False), plan, [0, 0, 0], RunConfig())
+
+    assert stopped is False
+    assert drv.speed_fast is True
+    assert runner._battle_speed_checked is True
+
+
 
 
 

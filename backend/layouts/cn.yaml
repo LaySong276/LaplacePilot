@@ -7,6 +7,10 @@ activity: com.unity3d.player.UnityPlayerNativeActivity
 points:
   attack_btn:          { pos: [1705, 905], anchor: attack }
   back_btn:            { pos: [1790, 1020], anchor: lzDecide }
+  battle_menu_btn:     { pos: [1795, 310], anchor: master }
+  battle_menu_close:   { pos: [1768, 162], anchor: center }
+  skill_confirm_toggle: { pos: [1350, 569], anchor: center }
+  battle_speed_btn:    { pos: [1707, 98], anchor: top_right }
   master_skill_toggle: { pos: [1795, 470], anchor: master }
   list_update_btn:     { pos: [1395, 195], anchor: classIcon }
   list_update_confirm: { pos: [1255, 845], anchor: center }
@@ -81,6 +85,11 @@ points:
 rois:
   attack_btn:       { rect: [1650, 940, 1850, 1040], anchor: attack }
   back_btn:         { rect: [1700, 980, 1900, 1070], anchor: lzDecide }
+  battle_menu_btn:  { rect: [1710, 240, 1885, 385], anchor: master }
+  battle_menu_panel: { rect: [1180, 290, 1580, 460], anchor: center }
+  battle_menu_close: { rect: [1690, 95, 1845, 230], anchor: center }
+  skill_confirm_toggle: { rect: [1270, 505, 1430, 630], anchor: center }
+  battle_speed:     { rect: [1585, 50, 1825, 155], anchor: top_right }
   list_update_btn:  { rect: [1210, 145, 1465, 245], anchor: classIcon }
   assist_skill_toggle: { rect: [1180, 130, 1360, 260], anchor: classIcon }
   start_task_btn:   { rect: [1580, 910, 1915, 1075], anchor: start }
@@ -92,6 +101,7 @@ rois:
   tips_loading:     { rect: [820, 240, 1100, 350], anchor: center }
   connecting:       { rect: [1370, 1000, 1540, 1075], anchor: connecting }
   reconnect:        { rect: [1170, 795, 1350, 895], anchor: center }
+  reconnect_wide:   { rect: [760, 700, 1500, 980], anchor: center }
   data_update_dialog: { rect: [720, 120, 1200, 290], anchor: center }
   battle_finish:    { rect: [770, 35, 900, 150], anchor: center }
   battle_finish_1:  { rect: [85, 210, 260, 365], anchor: center }
