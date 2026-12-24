@@ -126,6 +126,8 @@ class AssistScanReport:
     ce_template_counts: dict[str, int] = field(default_factory=dict)
     best_raw_face_score: float | None = None
     grand_headers_found: int = 0
+    list_empty: bool = False
+    empty_detail: dict[str, Any] = field(default_factory=dict)
     matched: bool = False
     candidates: list[AssistCandidateTrace] = field(default_factory=list)
     note: str | None = None
@@ -148,6 +150,8 @@ class AssistScanReport:
                 else None
             ),
             "grand_headers_found": self.grand_headers_found,
+            "list_empty": self.list_empty,
+            "empty_detail": self.empty_detail,
             "matched": self.matched,
             "note": self.note,
             "candidates": [c.to_dict() for c in self.candidates],
@@ -179,6 +183,13 @@ class AssistMatcher:
     FACE_COL_RECT = (60, 235, 340, 1050)
     # Column immediately right of face containing Grand Servant '概念礼装' header & 3 CE slots
     GRAND_HEADER_COL_RECT = (295, 230, 505, 1020)
+    # Center band where FGO displays empty-list notices ('設定条件に該当する対象がありません。' / '没有符合设定条件的对象。')
+    NO_ASSIST_RECT = (220, 340, 1700, 840)
+    # Right-side column where support rows render '最終ログイン' / '最后登录'
+    ASSIST_EXISTS_COL_RECT = (1320, 235, 1860, 1050)
+    # Support row card body regions (Row 1 and full list) excluding the portrait column
+    ROW1_CARD_BODY_RECT = (340, 265, 1780, 485)
+    LIST_CARD_BODY_RECT = (340, 265, 1780, 960)
 
     def __init__(
         self,
@@ -318,6 +329,101 @@ class AssistMatcher:
         abs_hits.sort(key=lambda item: item[1][1])
         return abs_hits
 
+    def is_assist_list_empty(
+        self, frame: np.ndarray
+    ) -> tuple[bool, str | None, dict[str, Any]]:
+        """Detect whether the current Assist List tab has zero selectable support rows.
+
+        Combines:
+        1. Direct template matching of FGO's empty-list notice (`no_assist.png`, JP & CN).
+        2. Fast bright-card presence check in Row 1 / full list body.
+        3. Positive support-row cues (`assist_exists.png`, Grand `grand_gnlz.png`) before
+           concluding a real dark backdrop is empty (ignores all-black synthetic frames).
+        """
+        scale = self.mapper.metrics.scale
+        detail: dict[str, Any] = {}
+        if scale <= 0 or frame is None or frame.size == 0:
+            return False, None, detail
+
+        # 1. Explicit empty-list notice ('設定条件に該当する対象がありません。' / '没有符合设定条件的对象。')
+        no_assist_tpl = load_image(self.ui_dir / "no_assist.png", gray=True)
+        if no_assist_tpl is not None:
+            notice_rect = self.mapper.map_rect(self.NO_ASSIST_RECT, "center")
+            notice_roi = crop_roi(frame, notice_rect)
+            best_no_assist: float | None = None
+            for mul in (0.72, 0.85, 1.0):
+                probe = match_template(
+                    notice_roi, no_assist_tpl, threshold=0.0, scale=scale * mul, gray=True
+                )
+                if probe is not None and (best_no_assist is None or probe[0] > best_no_assist):
+                    best_no_assist = probe[0]
+            if best_no_assist is not None:
+                detail["no_assist_score"] = round(best_no_assist, 3)
+                if best_no_assist >= 0.72:
+                    return True, "助战列表为空（无符合条件的助战）", detail
+
+        # 2. Fast card-body brightness check: any real support row renders a light panel
+        row1_roi = crop_roi(frame, self.mapper.map_rect(self.ROW1_CARD_BODY_RECT, "center"))
+        list_roi = crop_roi(frame, self.mapper.map_rect(self.LIST_CARD_BODY_RECT, "center"))
+        if row1_roi.size == 0 or list_roi.size == 0:
+            return False, None, detail
+
+        row1_hsv = cv2.cvtColor(row1_roi, cv2.COLOR_BGR2HSV)
+        list_hsv = cv2.cvtColor(list_roi, cv2.COLOR_BGR2HSV)
+        row1_card_ratio = float(
+            ((row1_hsv[:, :, 2] >= 165) & (row1_hsv[:, :, 1] <= 110)).mean()
+        )
+        full_card_ratio = float(
+            ((list_hsv[:, :, 2] >= 165) & (list_hsv[:, :, 1] <= 110)).mean()
+        )
+        median_v = float(np.median(list_hsv[:, :, 2]))
+        center_roi = crop_roi(frame, self.mapper.map_rect((240, 400, 1680, 760), "center"))
+        center_white_ratio = 0.0
+        if center_roi.size > 0:
+            center_hsv = cv2.cvtColor(center_roi, cv2.COLOR_BGR2HSV)
+            center_white_ratio = float(
+                ((center_hsv[:, :, 2] >= 210) & (center_hsv[:, :, 1] <= 45)).mean()
+            )
+
+        detail.update(
+            {
+                "row1_card_ratio": round(row1_card_ratio, 3),
+                "full_card_ratio": round(full_card_ratio, 3),
+                "median_v": round(median_v, 1),
+                "center_white_ratio": round(center_white_ratio, 4),
+            }
+        )
+
+        if row1_card_ratio >= 0.12 or full_card_ratio >= 0.12:
+            return False, None, detail
+
+        # Ignore all-black synthetic test frames unless `no_assist.png` explicitly matched above
+        if median_v < 8.0 and center_white_ratio < 0.002:
+            return False, None, detail
+
+        # 3. Positive row cues double-check (handles unusually dark/tinted rows)
+        exists_tpl = load_image(self.ui_dir / "assist_exists.png", gray=True)
+        if exists_tpl is not None:
+            exists_rect = self.mapper.map_rect(self.ASSIST_EXISTS_COL_RECT, "center")
+            exists_roi = crop_roi(frame, exists_rect)
+            best_exists: float | None = None
+            for mul in (0.72, 0.85, 1.0):
+                probe = match_template(
+                    exists_roi, exists_tpl, threshold=0.0, scale=scale * mul, gray=True
+                )
+                if probe is not None and (best_exists is None or probe[0] > best_exists):
+                    best_exists = probe[0]
+            if best_exists is not None:
+                detail["assist_exists_score"] = round(best_exists, 3)
+                if best_exists >= 0.72:
+                    return False, None, detail
+
+        if self._find_grand_headers(frame):
+            detail["grand_headers_present"] = True
+            return False, None, detail
+
+        return True, "助战列表为空（当前页无可选助战）", detail
+
     def find_match(self, frame: np.ndarray, filt: AssistFilter) -> AssistMatch | None:
         scale = self.mapper.metrics.scale
         fh, fw = frame.shape[:2]
@@ -331,6 +437,19 @@ class AssistMatcher:
             active_tab=self.detect_active_class_tab(frame),
         )
         self.last_scan_report = report
+
+        is_empty, empty_reason, empty_detail = self.is_assist_list_empty(frame)
+        report.list_empty = is_empty
+        report.empty_detail = empty_detail
+        if is_empty:
+            report.note = empty_reason or "助战列表为空"
+            logger.info(
+                "Assist list detected empty (mode=%s, tab=%s, detail=%s)",
+                filt.mode,
+                report.active_tab,
+                empty_detail,
+            )
+            return None
 
         # Mode 1: "any" -> click first support row (or first matching Grand row if require_grand)
         if filt.mode == "any":

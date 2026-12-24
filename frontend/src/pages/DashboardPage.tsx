@@ -1388,18 +1388,13 @@ export function DashboardPage({
 
           {/* Compact Live Screen Preview */}
           <section className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-3.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-200">
-                <Activity className="h-3.5 w-3.5 text-sky-400" /> 实时画面
-                {deviceStatus.connected && (
-                  <span className="font-mono text-[10px] font-normal text-emerald-300">
-                    {deviceStatus.capture_backend} · {deviceStatus.last_capture_ms}ms
-                  </span>
-                )}
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-semibold text-slate-200">
+                <Activity className="h-3.5 w-3.5 shrink-0 text-sky-400" /> 实时画面
               </span>
-              <div className="flex items-center gap-2">
-                <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-slate-400">
-                  <Eye className="h-3 w-3" />
+              <div className="flex shrink-0 items-center gap-1.5">
+                <label className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap text-[11px] text-slate-400">
+                  <Eye className="h-3 w-3 shrink-0" />
                   <input
                     type="checkbox"
                     checked={debugOverlay}
@@ -1415,17 +1410,30 @@ export function DashboardPage({
                   <button
                     type="button"
                     onClick={() => setFrameTick((t) => t + 1)}
-                    className="rounded bg-slate-800 p-1 text-slate-300 hover:text-sky-300"
+                    className="shrink-0 rounded bg-slate-800 p-1 text-slate-300 hover:text-sky-300"
                     title="刷新截屏"
                   >
                     <Camera className="h-3 w-3" />
                   </button>
                 )}
-                <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] leading-tight text-emerald-300">
                   WS {wsState}
                 </span>
               </div>
             </div>
+            {deviceStatus.connected && (
+              <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px]">
+                <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-emerald-300">
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                  {deviceStatus.capture_backend} · {deviceStatus.last_capture_ms}ms
+                </span>
+                {deviceStatus.width > 0 && deviceStatus.height > 0 && (
+                  <span className="shrink-0 whitespace-nowrap text-slate-500">
+                    {deviceStatus.width}×{deviceStatus.height}
+                  </span>
+                )}
+              </div>
+            )}
             <div className="mt-2.5 flex aspect-video flex-col items-center justify-center overflow-hidden rounded-xl border border-dashed border-slate-800 bg-slate-950/80 text-center">
               {deviceStatus.connected ? (
                 <img

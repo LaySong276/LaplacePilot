@@ -351,4 +351,159 @@ def test_detect_grand_row_with_cropped_face_offset_and_bond_ce_left_icon_overlay
     assert matcher.last_scan_report.concise_reject_summary() is not None
 
 
+def test_empty_assist_list_detection_jp_cn_and_non_empty_guards(tmp_path: Path) -> None:
+    import cv2
+
+    from backend.config import PROJECT_ROOT
+    from backend.core.vision.matcher import load_image
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+
+    # 1. JP & CN explicit `no_assist.png` notice (at 1.0x and 0.75x) -> detected empty, mode="any" returns None
+    for server, scale_mul in (("JP", 1.0), ("CN", 0.75)):
+        mapper = CoordinateMapper(server)
+        mapper.update_screen_size(1920, 1080)
+        matcher = AssistMatcher(mapper, cache)
+
+        frame = np.full((1080, 1920, 3), (48, 38, 30), dtype=np.uint8)
+        tpl = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / server.lower() / "no_assist.png")
+        assert tpl is not None
+        if abs(scale_mul - 1.0) > 1e-3:
+            tpl = cv2.resize(tpl, (round(tpl.shape[1] * scale_mul), round(tpl.shape[0] * scale_mul)))
+        th, tw = tpl.shape[:2]
+        frame[560 : 560 + th, 640 : 640 + tw] = tpl
+
+        is_empty, reason, detail = matcher.is_assist_list_empty(frame)
+        assert is_empty is True, f"{server}@{scale_mul} should be detected empty: {detail}"
+        assert reason is not None
+        assert matcher.find_match(frame, AssistFilter(mode="any")) is None
+        assert matcher.last_scan_report is not None
+        assert matcher.last_scan_report.list_empty is True
+
+    # 2. Real dark empty backdrop with alternative text (no `no_assist.png` match) -> still detected empty
+    mapper_jp = CoordinateMapper("JP")
+    mapper_jp.update_screen_size(1920, 1080)
+    matcher_jp = AssistMatcher(mapper_jp, cache)
+    dark_empty = np.full((1080, 1920, 3), (52, 42, 34), dtype=np.uint8)
+    is_empty, _, _ = matcher_jp.is_assist_list_empty(dark_empty)
+    assert is_empty is True
+    assert matcher_jp.find_match(dark_empty, AssistFilter(mode="any")) is None
+
+    # 3. Non-empty Assist list with light Row 1 support card -> NOT empty, mode="any" selects Row 1
+    non_empty_card = dark_empty.copy()
+    non_empty_card[265:490, 90:1820] = (232, 224, 215)  # light silver-blue FGO support card
+    is_empty, _, _ = matcher_jp.is_assist_list_empty(non_empty_card)
+    assert is_empty is False
+    hit = matcher_jp.find_match(non_empty_card, AssistFilter(mode="any"))
+    assert hit is not None
+    assert hit.click_pos == mapper_jp.map_point((650, 360), "assistHead")
+
+    # 4. Non-empty darkish list containing `assist_exists.png` ('最終ログイ') -> NOT empty
+    dark_with_exists = dark_empty.copy()
+    exists_tpl = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "assist_exists.png")
+    assert exists_tpl is not None
+    eh, ew = exists_tpl.shape[:2]
+    dark_with_exists[420 : 420 + eh, 1520 : 1520 + ew] = exists_tpl
+    is_empty, _, _ = matcher_jp.is_assist_list_empty(dark_with_exists)
+    assert is_empty is False
+    assert matcher_jp.find_match(dark_with_exists, AssistFilter(mode="any")) is not None
+
+
+def test_runner_empty_assist_any_switches_to_all_then_refreshes(tmp_path: Path) -> None:
+    from backend.config import PROJECT_ROOT
+    from backend.core.vision.matcher import load_image
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    no_assist_tpl = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "no_assist.png")
+    update_btn_tpl = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "listupdatebtn.png")
+    confirm_tpl = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "listupdate.png")
+    assert no_assist_tpl is not None and update_btn_tpl is not None and confirm_tpl is not None
+
+    def _make_empty_assist_frame(active_tab_idx: int | None) -> np.ndarray:
+        frame = np.full((1080, 1920, 3), (48, 38, 30), dtype=np.uint8)
+        uh, uw = update_btn_tpl.shape[:2]
+        frame[160 : 160 + uh, 1345 : 1345 + uw] = update_btn_tpl
+        nh, nw = no_assist_tpl.shape[:2]
+        frame[560 : 560 + nh, 640 : 640 + nw] = no_assist_tpl
+        if active_tab_idx is not None:
+            mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+            cx, cy = mapper.get_point("assist_class_tabs", active_tab_idx)
+            # Bright cyan highlight on the active class tab
+            frame[cy - 32 : cy + 32, cx - 32 : cx + 32] = (255, 220, 40)
+        return frame
+
+    f_empty_saber = _make_empty_assist_frame(active_tab_idx=1)  # Saber
+    f_empty_all = _make_empty_assist_frame(active_tab_idx=0)    # ALL
+    f_confirm = f_empty_all.copy()
+    ch, cw = confirm_tpl.shape[:2]
+    f_confirm[810 : 810 + ch, 1220 : 1220 + cw] = confirm_tpl
+
+    # Case 1: mode="any" on empty Saber tab -> switches to ALL tab (cx=138), then if ALL is also empty -> refreshes!
+    dev = _StubDevice()
+    dev.frame = f_confirm
+    logs: list[dict] = []
+    runner = BattleRunner(dev, cache, on_event=logs.append)  # type: ignore[arg-type]
+    plan_any = BattlePlan(
+        plan_id="empty_any",
+        name="Empty Assist Any",
+        server="JP",
+        assist=AssistFilter(mode="any"),
+    )
+
+    with patch.object(runner, "_sleep", return_value=None):
+        runner._handle_assist(f_empty_saber, plan_any, RunConfig(target_runs=1))
+        assert len(dev.taps) == 1
+        assert abs(dev.taps[0][0] - 138) <= 5  # Switched to ALL tab, NOT empty Row 1 (650, 360)!
+        assert any("ALL" in str(e.get("message", "")) for e in logs)
+
+        # Now on ALL tab and STILL empty -> clicks list_update_btn and confirms refresh!
+        runner._handle_assist(f_empty_all, plan_any, RunConfig(target_runs=1))
+        assert len(dev.taps) == 3  # ALL tab + list_update_btn + refresh confirm
+        assert dev.taps[1][1] < 260 and dev.taps[1][0] > 1200  # list_update_btn
+        assert 800 <= dev.taps[2][1] <= 900 and 1200 <= dev.taps[2][0] <= 1320  # confirm 'はい'
+
+    # Case 2: mode="any" ALREADY on empty ALL tab -> refreshes immediately without re-tapping ALL!
+    dev2 = _StubDevice()
+    dev2.frame = f_confirm
+    runner2 = BattleRunner(dev2, cache)  # type: ignore[arg-type]
+    with patch.object(runner2, "_sleep", return_value=None):
+        runner2._handle_assist(f_empty_all, plan_any, RunConfig(target_runs=1))
+    assert len(dev2.taps) == 2  # list_update_btn + confirm directly
+    assert dev2.taps[0][0] > 1200 and dev2.taps[0][1] < 260
+
+    # Case 3: mode="ce_only" (NOT "any") on empty Saber tab -> refreshes directly without switching to ALL
+    dev3 = _StubDevice()
+    dev3.frame = f_confirm
+    runner3 = BattleRunner(dev3, cache)  # type: ignore[arg-type]
+    plan_ce = BattlePlan(
+        plan_id="empty_ce",
+        name="Empty Assist CE Only",
+        server="JP",
+        assist=AssistFilter(mode="ce_only", ce_id=9403520, check_ce=True),
+    )
+    with patch.object(runner3, "_sleep", return_value=None):
+        runner3._handle_assist(f_empty_saber, plan_ce, RunConfig(target_runs=1))
+    assert len(dev3.taps) == 2  # list_update_btn + confirm, never tapped ALL tab!
+    assert dev3.taps[0][0] > 1200 and dev3.taps[0][1] < 260
+
+    # Case 4: Fail-safe streak guard for mode="any" if empty detection ever missed an unseen layout
+    dev4 = _StubDevice()
+    dev4.frame = f_confirm
+    runner4 = BattleRunner(dev4, cache)  # type: ignore[arg-type]
+    # Pure black frame with Saber tab active (simulates undetected empty list)
+    f_unseen_saber = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    uh, uw = update_btn_tpl.shape[:2]
+    f_unseen_saber[160 : 160 + uh, 1345 : 1345 + uw] = update_btn_tpl
+    f_unseen_saber[158:222, 206:270] = (255, 220, 40)  # Saber tab cyan glow
+    with patch.object(runner4, "_sleep", return_value=None):
+        runner4._handle_assist(f_unseen_saber, plan_any, RunConfig(target_runs=1))  # tap 1 (Row 1)
+        runner4._handle_assist(f_unseen_saber, plan_any, RunConfig(target_runs=1))  # tap 2 (Row 1)
+        runner4._handle_assist(f_unseen_saber, plan_any, RunConfig(target_runs=1))  # streak guard -> ALL tab!
+    assert len(dev4.taps) == 3
+    assert dev4.taps[0] == (650, 360)
+    assert dev4.taps[1] == (650, 360)
+    assert abs(dev4.taps[2][0] - 138) <= 5  # Switched to ALL instead of infinite blind tapping!
+
+
+
 

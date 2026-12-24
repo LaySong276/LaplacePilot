@@ -111,6 +111,7 @@ class BattleRunner:
         self._assist_scroll_count = 0
         self._assist_tab_checked_extra = False
         self._assist_tab_checked_all = False
+        self._assist_any_tap_streak = 0
         self._team_checked_once = False
         self._saw_settlement = False
         self._last_known_stage: BattleStage = "unknown"
@@ -174,6 +175,7 @@ class BattleRunner:
         self._assist_scroll_count = 0
         self._assist_tab_checked_extra = False
         self._assist_tab_checked_all = False
+        self._assist_any_tap_streak = 0
         self._saw_settlement = False
         self._last_known_stage = "unknown"
         self._last_logged_stage = None
@@ -272,6 +274,8 @@ class BattleRunner:
                     )
                 if stage != "unknown":
                     self._last_known_stage = stage
+                if stage not in ("assist", "unknown"):
+                    self._assist_any_tap_streak = 0
                 # Only trust NP gauges read on battle_main (battle_cards hides the bottom NP bar);
                 # replace rather than preserving stale <100% values from earlier turns.
                 if stage == "battle_main" and analysis.np_gauges:
@@ -455,17 +459,19 @@ class BattleRunner:
                 self._emit("log", f"助战职阶栏当前在【{cur_lbl}】，自动切换至【{tgt_lbl}】")
                 self.device.tap(tx, ty)
                 self._assist_scroll_count = 0
+                self._assist_any_tap_streak = 0
                 self._sleep(0.75)
                 return
 
         match = self.assist_matcher.find_match(frame, plan.assist)
         scan_report = self.assist_matcher.last_scan_report
+        list_empty = bool(scan_report and scan_report.list_empty)
         if scan_report is not None:
             self._emit_debug(
                 "engine.assist",
                 (
                     f"助战扫描第 {self._assist_scroll_count + 1} 页: "
-                    f"{'命中' if match is not None else '未命中'} "
+                    f"{'命中' if match is not None else ('列表为空' if list_empty else '未命中')} "
                     f"(tab={scan_report.active_tab}, candidates={len(scan_report.candidates)})"
                 ),
                 {
@@ -473,6 +479,23 @@ class BattleRunner:
                     "report": scan_report.to_dict(),
                 },
             )
+
+        # Fail-safe for `mode == "any"`: if consecutive blind taps on Row 1 fail to leave
+        # the Assist List screen, treat the current tab as empty/unselectable rather than looping.
+        if (
+            match is not None
+            and plan.assist.mode == "any"
+            and not plan.assist.require_grand
+            and self._assist_any_tap_streak >= 2
+        ):
+            self._emit(
+                "log",
+                "连续点击助战首位仍停留在助战列表（当前列表可能为空），尝试切换职阶或刷新列表",
+            )
+            match = None
+            list_empty = True
+            self._assist_any_tap_streak = 0
+
         if match is not None:
             if match.ocr_text:
                 ocr_part = f" / OCR「{match.ocr_text}」{match.ocr_score or 0.0:.2f}"
@@ -485,12 +508,22 @@ class BattleRunner:
             self._assist_tab_checked_extra = False
             self._assist_tab_checked_all = False
             self._last_assist_log_key = None
+            if plan.assist.mode == "any" and not plan.assist.require_grand:
+                self._assist_any_tap_streak += 1
+            else:
+                self._assist_any_tap_streak = 0
             self._sleep(0.9)
             return
 
+        self._assist_any_tap_streak = 0
+        active_tab = (
+            scan_report.active_tab
+            if scan_report is not None
+            else self.assist_matcher.detect_active_class_tab(frame)
+        )
         reject_summary = scan_report.concise_reject_summary() if scan_report is not None else None
         if reject_summary:
-            log_key = f"{self._assist_scroll_count}:{scan_report.active_tab if scan_report else ''}:{reject_summary}"
+            log_key = f"{self._assist_scroll_count}:{active_tab or ''}:{reject_summary}"
             if log_key != self._last_assist_log_key:
                 self._last_assist_log_key = log_key
                 self._emit(
@@ -499,14 +532,15 @@ class BattleRunner:
                 )
 
         if (
-            self._assist_scroll_count >= cfg.max_assist_scrolls
+            list_empty
+            or self._assist_scroll_count >= cfg.max_assist_scrolls
             or self.assist_matcher.is_scrolled_to_bottom(frame)
         ):
             # If we searched MIX first for an Extra-class servant, switch to Extra tab next
             if (
                 target_tab == "extra"
                 and not self._assist_tab_checked_extra
-                and self.assist_matcher.detect_active_class_tab(frame) == "mix"
+                and active_tab == "mix"
             ):
                 self._assist_tab_checked_extra = True
                 self._assist_scroll_count = 0
@@ -526,7 +560,38 @@ class BattleRunner:
                 self._sleep(0.75)
                 return
 
-            self._emit("log", "当前助战列表未找到匹配项，刷新助战列表")
+            # When assist filtering is disabled (`mode == "any"`) and the current tab is empty
+            # or has no selectable row, switch to the 'ALL' tab before refreshing the list.
+            if (
+                plan.assist.mode == "any"
+                and not self._assist_tab_checked_all
+                and active_tab != "all"
+            ):
+                self._assist_tab_checked_all = True
+                self._assist_scroll_count = 0
+                tx, ty = self.assist_matcher.get_class_tab_point("all")
+                if active_tab:
+                    cur_lbl = CLASS_TAB_LABELS_CN.get(active_tab, active_tab)
+                    msg = (
+                        f"【{cur_lbl}】助战列表为空，已设置不筛选助战，自动切换至【ALL】栏"
+                        if list_empty
+                        else f"【{cur_lbl}】栏未找到符合条件的助战，自动切换至【ALL】栏"
+                    )
+                else:
+                    msg = (
+                        "当前助战列表为空，已设置不筛选助战，自动切换至【ALL】栏"
+                        if list_empty
+                        else "当前助战栏未找到符合条件的助战，自动切换至【ALL】栏"
+                    )
+                self._emit("log", msg)
+                self.device.tap(tx, ty)
+                self._sleep(0.75)
+                return
+
+            self._emit(
+                "log",
+                "当前助战列表为空，刷新助战列表" if list_empty else "当前助战列表未找到匹配项，刷新助战列表",
+            )
             # Click exact matched 'リスト更新' button position when available
             btn_hit = self.vision._match_in_roi(
                 frame, "list_update_btn", "listupdatebtn.png", threshold=0.68
