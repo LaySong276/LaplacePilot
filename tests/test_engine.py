@@ -1548,6 +1548,60 @@ def test_runner_emits_deduplicated_slow_capture_notice_without_stopping(tmp_path
     assert not runner._alert_triggered
 
 
+def test_full_bond_stop_pauses_with_alert(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    frame = _make_screen_with_template(mapper, "next_btn", "next.png")
+    jb_tpl = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "jbMax.png")
+    assert jb_tpl is not None
+    jh, jw = jb_tpl.shape[:2]
+    jx1, jy1, jx2, jy2 = mapper.map_rect((140, 720, 1740, 795), "center")
+    px = jx1 + 120
+    py = jy1 + max(0, (jy2 - jy1 - jh) // 2)
+    assert px + jw <= jx2 and py + jh <= jy2
+    frame[py : py + jh, px : px + jw] = jb_tpl
+
+    cache = AtlasCacheStore(tmp_path / "bond.sqlite", tmp_path / "bond_assets")
+    plan = LaplaceCompiler().compile(decode_laplace_share(SAMPLE_SHARE_URL), server="JP")
+
+    # Case 1: stop_on_full_bond=True -> pauses with popup alert (NOT overwritten to finished!)
+    driver = _FakeDriver([frame])
+    events: list[dict] = []
+    runner = BattleRunner(driver, cache, logs_dir=tmp_path, on_event=events.append)
+    runner.start(plan, RunConfig(target_runs=5, stop_on_full_bond=True, action_delay_sec=0.01))
+
+    deadline = time.monotonic() + 5.0
+    while runner.is_running() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    st = runner.status()
+    assert st.state == "paused_alert"
+    assert st.current_stage == "settlement"
+    assert st.alert_reason == "full_bond"
+    assert st.alert_title is not None and "羁绊已满" in st.alert_title
+    assert st.alert_detail is not None and "满羁绊自动停机" in st.alert_detail
+    assert len(driver.taps) == 0
+    alerts = [e for e in events if e.get("type") == "alert"]
+    assert len(alerts) == 1
+    assert alerts[0].get("reason") == "full_bond"
+    assert alerts[0].get("title") == st.alert_title
+    assert alerts[0].get("detail") == st.alert_detail
+
+    # Case 2: stop_on_full_bond=False -> does not trigger alert, taps next to continue settlement
+    driver2 = _FakeDriver([frame])
+    events2: list[dict] = []
+    runner2 = BattleRunner(driver2, cache, logs_dir=tmp_path, on_event=events2.append)
+    with patch.object(runner2, "_sleep", return_value=None):
+        stopped = runner2._handle_settlement(
+            frame, plan, RunConfig(target_runs=5, stop_on_full_bond=False)
+        )
+    assert stopped is False
+    assert len(driver2.taps) == 1
+    assert not any(e.get("type") == "alert" for e in events2)
+
+
+
 
 
 

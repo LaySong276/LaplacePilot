@@ -83,10 +83,20 @@ class ApplyUpdateRequest(BaseModel):
 
 class ChaldeaOpenRequest(BaseModel):
     site: ChaldeaSite | None = None
+    share_url: str | None = None
+    plan_id: str | None = None
+
+
+class ChaldeaPreloadRequest(BaseModel):
+    site: ChaldeaSite | None = None
+    share_url: str | None = None
+    plan_id: str | None = None
 
 
 class ChaldeaSwitchSiteRequest(BaseModel):
     site: ChaldeaSite
+    share_url: str | None = None
+    plan_id: str | None = None
 
 
 class ChaldeaDismissShareRequest(BaseModel):
@@ -142,7 +152,10 @@ def create_app(
 
     @app.put("/api/settings", response_model=PersistedSettings)
     async def update_settings(payload: PersistedSettings) -> PersistedSettings:
-        return ctx.settings_store.save(payload)
+        saved = ctx.settings_store.save(payload)
+        if not saved.preload_chaldea_browser:
+            await asyncio.to_thread(ctx.chaldea_browser.release_hidden_preload)
+        return saved
 
     # ------------------------------------------------------------------
     # Chaldea Laplace Import & BattlePlan CRUD
@@ -602,6 +615,59 @@ def create_app(
                 ctx.chaldea_browser.switch_site(region.default_site)
         return ctx.chaldea_browser.status()
 
+    def _resolve_requested_chaldea_share_url(
+        req: ChaldeaOpenRequest | ChaldeaPreloadRequest | ChaldeaSwitchSiteRequest | None,
+    ) -> tuple[bool, str | None]:
+        """Return (explicitly_provided, resolved_share_url) for Chaldea open/preload/switch."""
+        if req is None:
+            return False, None
+        fields_set = req.model_fields_set
+        has_explicit = "share_url" in fields_set or "plan_id" in fields_set
+        if not has_explicit:
+            return False, None
+        if req.share_url:
+            return True, req.share_url
+        if req.plan_id:
+            plan = ctx.plan_store.get(req.plan_id)
+            if plan is not None and plan.source_url:
+                return True, plan.source_url
+        return True, None
+
+    @app.post("/api/chaldea/preload")
+    async def chaldea_preload(req: ChaldeaPreloadRequest | None = None) -> dict[str, Any]:
+        if not ctx.current_persisted_settings().preload_chaldea_browser:
+            return ctx.chaldea_browser.status()
+
+        requested_site = req.site if req is not None else None
+        if requested_site is None and ctx.chaldea_browser.ip_region() is None:
+            rt = ctx.runtime_settings()
+            region = await detect_default_chaldea_site(proxy=rt.proxy)
+            ctx.chaldea_browser.set_ip_region(region)
+            requested_site = region.default_site
+
+        has_share, share_url = _resolve_requested_chaldea_share_url(req)
+        if ctx.is_farming_running():
+            if has_share:
+                return ctx.chaldea_browser.defer_preload(
+                    site=requested_site,
+                    share_url=share_url,
+                )
+            return ctx.chaldea_browser.defer_preload(site=requested_site)
+
+        try:
+            if has_share:
+                return await asyncio.to_thread(
+                    ctx.chaldea_browser.preload_window,
+                    site=requested_site,
+                    share_url=share_url,
+                )
+            return await asyncio.to_thread(
+                ctx.chaldea_browser.preload_window,
+                site=requested_site,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"后台预载 Chaldea 失败：{exc}") from exc
+
     @app.post("/api/chaldea/open")
     async def chaldea_open(req: ChaldeaOpenRequest | None = None) -> dict[str, Any]:
         ctx.monitor_hub.bind_loop(asyncio.get_running_loop())
@@ -611,7 +677,13 @@ def create_app(
             region = await detect_default_chaldea_site(proxy=rt.proxy)
             ctx.chaldea_browser.set_ip_region(region)
             requested_site = region.default_site
+        has_share, share_url = _resolve_requested_chaldea_share_url(req)
         try:
+            if has_share:
+                return ctx.chaldea_browser.open_window(
+                    site=requested_site,
+                    share_url=share_url,
+                )
             return ctx.chaldea_browser.open_window(site=requested_site)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"打开 Chaldea 模拟器失败：{exc}") from exc
@@ -619,8 +691,31 @@ def create_app(
     @app.post("/api/chaldea/switch-site")
     async def chaldea_switch_site(req: ChaldeaSwitchSiteRequest) -> dict[str, Any]:
         ctx.monitor_hub.bind_loop(asyncio.get_running_loop())
+        has_share, share_url = _resolve_requested_chaldea_share_url(req)
         try:
-            return ctx.chaldea_browser.switch_site(req.site)
+            if has_share:
+                status = ctx.chaldea_browser.switch_site(req.site, share_url=share_url)
+            else:
+                status = ctx.chaldea_browser.switch_site(req.site)
+            if (
+                not status["is_open"]
+                and status["mode"] == "webview"
+                and status.get("preloaded_url") is not None
+                and ctx.current_persisted_settings().preload_chaldea_browser
+            ):
+                if ctx.is_farming_running():
+                    status = (
+                        ctx.chaldea_browser.defer_preload(site=req.site, share_url=share_url)
+                        if has_share
+                        else ctx.chaldea_browser.defer_preload(site=req.site)
+                    )
+                else:
+                    status = await asyncio.to_thread(
+                        ctx.chaldea_browser.preload_window,
+                        site=req.site,
+                        **({"share_url": share_url} if has_share else {}),
+                    )
+            return status
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"切换 Chaldea 节点失败：{exc}") from exc
 

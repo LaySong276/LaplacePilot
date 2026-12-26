@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -460,6 +461,16 @@ class AtlasService:
                 )
 
 
+def _extract_source_url(url_or_data: str) -> str | None:
+    cleaned = url_or_data.strip()
+    if "://" not in cleaned:
+        return None
+    if cleaned.startswith(("http://", "https://")) and not any(ch.isspace() for ch in cleaned):
+        return cleaned
+    match = re.search(r"https?://[^\s\"'<>]+", cleaned)
+    return match.group(0).rstrip(".,;:!?)]}>\"'") if match else None
+
+
 async def import_laplace_share(
     url_or_data: str,
     *,
@@ -489,6 +500,6 @@ async def import_laplace_share(
         share,
         metadata=atlas.metadata_provider(target_server),
         server=target_server,
-        source_url=url_or_data if "://" in url_or_data else None,
+        source_url=_extract_source_url(url_or_data),
     )
     return plan, sync_result

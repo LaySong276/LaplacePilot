@@ -215,6 +215,7 @@ export interface PersistedSettings {
   tutorial_seen?: boolean;
   auto_check_update: boolean;
   auto_download_update: boolean;
+  preload_chaldea_browser: boolean;
 }
 
 export interface CachedEntityRow {
@@ -299,6 +300,7 @@ export interface EngineStatus {
   last_error: string | null;
   alert_title?: string | null;
   alert_detail?: string | null;
+  alert_reason?: string | null;
   notice_id?: number;
   notice_reason?: string | null;
   notice_title?: string | null;
@@ -347,6 +349,7 @@ export interface UpdateStatusResponse {
 }
 
 export type ChaldeaSite = "cn" | "global";
+export type ChaldeaPreloadState = "idle" | "loading" | "ready" | "deferred";
 
 export interface ChaldeaIpRegion {
   default_site: ChaldeaSite;
@@ -375,6 +378,9 @@ export interface ChaldeaBrowserStatus {
   is_open: boolean;
   current_site: ChaldeaSite;
   current_url: string;
+  target_share_url?: string | null;
+  preload_state?: ChaldeaPreloadState;
+  preloaded_url?: string | null;
   mode: "webview" | "browser_app";
   ip_region: ChaldeaIpRegion | null;
   pending_share: CapturedChaldeaShare | null;

@@ -108,8 +108,11 @@ export default function App() {
     tutorial_seen: true,
     auto_check_update: true,
     auto_download_update: true,
+    preload_chaldea_browser: true,
   });
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [plansLoaded, setPlansLoaded] = useState(false);
+  const [chaldeaSiteReady, setChaldeaSiteReady] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [tourOpen, setTourOpen] = useState(false);
   const [autoScanDevices, setAutoScanDevices] = useState(false);
@@ -124,6 +127,8 @@ export default function App() {
   const autoCheckedRef = useRef(false);
   const autoDownloadRequestedVersionRef = useRef<string | null>(null);
   const updateNoticeTimerRef = useRef<number | null>(null);
+  const initialPreloadDoneRef = useRef(false);
+  const lastPreloadKeyRef = useRef<string | null>(null);
 
   const showUpdateNotice = useCallback((notice: UpdateNoticeState, durationMs: number) => {
     if (updateNoticeTimerRef.current !== null) {
@@ -184,6 +189,8 @@ export default function App() {
       }
     } catch {
       // ignore initial error
+    } finally {
+      setPlansLoaded(true);
     }
   };
 
@@ -221,7 +228,8 @@ export default function App() {
     void api
       .detectChaldeaSite(false)
       .then(setChaldeaStatus)
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => setChaldeaSiteReady(true));
     void refreshPlans();
   }, []);
 
@@ -236,6 +244,87 @@ export default function App() {
     }, 900);
     return () => window.clearInterval(timer);
   }, [chaldeaStatus?.is_open]);
+
+  // Lightly poll until hidden background preload finishes so status badge/tooltip updates
+  useEffect(() => {
+    if (chaldeaStatus?.is_open || chaldeaStatus?.preload_state !== "loading") return;
+    let ticks = 0;
+    const timer = window.setInterval(() => {
+      ticks += 1;
+      if (ticks > 20) {
+        window.clearInterval(timer);
+        return;
+      }
+      void api
+        .getChaldeaStatus()
+        .then(setChaldeaStatus)
+        .catch(() => undefined);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [chaldeaStatus?.is_open, chaldeaStatus?.preload_state]);
+
+  // Silent background preload of Chaldea WebView:
+  // - On startup: wait 2.5s after IP site detection + initial plan load (avoids competing with first paint)
+  // - On plan import/switch or enabling setting: wait 450ms debounce; backend defers automatically if farming
+  useEffect(() => {
+    if (!settingsLoaded || !plansLoaded || !chaldeaSiteReady) return;
+    if (!settings.preload_chaldea_browser) {
+      lastPreloadKeyRef.current = null;
+      return;
+    }
+    if (chaldeaStatus?.mode && chaldeaStatus.mode !== "webview") return;
+    if (chaldeaStatus?.is_open) return;
+
+    const targetSite = chaldeaStatus?.current_site;
+    const shareUrl = activePlan?.source_url ?? null;
+    const planId = activePlan?.plan_id ?? null;
+    const preloadKey = `${targetSite ?? "auto"}|${planId ?? ""}|${shareUrl ?? ""}`;
+    if (
+      lastPreloadKeyRef.current === preloadKey &&
+      chaldeaStatus?.preload_state !== "idle"
+    ) {
+      return;
+    }
+
+    const delayMs = initialPreloadDoneRef.current ? 450 : 2500;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      initialPreloadDoneRef.current = true;
+      lastPreloadKeyRef.current = preloadKey;
+      void api
+        .preloadChaldeaWindow({
+          site: targetSite,
+          share_url: shareUrl,
+          plan_id: planId,
+        })
+        .then((next) => {
+          if (!cancelled) {
+            setChaldeaStatus(next);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            lastPreloadKeyRef.current = null;
+          }
+        });
+    }, delayMs);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    settingsLoaded,
+    plansLoaded,
+    chaldeaSiteReady,
+    settings.preload_chaldea_browser,
+    chaldeaStatus?.mode,
+    chaldeaStatus?.is_open,
+    chaldeaStatus?.current_site,
+    chaldeaStatus?.preload_state,
+    activePlan?.plan_id,
+    activePlan?.source_url,
+  ]);
 
   // Silent background update check on startup (or when enabled in settings)
   useEffect(() => {
@@ -373,10 +462,24 @@ export default function App() {
     setHelpOpen(true);
   };
 
+  const handleSettingsSaved = useCallback((next: PersistedSettings) => {
+    setSettings(next);
+    if (!next.preload_chaldea_browser) {
+      void api
+        .getChaldeaStatus()
+        .then(setChaldeaStatus)
+        .catch(() => undefined);
+    }
+  }, []);
+
   const handleOpenChaldea = async (site?: ChaldeaSite) => {
     setOpeningChaldea(true);
     try {
-      const next = await api.openChaldeaWindow(site);
+      const next = await api.openChaldeaWindow({
+        site,
+        share_url: activePlan?.source_url ?? null,
+        plan_id: activePlan?.plan_id ?? null,
+      });
       setChaldeaStatus(next);
     } catch {
       // ignore; user can retry
@@ -387,7 +490,10 @@ export default function App() {
 
   const handleSwitchChaldeaSite = async (site: ChaldeaSite) => {
     try {
-      const next = await api.switchChaldeaSite(site);
+      const next = await api.switchChaldeaSite(site, {
+        share_url: activePlan?.source_url ?? null,
+        plan_id: activePlan?.plan_id ?? null,
+      });
       setChaldeaStatus(next);
     } catch {
       // ignore
@@ -570,7 +676,7 @@ export default function App() {
         {nav === "dashboard" && (
           <DashboardPage
             settings={settings}
-            onSettingsSaved={setSettings}
+            onSettingsSaved={handleSettingsSaved}
             activePlan={activePlan}
             plans={plans}
             deviceStatus={deviceStatus}
@@ -610,9 +716,10 @@ export default function App() {
         {nav === "cache" && (
           <CacheSettingsPage
             settings={settings}
-            onSettingsSaved={setSettings}
+            onSettingsSaved={handleSettingsSaved}
             updateInfo={updateInfo}
             updateProgress={updateProgress}
+            chaldeaStatus={chaldeaStatus}
             onOpenUpdateModal={() => setUpdateOpen(true)}
           />
         )}

@@ -71,6 +71,7 @@ class EngineStatus:
     last_error: str | None = None
     alert_title: str | None = None
     alert_detail: str | None = None
+    alert_reason: str | None = None
     notice_id: int = 0
     notice_reason: str | None = None
     notice_title: str | None = None
@@ -598,6 +599,7 @@ class BattleRunner:
             last_error=f"画面超过 {cfg.stuck_timeout_sec:.0f}s 无变化（stage={stage}）",
             alert_title=title,
             alert_detail=detail,
+            alert_reason="screen_stuck",
         )
         self._emit(
             "alert",
@@ -625,6 +627,7 @@ class BattleRunner:
             last_error="游戏检测到新数据更新",
             alert_title=title,
             alert_detail=detail,
+            alert_reason="data_update",
         )
         self._emit(
             "alert",
@@ -954,6 +957,7 @@ class BattleRunner:
                         last_error=f"御主礼装不匹配（需要 {mc_name}，匹配度 {mc_score:.2f}）",
                         alert_title=title,
                         alert_detail=detail,
+                        alert_reason="mystic_code_mismatch",
                     )
                     self._emit(
                         "alert",
@@ -1022,6 +1026,7 @@ class BattleRunner:
                         last_error=f"助战从者不匹配（需要 {sup_name}，匹配度 {sup_score:.2f}）",
                         alert_title=title,
                         alert_detail=detail,
+                        alert_reason="support_servant_mismatch",
                     )
                     self._emit(
                         "alert",
@@ -1067,6 +1072,7 @@ class BattleRunner:
                             last_error=f"助战非冠位（需要 {sup_name} 冠位，光环度 {grand_score:.2f}）",
                             alert_title=title,
                             alert_detail=detail,
+                            alert_reason="support_grand_mismatch",
                         )
                         self._emit(
                             "alert",
@@ -1190,6 +1196,7 @@ class BattleRunner:
                                 ),
                                 alert_title=title,
                                 alert_detail=detail,
+                                alert_reason="own_servant_mismatch",
                             )
                             self._emit(
                                 "alert",
@@ -1238,6 +1245,7 @@ class BattleRunner:
                                 ),
                                 alert_title=title,
                                 alert_detail=detail,
+                                alert_reason="own_grand_mismatch",
                             )
                             self._emit(
                                 "alert",
@@ -1303,6 +1311,7 @@ class BattleRunner:
                                 ),
                                 alert_title=title,
                                 alert_detail=detail,
+                                alert_reason="own_ce_mismatch",
                             )
                             self._emit(
                                 "alert",
@@ -1811,6 +1820,7 @@ class BattleRunner:
                     last_error=reason,
                     alert_title=title,
                     alert_detail=detail,
+                    alert_reason="card_miss",
                 )
                 self._emit(
                     "alert",
@@ -1818,6 +1828,7 @@ class BattleRunner:
                     extra={
                         "title": title,
                         "detail": detail,
+                        "reason": "card_miss",
                         "missing_rules": pick_res.missing_rules,
                         "dealt_summary": pick_res.dealt_summary,
                         "turn": self._turn_counter,
@@ -1941,8 +1952,44 @@ class BattleRunner:
             jb_tpl = load_image(self.vision.ui_dir / "jbMax.png")
             if jb_tpl is not None:
                 jb_rect = self.device.mapper.map_rect((140, 720, 1740, 795), "center")
-                if match_template(crop_roi(frame, jb_rect), jb_tpl, threshold=0.78, scale=scale):
-                    self._emit("status", "检测到有从者羁绊已满，按设置自动停机！")
+                jb_hit = match_template(
+                    crop_roi(frame, jb_rect), jb_tpl, threshold=0.78, scale=scale
+                )
+                if jb_hit is not None:
+                    score, rel_rect = jb_hit
+                    title = "检测到有从者羁绊已满，已自动停机"
+                    detail = (
+                        f"在结算界面检测到从者羁绊已满（匹配度 {score:.2f}），"
+                        "已按「满羁绊自动停机」设置停止继续周回。\n"
+                        "请前往游戏更换编队或使用梦火提升羁绊上限后再继续刷本；"
+                        "若无需拦截，可在主控台关闭「满羁绊自动停机」开关。"
+                    )
+                    self._alert_triggered = True
+                    self._stop_event.set()
+                    self._update_status(
+                        state="paused_alert",
+                        last_message=title,
+                        last_error=title,
+                        alert_title=title,
+                        alert_detail=detail,
+                        alert_reason="full_bond",
+                    )
+                    self._emit(
+                        "alert",
+                        title,
+                        extra={
+                            "title": title,
+                            "detail": detail,
+                            "reason": "full_bond",
+                            "score": round(score, 3),
+                            "rect": [
+                                jb_rect[0] + rel_rect[0],
+                                jb_rect[1] + rel_rect[1],
+                                jb_rect[0] + rel_rect[2],
+                                jb_rect[1] + rel_rect[3],
+                            ],
+                        },
+                    )
                     return True
 
         # 3. Check "Run Again" (连续出击) prompt via multi-scale matcher

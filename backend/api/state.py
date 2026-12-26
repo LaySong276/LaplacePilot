@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -82,10 +84,45 @@ class AppContext:
             return EngineStatus()
         return self.runner.status()
 
+    def is_farming_running(self) -> bool:
+        return self.runner is not None and self.runner.is_running()
+
+    def _run_deferred_chaldea_preload_if_idle(self) -> None:
+        if self.is_farming_running():
+            return
+        pending = self.chaldea_browser.take_deferred_preload()
+        if pending is None:
+            return
+        if not self.current_persisted_settings().preload_chaldea_browser:
+            return
+        site, share_url = pending
+
+        def _worker() -> None:
+            if self.is_farming_running():
+                self.chaldea_browser.defer_preload(site=site, share_url=share_url)
+                return
+            try:
+                self.chaldea_browser.preload_window(site=site, share_url=share_url)
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "Deferred Chaldea background preload failed", exc_info=True
+                )
+
+        threading.Thread(
+            target=_worker,
+            name="chaldea-deferred-preload",
+            daemon=True,
+        ).start()
+
     def _handle_runner_event(self, payload: dict[str, Any]) -> None:
         self.debug_logs.record_runner_event(payload)
         if payload.get("type") != "debug":
             self.monitor_hub.publish_from_thread(payload)
+        if payload.get("type") == "status":
+            st = payload.get("status")
+            state = st.get("state") if isinstance(st, dict) else None
+            if state in ("finished", "idle", "paused_alert", "error"):
+                self._run_deferred_chaldea_preload_if_idle()
 
     def start_battle(self, plan: BattlePlan, run_cfg: RunConfig) -> EngineStatus:
         if self.device is None or not self.device.stats().connected:

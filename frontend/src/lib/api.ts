@@ -183,16 +183,33 @@ export const api = {
   detectChaldeaSite: (force = false) =>
     request<ChaldeaBrowserStatus>(`/api/chaldea/detect-site?force=${force ? "true" : "false"}`),
 
-  openChaldeaWindow: (site?: ChaldeaSite) =>
-    request<ChaldeaBrowserStatus>("/api/chaldea/open", {
+  preloadChaldeaWindow: (options?: {
+    site?: ChaldeaSite;
+    share_url?: string | null;
+    plan_id?: string | null;
+  }) =>
+    request<ChaldeaBrowserStatus>("/api/chaldea/preload", {
       method: "POST",
-      body: JSON.stringify(site ? { site } : {}),
+      body: JSON.stringify(options ?? {}),
     }),
 
-  switchChaldeaSite: (site: ChaldeaSite) =>
+  openChaldeaWindow: (options?: {
+    site?: ChaldeaSite;
+    share_url?: string | null;
+    plan_id?: string | null;
+  }) =>
+    request<ChaldeaBrowserStatus>("/api/chaldea/open", {
+      method: "POST",
+      body: JSON.stringify(options ?? {}),
+    }),
+
+  switchChaldeaSite: (
+    site: ChaldeaSite,
+    options?: { share_url?: string | null; plan_id?: string | null },
+  ) =>
     request<ChaldeaBrowserStatus>("/api/chaldea/switch-site", {
       method: "POST",
-      body: JSON.stringify({ site }),
+      body: JSON.stringify({ site, ...(options ?? {}) }),
     }),
 
   closeChaldeaWindow: () =>

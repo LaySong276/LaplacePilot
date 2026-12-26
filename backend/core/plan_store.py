@@ -33,6 +33,7 @@ class PersistedSettings(BaseModel):
     tutorial_seen: bool = False
     auto_check_update: bool = True
     auto_download_update: bool = True
+    preload_chaldea_browser: bool = True
 
 
 class PlanSummary(BaseModel):

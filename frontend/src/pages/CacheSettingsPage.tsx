@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { ArrowUpCircle, Check, Database, Globe, RefreshCw, Save, Trash2 } from "lucide-react";
+import { ArrowUpCircle, Check, Database, Globe, RefreshCw, Save, Sparkles, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 import { ToggleSwitch } from "../components/GameIcons";
 import type {
   CachedEntityRow,
+  ChaldeaBrowserStatus,
   PersistedSettings,
   ServerRegion,
   UpdateCheckResult,
@@ -15,6 +16,7 @@ interface CacheSettingsPageProps {
   onSettingsSaved: (next: PersistedSettings) => void;
   updateInfo?: UpdateCheckResult | null;
   updateProgress?: UpdateProgress | null;
+  chaldeaStatus?: ChaldeaBrowserStatus | null;
   onOpenUpdateModal?: () => void;
 }
 
@@ -23,11 +25,13 @@ export function CacheSettingsPage({
   onSettingsSaved,
   updateInfo,
   updateProgress,
+  chaldeaStatus,
   onOpenUpdateModal,
 }: CacheSettingsPageProps) {
   const [form, setForm] = useState<PersistedSettings>(settings);
   const [savedNotice, setSavedNotice] = useState(false);
   const [updateSavedNotice, setUpdateSavedNotice] = useState(false);
+  const [chaldeaSavedNotice, setChaldeaSavedNotice] = useState(false);
   const [entities, setEntities] = useState<CachedEntityRow[]>([]);
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [aliasDraft, setAliasDraft] = useState("");
@@ -75,6 +79,17 @@ export function CacheSettingsPage({
     setForm((prev) => ({ ...prev, ...patch }));
     setUpdateSavedNotice(true);
     setTimeout(() => setUpdateSavedNotice(false), 2000);
+  };
+
+  const handleToggleChaldeaPreload = async (checked: boolean) => {
+    const saved = await api.updateSettings({
+      ...settings,
+      preload_chaldea_browser: checked,
+    });
+    onSettingsSaved(saved);
+    setForm((prev) => ({ ...prev, preload_chaldea_browser: checked }));
+    setChaldeaSavedNotice(true);
+    setTimeout(() => setChaldeaSavedNotice(false), 2000);
   };
 
   const handleSaveAlias = async (row: CachedEntityRow) => {
@@ -135,6 +150,63 @@ export function CacheSettingsPage({
               <Check className="h-3.5 w-3.5" /> 已保存
             </span>
           )}
+        </div>
+      </section>
+
+      {/* Chaldea Background Preload Settings */}
+      <section className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+            <Sparkles className="h-4 w-4 text-indigo-400" />
+            <span>内置 Chaldea 模拟器设置</span>
+          </div>
+          {chaldeaSavedNotice && (
+            <span className="inline-flex items-center gap-1 text-xs text-emerald-300">
+              <Check className="h-3.5 w-3.5" /> 已保存
+            </span>
+          )}
+        </div>
+
+        <div className="mt-4">
+          <div className="flex items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-100">
+                <span>后台预载 Chaldea 模拟器</span>
+                {settings.preload_chaldea_browser && chaldeaStatus && (
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      chaldeaStatus.mode !== "webview"
+                        ? "bg-slate-800 text-slate-400"
+                        : chaldeaStatus.preload_state === "ready"
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : chaldeaStatus.preload_state === "loading"
+                            ? "bg-sky-500/20 text-sky-300"
+                            : chaldeaStatus.preload_state === "deferred"
+                              ? "bg-amber-500/20 text-amber-300"
+                              : "bg-slate-800 text-slate-400"
+                    }`}
+                  >
+                    {chaldeaStatus.mode !== "webview"
+                      ? "外部浏览器模式不支持预载"
+                      : chaldeaStatus.preload_state === "ready"
+                        ? "后台已就绪"
+                        : chaldeaStatus.preload_state === "loading"
+                          ? "后台预载中..."
+                          : chaldeaStatus.preload_state === "deferred"
+                            ? "刷本中已延后"
+                            : "等待预载"}
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                开启后，启动程序完成线路识别会延迟 2~3 秒在后台静默预载当前编队的 Chaldea 分享页与 FGO 数据库（不弹窗、不抢焦点）；导入或切换编队时也会在非刷本状态下后台预热，刷本中会自动让行。常驻隐藏页面约占 150~300 MB 内存，低配设备可随时关闭以释放内存。
+              </p>
+            </div>
+            <ToggleSwitch
+              checked={settings.preload_chaldea_browser}
+              onChange={(checked) => void handleToggleChaldeaPreload(checked)}
+            />
+          </div>
         </div>
       </section>
 

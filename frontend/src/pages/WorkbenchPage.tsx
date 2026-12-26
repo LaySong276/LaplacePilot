@@ -271,6 +271,7 @@ export function WorkbenchPage({
             <ChaldeaLauncher
               status={chaldeaStatus}
               opening={openingChaldea}
+              hasPlanShareLink={Boolean(activePlan?.source_url)}
               onOpen={onOpenChaldea}
               onSwitchSite={onSwitchChaldeaSite}
             />

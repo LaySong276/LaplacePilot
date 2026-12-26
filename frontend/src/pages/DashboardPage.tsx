@@ -119,7 +119,11 @@ export function DashboardPage({
   const [logs, setLogs] = useState<string[]>([]);
   const [exportingLogs, setExportingLogs] = useState(false);
   const [exportLogHint, setExportLogHint] = useState<string | null>(null);
-  const [alertModal, setAlertModal] = useState<{ title: string; detail: string } | null>(null);
+  const [alertModal, setAlertModal] = useState<{
+    title: string;
+    detail: string;
+    reason?: string;
+  } | null>(null);
   const [noticeModal, setNoticeModal] = useState<{
     id: number;
     title: string;
@@ -151,6 +155,13 @@ export function DashboardPage({
       .getEngineStatus()
       .then((st) => {
         setEngineStatus(st);
+        if (st.state === "paused_alert" && st.alert_title) {
+          setAlertModal({
+            title: st.alert_title,
+            detail: st.alert_detail || st.last_error || "",
+            reason: st.alert_reason || undefined,
+          });
+        }
         if (
           st.state === "running" &&
           st.notice_id &&
@@ -293,6 +304,7 @@ export function DashboardPage({
             setAlertModal({
               title: nextStatus.alert_title,
               detail: nextStatus.alert_detail || nextStatus.last_error || "",
+              reason: nextStatus.alert_reason || undefined,
             });
           }
           if (
@@ -315,6 +327,7 @@ export function DashboardPage({
           setAlertModal({
             title: String(data.title),
             detail: String(data.detail || data.message || ""),
+            reason: data.reason ? String(data.reason) : undefined,
           });
         }
         if (data.type === "notice" && data.title) {
@@ -590,6 +603,7 @@ export function DashboardPage({
               status={chaldeaStatus}
               opening={openingChaldea}
               compact
+              hasPlanShareLink={Boolean(activePlan?.source_url)}
               onOpen={onOpenChaldea}
               onSwitchSite={onSwitchChaldeaSite}
             />
@@ -1568,57 +1582,76 @@ export function DashboardPage({
         </aside>
       </div>
 
-      {/* Card-Miss Stop Alert Modal */}
-      {alertModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-amber-500/50 bg-slate-900 p-5 shadow-2xl shadow-black/60">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40">
-                  <AlertTriangle className="h-5 w-5" />
+      {/* Stop / Pause Alert Modal */}
+      {alertModal && (() => {
+        const isFullBond =
+          alertModal.reason === "full_bond" || alertModal.title.includes("羁绊");
+        const alertSubtitle = isFullBond
+          ? "检测到从者羁绊已满 · 已按设置自动停机"
+          : alertModal.reason === "data_update"
+            ? "检测到游戏数据更新 · 已安全暂停"
+            : alertModal.reason === "screen_stuck"
+              ? "画面长时间无变化 · 已安全暂停"
+              : "检测到校验/选卡异常 · 已安全暂停";
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+            <div className="w-full max-w-md rounded-2xl border border-amber-500/50 bg-slate-900 p-5 shadow-2xl shadow-black/60">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40">
+                    {isFullBond ? (
+                      <img
+                        src="/icons/bond_cup.png"
+                        alt="满羁绊"
+                        className="h-5 w-5 object-contain"
+                      />
+                    ) : (
+                      <AlertTriangle className="h-5 w-5" />
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-amber-100">{alertModal.title}</div>
+                    <div className="text-[11px] text-slate-400">{alertSubtitle}</div>
+                  </div>
                 </div>
-                <div>
-                  <div className="text-sm font-bold text-amber-100">{alertModal.title}</div>
-                  <div className="text-[11px] text-slate-400">检测到校验/选卡异常 · 已安全暂停</div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setAlertModal(null)}
-                className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="mt-4 whitespace-pre-line rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-xs leading-relaxed text-slate-200">
-              {alertModal.detail}
-            </div>
-
-            <div className="mt-4 flex flex-wrap justify-end gap-2">
-              {alertModal.title.includes("指令卡") && (
                 <button
                   type="button"
-                  onClick={() => {
-                    void persistSettingPatch({ on_card_miss: "max_damage" });
-                    setAlertModal(null);
-                  }}
-                  className="rounded-xl border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25"
+                  onClick={() => setAlertModal(null)}
+                  className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
                 >
-                  切换为「伤害最大化选卡」
+                  <X className="h-4 w-4" />
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setAlertModal(null)}
-                className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
-              >
-                知道了
-              </button>
+              </div>
+
+              <div className="mt-4 whitespace-pre-line rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-xs leading-relaxed text-slate-200">
+                {alertModal.detail}
+              </div>
+
+              <div className="mt-4 flex flex-wrap justify-end gap-2">
+                {alertModal.title.includes("指令卡") && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void persistSettingPatch({ on_card_miss: "max_damage" });
+                      setAlertModal(null);
+                    }}
+                    className="rounded-xl border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25"
+                  >
+                    切换为「伤害最大化选卡」
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAlertModal(null)}
+                  className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
+                >
+                  知道了
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Non-Blocking Fallback Notice Modal (does NOT interrupt background farming) */}
       {noticeModal && !alertModal && (
