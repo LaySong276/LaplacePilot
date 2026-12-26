@@ -99,6 +99,12 @@ rois:
   battle_menu_close: { rect: [1690, 95, 1845, 230], anchor: center }
   skill_confirm_toggle: { rect: [1270, 505, 1430, 630], anchor: center }
   battle_speed:     { rect: [1585, 50, 1825, 155], anchor: top_right }
+  master_skill_bar: { rect: [1305, 415, 1685, 525], anchor: master }
+  defeat_modal_header: { rect: [300, 120, 1620, 400], anchor: center }
+  defeat_title:     { rect: [680, 125, 1240, 240], anchor: center }
+  defeat_retreat_btn: { rect: [280, 405, 740, 505], anchor: center }
+  defeat_cs_btn:    { rect: [740, 405, 1180, 505], anchor: center }
+  defeat_sq_btn:    { rect: [1200, 405, 1640, 505], anchor: center }
   list_update_btn:  { rect: [1210, 145, 1465, 245], anchor: classIcon }
   assist_skill_toggle: { rect: [1180, 130, 1360, 260], anchor: classIcon }
   start_task_btn:   { rect: [1580, 910, 1915, 1075], anchor: start }

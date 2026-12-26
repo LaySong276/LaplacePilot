@@ -1601,6 +1601,329 @@ def test_full_bond_stop_pauses_with_alert(tmp_path: Path) -> None:
     assert not any(e.get("type") == "alert" for e in events2)
 
 
+def test_master_skill_waits_for_bar_open_and_retries_target_selector(tmp_path: Path) -> None:
+    """Reproduces device lag on Wave 3 Master Skill:
+    1) 1st master toggle tap is dropped -> runner retries toggle until skill bar visually opens;
+    2) 1st master skill tap is dropped -> runner sees Attack still visible, does NOT blind-tap
+       ally_target (which would open the servant's detail popup!), sees bar already open, and
+       retries the master skill tap until target selector opens, then taps ally_target cleanly.
+    """
+    from unittest.mock import patch
+
+    from backend.core.laplace.models import BattlePlan, SkillAction, TurnPlan
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    f_main = _make_screen_with_template(mapper, "attack_btn", "attack.png")
+
+    # Frame with Master Skill bar visibly opened (bright icons inside master_skill_bar ROI)
+    f_bar_open = f_main.copy()
+    bx1, by1, bx2, by2 = mapper.get_roi("master_skill_bar")
+    f_bar_open[by1:by2, bx1:bx2] = (180, 210, 240)
+
+    # Frame with target selector modal open (Attack dimmed/absent)
+    f_target_modal = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    toggle_pt = mapper.get_point("master_skill_toggle")
+    ms2_pt = mapper.get_point("master_skills", 1)
+    ally0_pt = mapper.get_point("ally_targets", 0)
+
+    class _LaggyMasterSkillDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([f_main])
+            self.mapper = mapper
+            self.toggle_taps = 0
+            self.skill_taps = 0
+            self.bar_open = False
+            self.target_modal_open = False
+            self.ally_tapped_on_modal = False
+
+        def capture(self) -> np.ndarray:
+            if self.target_modal_open:
+                return f_target_modal
+            if self.bar_open:
+                return f_bar_open
+            return f_main
+
+        def tap(self, x: int, y: int) -> None:
+            self.taps.append((x, y))
+            if (x, y) == toggle_pt:
+                self.toggle_taps += 1
+                # 1st toggle tap dropped under lag; 2nd opens the Master Skill bar
+                if self.toggle_taps >= 2:
+                    self.bar_open = True
+            elif (x, y) == ms2_pt and self.bar_open:
+                self.skill_taps += 1
+                # 1st skill tap dropped; 2nd opens target selector modal
+                if self.skill_taps >= 2:
+                    self.target_modal_open = True
+            elif (x, y) == ally0_pt:
+                assert self.target_modal_open, "Must NEVER tap ally_target while battle_main is active!"
+                self.ally_tapped_on_modal = True
+                self.target_modal_open = False
+                self.bar_open = False
+
+    drv = _LaggyMasterSkillDriver()
+    cache = AtlasCacheStore(tmp_path / "ms.sqlite", tmp_path / "ms_assets")
+    events: list[dict] = []
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+
+    clock = [100.0]
+
+    def _fake_monotonic() -> float:
+        clock[0] += 0.35
+        return clock[0]
+
+    act = SkillAction(source="master", skill_index=1, needs_ally_target=True, ally_target=0)
+    plan = BattlePlan(
+        name="Master Skill Lag Guard",
+        server="JP",
+        turns=[TurnPlan(turn_index=1, expected_wave=1, actions=[act])],
+    )
+    runner._turn_counter = 3
+
+    with (
+        patch.object(runner, "_sleep", return_value=None),
+        patch("backend.core.engine.runner.time.monotonic", side_effect=_fake_monotonic),
+    ):
+        runner._execute_action(
+            act,
+            RunConfig(action_delay_sec=0.01),
+            step_index=3,
+            total_steps=4,
+            action_label="御主S2→1号",
+        )
+
+    assert drv.toggle_taps == 2  # Retried toggle once, did NOT close bar on skill retry!
+    assert drv.skill_taps == 2  # Retried skill tap after selector failed to open
+    assert drv.ally_tapped_on_modal is True
+    assert any("御主技能栏未检测到展开" in str(e.get("message", "")) for e in events)
+    assert any("未检测到目标选择界面" in str(e.get("message", "")) for e in events)
+    assert plan.name == "Master Skill Lag Guard"
+
+
+def test_targeted_skill_skips_ally_tap_if_selector_never_opens(tmp_path: Path) -> None:
+    """If a targeted skill fails to open the target selector even after retry, never tap
+    `ally_targets` on `battle_main` (which would open the servant's detail modal)."""
+    from unittest.mock import patch
+
+    from backend.core.laplace.models import SkillAction
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    f_main = _make_screen_with_template(mapper, "attack_btn", "attack.png")
+    ally0_pt = mapper.get_point("ally_targets", 0)
+
+    drv = _FakeDriver([f_main])
+    drv.mapper = mapper
+    cache = AtlasCacheStore(tmp_path / "skip.sqlite", tmp_path / "skip_assets")
+    events: list[dict] = []
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+    runner._turn_counter = 3
+
+    clock = [200.0]
+
+    def _fake_monotonic() -> float:
+        clock[0] += 0.5
+        return clock[0]
+
+    act = SkillAction(source="servant", slot=1, skill_index=2, needs_ally_target=True, ally_target=0)
+    with (
+        patch.object(runner, "_sleep", return_value=None),
+        patch("backend.core.engine.runner.time.monotonic", side_effect=_fake_monotonic),
+    ):
+        runner._execute_action(
+            act,
+            RunConfig(action_delay_sec=0.01),
+            step_index=2,
+            total_steps=4,
+            action_label="2号 S3→1号",
+        )
+
+    assert ally0_pt not in drv.taps
+    assert any("跳过目标点击以避免误触详情弹窗" in str(e.get("message", "")) for e in events)
+
+
+def test_wait_for_stage_dismisses_popup_obscuring_attack(tmp_path: Path) -> None:
+    """When a stray detail popup obscures the Attack button, `_wait_for_stage('battle_main')`
+    must dismiss it after 1.8s instead of stalling until the 10s timeout."""
+    from unittest.mock import patch
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    f_main = _make_screen_with_template(mapper, "attack_btn", "attack.png")
+
+    # Popup frame where Attack button is obscured, only modal_close_x 'X' is visible
+    x_tpl = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "x.png")
+    assert x_tpl is not None
+    f_obscured_popup = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    mx1, my1, _, _ = mapper.get_roi("modal_close_x")
+    f_obscured_popup[
+        my1 + 60 : my1 + 60 + x_tpl.shape[0], mx1 + 120 : mx1 + 120 + x_tpl.shape[1]
+    ] = x_tpl
+
+    class _ObscuredPopupDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([f_obscured_popup])
+            self.mapper = mapper
+            self.popup_open = True
+
+        def capture(self) -> np.ndarray:
+            return f_obscured_popup if self.popup_open else f_main
+
+        def tap(self, x: int, y: int) -> None:
+            self.taps.append((x, y))
+            if mx1 <= x <= mx1 + 320 and my1 <= y <= my1 + 200:
+                self.popup_open = False
+
+    drv = _ObscuredPopupDriver()
+    cache = AtlasCacheStore(tmp_path / "wait.sqlite", tmp_path / "wait_assets")
+    events: list[dict] = []
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+
+    clock = [50.0]
+
+    def _fake_monotonic() -> float:
+        clock[0] += 0.7
+        return clock[0]
+
+    with (
+        patch.object(runner, "_sleep", return_value=None),
+        patch("backend.core.engine.runner.time.monotonic", side_effect=_fake_monotonic),
+    ):
+        ok = runner._wait_for_stage("battle_main", timeout=10.0)
+
+    assert ok is True
+    assert drv.popup_open is False
+    assert len(drv.taps) == 1
+    assert any("等待返回战斗界面时检测到详情弹窗" in str(e.get("message", "")) for e in events)
+
+
+def test_extra_turn_fallback_auto_casts_ready_nps(tmp_path: Path) -> None:
+    """In post-script fallback turns (Turn 4+), any frontline servant with NP >= 100%
+    must automatically fire their NP instead of wasting 135%/145% NP on basic command cards."""
+    from unittest.mock import patch
+
+    from backend.core.laplace.models import BattlePlan, TurnPlan
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    f_cards = _make_screen_with_template(mapper, "back_btn", "back.png")
+    f_anim = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    np0_pt = mapper.get_point("np_cards", 0)
+    np1_pt = mapper.get_point("np_cards", 1)
+
+    class _FallbackCardDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([f_cards])
+            self.mapper = mapper
+            self.card_taps = 0
+
+        def capture(self) -> np.ndarray:
+            return f_anim if self.card_taps >= 3 else f_cards
+
+        def tap(self, x: int, y: int) -> None:
+            self.taps.append((x, y))
+            self.card_taps += 1
+
+    # 3-turn script; we are now on Turn 4 (fallback turn) with Slot 0 NP=135%, Slot 1 NP=110%
+    plan = BattlePlan(
+        name="3T Plan",
+        server="JP",
+        turns=[TurnPlan(turn_index=i, expected_wave=i) for i in (1, 2, 3)],
+        on_card_miss="stop_and_alert",
+        extra_turn_fallback="max_damage",
+    )
+    dealt = [
+        CommandCardInfo(index=0, color="B", servant_slot=0, affinity="weak", crit_rate=80),
+        CommandCardInfo(index=1, color="A", servant_slot=2, affinity="normal", crit_rate=10),
+        CommandCardInfo(index=2, color="Q", servant_slot=2, affinity="normal", crit_rate=0),
+        CommandCardInfo(index=3, color="B", servant_slot=1, affinity="normal", crit_rate=0),
+        CommandCardInfo(index=4, color="A", servant_slot=0, affinity="weak", crit_rate=50),
+    ]
+
+    drv = _FallbackCardDriver()
+    cache = AtlasCacheStore(tmp_path / "extra.sqlite", tmp_path / "extra_assets")
+    events: list[dict] = []
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+    runner._turn_counter = 4
+
+    with (
+        patch.object(runner, "_sleep", return_value=None),
+        patch.object(runner.vision, "recognize_command_cards", return_value=(dealt, [])),
+    ):
+        stopped = runner._handle_battle_cards(
+            f_cards,
+            plan,
+            [135, 110, 52],
+            RunConfig(on_card_miss="stop_and_alert", action_delay_sec=0.01),
+        )
+
+    assert stopped is False  # Never triggers card_miss alert on fallback turn
+    assert drv.taps[0] == np0_pt  # Slot 0 (135% NP) fired!
+    assert drv.taps[1] == np1_pt  # Slot 1 (110% NP) fired!
+    assert len(drv.taps) == 3
+    assert any("1号宝具 → 2号宝具" in str(e.get("message", "")) for e in events)
+
+
+def test_battle_defeat_continue_pauses_immediately_with_alert(tmp_path: Path) -> None:
+    """Party-wipe 'Continue / 续关' dialog during combat pauses immediately with zero taps."""
+    from unittest.mock import patch
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    # Build synthetic defeat continue dialog frame passing geometric gate (dark header + 3 white buttons)
+    f_defeat = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    for roi_name in ("defeat_retreat_btn", "defeat_cs_btn", "defeat_sq_btn"):
+        x1, y1, x2, y2 = mapper.get_roi(roi_name)
+        f_defeat[y1:y2, x1:x2] = (238, 238, 238)
+
+    f_main = _make_screen_with_template(mapper, "attack_btn", "attack.png")
+
+    # Verify BattleVision.detect_battle_defeat_continue directly with mocked OCR
+    from backend.core.vision.recognizer import BattleVision
+
+    vis = BattleVision(mapper)
+    with (
+        patch("backend.core.vision.ocr.LocalOcrEngine.is_available", return_value=True),
+        patch(
+            "backend.core.vision.ocr.LocalOcrEngine.read_line",
+            side_effect=[("撤退する", 0.99), ("令呪を使う", 0.96)],
+        ),
+    ):
+        assert vis.detect_battle_defeat_continue(f_defeat) is True
+    assert vis.detect_battle_defeat_continue(f_main) is False
+
+    # End-to-end BattleRunner test: enters battle_main -> switches to defeat modal -> pauses alert!
+    class _DefeatDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([f_defeat])
+            self.mapper = mapper
+
+        def capture(self) -> np.ndarray:
+            return f_defeat
+
+    drv = _DefeatDriver()
+    cache = AtlasCacheStore(tmp_path / "defeat.sqlite", tmp_path / "defeat_assets")
+    plan = LaplaceCompiler().compile(decode_laplace_share(SAMPLE_SHARE_URL), server="JP")
+    events: list[dict] = []
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+
+    with (
+        patch.object(runner.vision, "detect_battle_defeat_continue", return_value=True),
+    ):
+        runner.start(plan, RunConfig(target_runs=5, action_delay_sec=0.01))
+        deadline = time.monotonic() + 5.0
+        while runner.is_running() and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    st = runner.status()
+    assert st.state == "paused_alert"
+    assert st.alert_reason == "battle_defeat"
+    assert st.alert_title is not None and "战斗失败" in st.alert_title
+    assert len(drv.taps) == 0  # MUST NOT tap Retreat / Command Spell / Saint Quartz!
+    alerts = [e for e in events if e.get("type") == "alert"]
+    assert len(alerts) == 1 and alerts[0].get("reason") == "battle_defeat"
+    assert list((tmp_path / "stuck").glob("stuck_*.png"))
+
+
+
 
 
 

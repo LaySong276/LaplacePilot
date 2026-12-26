@@ -21,6 +21,7 @@ from backend.core.laplace.models import (
     BattlePlan,
     CardMissPolicy,
     CardSelectionPlan,
+    CardSlotRule,
     EnemyTargetAction,
     OrderChangeAction,
     SkillAction,
@@ -473,6 +474,11 @@ class BattleRunner:
                 elif stage == "loading":
                     self._sleep(0.35)
                 else:
+                    # Detect party-wipe "Continue / 续关" dialog immediately so we pause cleanly
+                    # without touching Command Spells / SQ or waiting 45s for screen_stuck!
+                    if self.vision.detect_battle_defeat_continue(frame):
+                        self._handle_battle_defeat(frame)
+                        break
                     # Check for Bond 10 CE obtain / detail screen ('< 閉じる') or stray popup ('X') first!
                     top_close_pt = self.vision.detect_top_left_close(frame)
                     close_pt = (
@@ -636,6 +642,35 @@ class BattleRunner:
                 "title": title,
                 "detail": detail,
                 "reason": "data_update",
+            },
+        )
+
+    def _handle_battle_defeat(self, frame: np.ndarray) -> None:
+        self._save_stuck_snapshot(frame)
+        title = "检测到战斗失败（续关界面），已自动暂停"
+        detail = (
+            "当前战斗已全灭并弹出「コンティニュー / 续关」选择弹窗。\n"
+            "为避免误消耗令咒或圣晶石，已自动暂停（未点击任何按钮）并保存诊断截图。\n"
+            "请在设备上手动选择撤退或续关，检查编队/剧本后再重新启动刷本。"
+        )
+        self._alert_triggered = True
+        self._stop_event.set()
+        self._update_status(
+            state="paused_alert",
+            last_message=title,
+            last_error="战斗失败并弹出续关界面",
+            alert_title=title,
+            alert_detail=detail,
+            alert_reason="battle_defeat",
+        )
+        self._emit(
+            "alert",
+            title,
+            extra={
+                "title": title,
+                "detail": detail,
+                "reason": "battle_defeat",
+                "turn": self._turn_counter,
             },
         )
 
@@ -1635,6 +1670,83 @@ class BattleRunner:
                 return True
         return False
 
+    def _crop_master_skill_bar(self, frame: np.ndarray) -> np.ndarray | None:
+        if "master_skill_bar" not in self.device.mapper.layout.get("rois", {}):
+            return None
+        roi = crop_roi(frame, self.device.mapper.get_roi("master_skill_bar"))
+        if roi.size == 0:
+            return None
+        return cv2.resize(roi, (96, 28), interpolation=cv2.INTER_AREA)
+
+    def _is_master_skill_bar_open(
+        self,
+        frame: np.ndarray,
+        closed_bar_sig: np.ndarray | None,
+    ) -> bool:
+        if closed_bar_sig is None:
+            return False
+        cur_sig = self._crop_master_skill_bar(frame)
+        if cur_sig is None or cur_sig.shape != closed_bar_sig.shape:
+            return False
+        diff = float(
+            np.mean(np.abs(cur_sig.astype(np.float32) - closed_bar_sig.astype(np.float32)))
+        )
+        return diff >= 10.0
+
+    def _open_master_skill_bar(
+        self,
+        closed_bar_sig: np.ndarray | None,
+        *,
+        step_prefix: str = "",
+        max_attempts: int = 2,
+    ) -> bool:
+        """Tap the Master Skill toggle button and wait until the 3-skill bar visually slides open."""
+        mx, my = self.device.mapper.get_point("master_skill_toggle")
+        if closed_bar_sig is None:
+            self.device.tap(mx, my)
+            self._sleep(0.35)
+            return True
+
+        for attempt in range(max_attempts):
+            if self._stop_event.is_set():
+                return False
+            if attempt > 0:
+                self._emit(
+                    "log",
+                    f"{step_prefix} 御主技能栏未检测到展开，第 {attempt + 1}/{max_attempts} 次重试展开",
+                )
+            self.device.tap(mx, my)
+            self._sleep(0.22)
+            deadline = time.monotonic() + 1.3
+            while not self._stop_event.is_set() and time.monotonic() < deadline:
+                cur = self.device.capture()
+                if self._dismiss_stray_popup(cur, context="展开御主技能栏时"):
+                    break
+                if self._is_master_skill_bar_open(cur, closed_bar_sig):
+                    # Brief settle so the slide-out animation completes before tapping a skill slot
+                    self._sleep(0.12)
+                    return True
+                self._sleep(0.10)
+        return False
+
+    def _wait_for_target_selector(self, *, timeout: float = 1.6) -> bool:
+        """Wait until the ally/order-change target selector modal opens (Attack button dims/hides).
+
+        Prevents blind-tapping `ally_targets[0]` on a still-active `battle_main` screen under
+        device lag — which otherwise taps the frontline servant sprite and opens the Buff & Debuff
+        detail popup, swallowing subsequent skills.
+        """
+        self._sleep(0.22)
+        deadline = time.monotonic() + timeout
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            frame = self.device.capture()
+            if not self.vision.is_stage(frame, "battle_main"):
+                return True
+            if self._dismiss_stray_popup(frame, context="等待目标选择界面时"):
+                return False
+            self._sleep(0.10)
+        return False
+
     def _execute_action(
         self,
         act: Any,
@@ -1681,10 +1793,36 @@ class BattleRunner:
                     "taps": [[mx, my], [sx, sy], [fx, fy], [bx, by], [cx, cy]],
                 },
             )
-            self.device.tap(mx, my)
-            self._sleep(0.35)
-            self.device.tap(sx, sy)
-            self._sleep(0.45)
+            pre_frame = self.device.capture()
+            if self._dismiss_stray_popup(pre_frame, context=f"{step_prefix}前"):
+                pre_frame = self.device.capture()
+            closed_bar_sig = self._crop_master_skill_bar(pre_frame)
+
+            modal_opened = False
+            for attempt in range(2):
+                if self._stop_event.is_set():
+                    return
+                if attempt > 0:
+                    self._emit("log", f"{step_prefix} 未检测到换人界面，正在重试...")
+                    cur = self.device.capture()
+                    self._dismiss_stray_popup(cur, context="换人重试前")
+                    if not self._is_master_skill_bar_open(cur, closed_bar_sig):
+                        self._open_master_skill_bar(closed_bar_sig, step_prefix=step_prefix)
+                else:
+                    self._open_master_skill_bar(closed_bar_sig, step_prefix=step_prefix)
+                self.device.tap(sx, sy)
+                if self._wait_for_target_selector(timeout=1.6):
+                    modal_opened = True
+                    break
+
+            if not modal_opened:
+                self._emit(
+                    "log",
+                    f"{step_prefix} 重试后仍未进入换人界面，跳过后续换人点击以避免误触",
+                )
+                return
+
+            self._sleep(0.15)
             self.device.tap(fx, fy)
             self._sleep(0.25)
             self.device.tap(bx, by)
@@ -1709,13 +1847,19 @@ class BattleRunner:
             return
 
         if isinstance(act, SkillAction):
+            pre_frame = self.device.capture()
+            if self._dismiss_stray_popup(pre_frame, context=f"{step_prefix}前"):
+                pre_frame = self.device.capture()
+
+            target_pt: tuple[int, int] | None = None
+            if act.needs_ally_target and act.ally_target is not None:
+                target_pt = self.device.mapper.get_point("ally_targets", act.ally_target)
+
             if act.source == "master":
                 mx, my = self.device.mapper.get_point("master_skill_toggle")
                 sx, sy = self.device.mapper.get_point("master_skills", act.skill_index)
                 taps: list[list[int]] = [[mx, my], [sx, sy]]
-                target_pt: tuple[int, int] | None = None
-                if act.needs_ally_target and act.ally_target is not None:
-                    target_pt = self.device.mapper.get_point("ally_targets", act.ally_target)
+                if target_pt is not None:
                     taps.append([target_pt[0], target_pt[1]])
                 self._emit_debug(
                     "engine.action",
@@ -1728,17 +1872,12 @@ class BattleRunner:
                         "taps": taps,
                     },
                 )
-                self.device.tap(mx, my)
-                self._sleep(0.35)
-                self.device.tap(sx, sy)
             else:
                 slot = act.slot or 0
                 flat_idx = slot * 3 + act.skill_index
                 sx, sy = self.device.mapper.get_point("servant_skills", flat_idx)
                 taps = [[sx, sy]]
-                target_pt = None
-                if act.needs_ally_target and act.ally_target is not None:
-                    target_pt = self.device.mapper.get_point("ally_targets", act.ally_target)
+                if target_pt is not None:
                     taps.append([target_pt[0], target_pt[1]])
                 self._emit_debug(
                     "engine.action",
@@ -1752,11 +1891,52 @@ class BattleRunner:
                         "taps": taps,
                     },
                 )
-                self.device.tap(sx, sy)
 
-            self._sleep(0.45 if target_pt is not None else 0.35)
+            closed_bar_sig = (
+                self._crop_master_skill_bar(pre_frame) if act.source == "master" else None
+            )
+
             if target_pt is not None:
+                # Targeted skills MUST confirm the target selector modal opened before tapping
+                # `ally_targets`; otherwise tapping on battle_main opens the servant's detail modal.
+                selector_opened = False
+                for attempt in range(2):
+                    if self._stop_event.is_set():
+                        return
+                    if attempt > 0:
+                        self._emit(
+                            "log",
+                            f"{step_prefix} 未检测到目标选择界面，正在重试触发技能...",
+                        )
+                        cur = self.device.capture()
+                        self._dismiss_stray_popup(cur, context="技能重试前")
+                        if act.source == "master" and not self._is_master_skill_bar_open(
+                            cur, closed_bar_sig
+                        ):
+                            self._open_master_skill_bar(closed_bar_sig, step_prefix=step_prefix)
+                    elif act.source == "master":
+                        self._open_master_skill_bar(closed_bar_sig, step_prefix=step_prefix)
+
+                    self.device.tap(sx, sy)
+                    if self._wait_for_target_selector(timeout=1.6):
+                        selector_opened = True
+                        break
+
+                if not selector_opened:
+                    self._emit(
+                        "log",
+                        f"{step_prefix} 重试后仍未进入目标选择界面，跳过目标点击以避免误触详情弹窗",
+                    )
+                    self._sleep(cfg.action_delay_sec)
+                    return
+
+                self._sleep(0.12)
                 self.device.tap(*target_pt)
+            else:
+                if act.source == "master":
+                    self._open_master_skill_bar(closed_bar_sig, step_prefix=step_prefix)
+                self.device.tap(sx, sy)
+                self._sleep(0.35)
 
             # Tap screen lightly to speed up skill animation, then wait for Attack button
             self._sleep(0.4)
@@ -1786,7 +1966,7 @@ class BattleRunner:
         card_plan = (
             turn_plan.cards
             if turn_plan is not None
-            else CardSelectionPlan(fallback_mode=plan.extra_turn_fallback)
+            else self._build_extra_turn_card_plan(plan, np_gauges)
         )
         pick_res = self.card_picker.evaluate_and_pick(card_plan, cards, np_gauges)
         self._emit_debug(
@@ -2056,7 +2236,8 @@ class BattleRunner:
         raise RuntimeError("设定种类的苹果已耗尽或未找到可用苹果")
 
     def _wait_for_stage(self, expected: BattleStage, *, timeout: float = 10.0) -> bool:
-        deadline = time.monotonic() + timeout
+        start_ts = time.monotonic()
+        deadline = start_ts + timeout
         while not self._stop_event.is_set() and time.monotonic() < deadline:
             frame = self.device.capture()
             if self.vision.is_stage(frame, expected):
@@ -2064,8 +2245,39 @@ class BattleRunner:
                 if expected == "battle_main" and self._dismiss_stray_popup(frame, context="战斗界面"):
                     continue
                 return True
+            # If a stray detail popup obscures the Attack button after normal skill animation window,
+            # dismiss it immediately instead of stalling the full 10s timeout.
+            if (
+                expected == "battle_main"
+                and (time.monotonic() - start_ts) >= 1.8
+                and self._dismiss_stray_popup(frame, context="等待返回战斗界面时")
+            ):
+                continue
             self._sleep(0.10)
         return False
+
+    @staticmethod
+    def _build_extra_turn_card_plan(
+        plan: BattlePlan,
+        np_gauges: list[int | None] | None,
+    ) -> CardSelectionPlan:
+        """Build a fallback-turn card plan that automatically casts any frontline NP >= 100%.
+
+        Uses `required=False` so an occluded/sealed NP never triggers a `card_miss` stop alert
+        (existing battle_cards retry/command fallback handles sealed NPs cleanly).
+        """
+        ready_np_slots: list[CardSlotRule] = []
+        if np_gauges:
+            for slot in range(min(3, len(np_gauges))):
+                gauge = np_gauges[slot]
+                if gauge is not None and gauge >= 100:
+                    ready_np_slots.append(
+                        CardSlotRule(kind="np", servant_slot=slot, required=False)
+                    )
+        return CardSelectionPlan(
+            slots=ready_np_slots[:3],
+            fallback_mode=plan.extra_turn_fallback,
+        )
 
     @staticmethod
     def _select_turn_plan(

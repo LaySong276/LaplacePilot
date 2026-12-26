@@ -1590,9 +1590,11 @@ export function DashboardPage({
           ? "检测到从者羁绊已满 · 已按设置自动停机"
           : alertModal.reason === "data_update"
             ? "检测到游戏数据更新 · 已安全暂停"
-            : alertModal.reason === "screen_stuck"
-              ? "画面长时间无变化 · 已安全暂停"
-              : "检测到校验/选卡异常 · 已安全暂停";
+            : alertModal.reason === "battle_defeat"
+              ? "检测到战斗失败（团灭续关弹窗） · 已安全暂停"
+              : alertModal.reason === "screen_stuck"
+                ? "画面长时间无变化 · 已安全暂停"
+                : "检测到校验/选卡异常 · 已安全暂停";
         return (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
             <div className="w-full max-w-md rounded-2xl border border-amber-500/50 bg-slate-900 p-5 shadow-2xl shadow-black/60">

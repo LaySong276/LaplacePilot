@@ -677,6 +677,100 @@ class BattleVision:
         abs_rect = _offset_rect(roi_rect, local_rect)
         return ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
 
+    def detect_battle_defeat_continue(self, frame: np.ndarray) -> bool:
+        """Detect the party-wipe 'Continue / 续关' dialog (撤退する / 令呪を使う / 聖晶石を使う).
+
+        Uses a fast (<0.5ms) geometric pre-filter (dark modal header + 3 white pill buttons)
+        before invoking offline RapidOCR on the buttons/title so normal combat frames pay
+        essentially zero overhead and false positives are eliminated.
+        """
+        rois_cfg = self.mapper.layout.get("rois", {})
+        needed = (
+            "defeat_modal_header",
+            "defeat_title",
+            "defeat_retreat_btn",
+            "defeat_cs_btn",
+            "defeat_sq_btn",
+        )
+        if not all(k in rois_cfg for k in needed):
+            return False
+
+        # 1) Fast geometric gate: dark modal header + 3 bright white pill buttons
+        header_roi = crop_roi(frame, self.mapper.get_roi("defeat_modal_header"))
+        if header_roi.size == 0:
+            return False
+        hdr_hsv = cv2.cvtColor(
+            cv2.resize(header_roi, (160, 40), interpolation=cv2.INTER_AREA),
+            cv2.COLOR_BGR2HSV,
+        )
+        dark_ratio = float((hdr_hsv[:, :, 2] < 65).mean())
+        if dark_ratio < 0.45:
+            return False
+
+        btn_crops: list[np.ndarray] = []
+        for roi_name in ("defeat_retreat_btn", "defeat_cs_btn", "defeat_sq_btn"):
+            b_roi = crop_roi(frame, self.mapper.get_roi(roi_name))
+            if b_roi.size == 0:
+                return False
+            # Focus on the inner horizontal band of the white pill button (skip dark outer border)
+            bh, bw = b_roi.shape[:2]
+            inner = b_roi[
+                max(0, int(bh * 0.25)) : max(1, int(bh * 0.75)),
+                max(0, int(bw * 0.12)) : max(1, int(bw * 0.88)),
+            ]
+            if inner.size == 0:
+                return False
+            b_hsv = cv2.cvtColor(
+                cv2.resize(inner, (80, 20), interpolation=cv2.INTER_AREA),
+                cv2.COLOR_BGR2HSV,
+            )
+            white_ratio = float(((b_hsv[:, :, 2] > 180) & (b_hsv[:, :, 1] < 55)).mean())
+            if white_ratio < 0.55:
+                return False
+            btn_crops.append(b_roi)
+
+        # 2) Offline RapidOCR confirmation (handles both JP & CN continue modals)
+        from backend.core.vision.ocr import LocalOcrEngine
+
+        if not LocalOcrEngine.is_available(self.server):
+            return False
+
+        def _ocr_crop(crop: np.ndarray, target_h: int = 80) -> str:
+            h, w = crop.shape[:2]
+            if h > target_h:
+                scale = target_h / float(h)
+                crop = cv2.resize(
+                    crop,
+                    (max(16, round(w * scale)), target_h),
+                    interpolation=cv2.INTER_AREA,
+                )
+            text, _ = LocalOcrEngine.read_line(crop, server=self.server)
+            return text.strip().lower()
+
+        retreat_txt = _ocr_crop(btn_crops[0])
+        if "撤退" not in retreat_txt:
+            return False
+
+        # Secondary confirmation against center/right buttons or title to rule out any other dialog
+        cs_txt = _ocr_crop(btn_crops[1])
+        if (
+            "令呪" in cs_txt
+            or "令咒" in cs_txt
+            or ("令" in cs_txt and ("使" in cs_txt or "用" in cs_txt))
+        ):
+            return True
+
+        sq_txt = _ocr_crop(btn_crops[2])
+        if "晶石" in sq_txt or "聖晶" in sq_txt or "圣晶" in sq_txt:
+            return True
+
+        title_roi = crop_roi(frame, self.mapper.get_roi("defeat_title"))
+        title_txt = _ocr_crop(title_roi, target_h=96)
+        return any(
+            kw in title_txt
+            for kw in ("コンティ", "continue", "继续", "續關", "续关")
+        )
+
     def verify_mystic_code(self, frame: np.ndarray, mc_id: int) -> tuple[bool, float]:
         """Verify bottom-left Mystic Code icon on the Team screen against Atlas `mc/{id}/item`."""
         if self.atlas_cache is None:
