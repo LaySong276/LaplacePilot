@@ -18,11 +18,26 @@ import type {
   UpdateStatusResponse,
 } from "../types/api";
 
+export class ApiNetworkError extends Error {
+  constructor(message = "本地服务连接中断，请重试或重启软件") {
+    super(message);
+    this.name = "ApiNetworkError";
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
-    ...init,
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+      ...init,
+    });
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw new ApiNetworkError();
+    }
+    throw err;
+  }
   if (!resp.ok) {
     let detail = `${resp.status} ${resp.statusText}`;
     try {

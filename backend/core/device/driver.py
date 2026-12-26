@@ -30,6 +30,7 @@ class DeviceStats:
     last_capture_ms: float = 0.0
     error: str | None = None
     model: str | None = None
+    degraded_reason: str | None = None
 
 
 class DeviceDriver(Protocol):
@@ -64,6 +65,7 @@ class AdbDeviceDriver:
         server: ServerRegion = "JP",
         adb_path: str | None = None,
         prefer_droidcast: bool = True,
+        droidcast_retry_cooldown_sec: float = 30.0,
     ) -> None:
         self.serial = serial
         self.server = server
@@ -72,12 +74,17 @@ class AdbDeviceDriver:
         self.mapper = CoordinateMapper(server=server)
         self._droidcast: DroidCastClient | None = None
         self._lock = threading.Lock()
+        self._frame_lock = threading.Lock()
         self._connected = False
         self._capture_backend = "none"
         self._last_capture_ms = 0.0
         self._last_error: str | None = None
         self._model: str | None = None
         self._last_frame: np.ndarray | None = None
+        self._droidcast_retry_cooldown_sec = max(1.0, float(droidcast_retry_cooldown_sec))
+        self._droidcast_next_retry_ts: float = 0.0
+        self._droidcast_recovery_attempts: int = 0
+        self._droidcast_degraded_reason: str | None = None
 
     def _detect_model(self) -> str | None:
         try:
@@ -105,6 +112,9 @@ class AdbDeviceDriver:
                     logger.warning("adb connect %s returned warning: %s", self.serial, exc)
 
             # Try high-speed DroidCast first
+            self._droidcast_degraded_reason = None
+            self._droidcast_recovery_attempts = 0
+            self._droidcast_next_retry_ts = 0.0
             if self.prefer_droidcast:
                 try:
                     dc = DroidCastClient(self.adb, self.serial)
@@ -115,6 +125,11 @@ class AdbDeviceDriver:
                     logger.warning("DroidCast unavailable, falling back to adb screencap: %s", exc)
                     self._droidcast = None
                     self._capture_backend = "adb_screencap"
+                    self._droidcast_degraded_reason = str(exc)
+                    self._droidcast_recovery_attempts = 1
+                    self._droidcast_next_retry_ts = (
+                        time.monotonic() + self._droidcast_retry_cooldown_sec
+                    )
             else:
                 self._capture_backend = "adb_screencap"
 
@@ -134,6 +149,38 @@ class AdbDeviceDriver:
             self._connected = False
             self._capture_backend = "none"
             self._model = None
+            self._droidcast_degraded_reason = None
+            self._droidcast_recovery_attempts = 0
+            self._droidcast_next_retry_ts = 0.0
+            with self._frame_lock:
+                self._last_frame = None
+
+    def _try_start_droidcast_unlocked(self) -> tuple[bool, str | None]:
+        """Attempt to (re-)start DroidCast while holding `self._lock`."""
+        if ":" in self.serial:
+            try:
+                self.adb.connect(self.serial)
+            except AdbError:
+                pass
+        dc = DroidCastClient(self.adb, self.serial)
+        try:
+            dc.start()
+        except (DroidCastError, AdbError) as exc:
+            return False, str(exc)
+        self._droidcast = dc
+        self._capture_backend = "droidcast"
+        self._droidcast_degraded_reason = None
+        self._droidcast_recovery_attempts = 0
+        self._droidcast_next_retry_ts = 0.0
+        return True, None
+
+    def _schedule_droidcast_retry(self, reason: str) -> float:
+        self._droidcast_recovery_attempts += 1
+        backoff_mult = 2 ** min(self._droidcast_recovery_attempts - 1, 2)
+        cooldown = min(120.0, self._droidcast_retry_cooldown_sec * backoff_mult)
+        self._droidcast_next_retry_ts = time.monotonic() + cooldown
+        self._droidcast_degraded_reason = reason
+        return cooldown
 
     def _capture_unlocked(self) -> np.ndarray:
         t0 = time.perf_counter()
@@ -143,9 +190,51 @@ class AdbDeviceDriver:
             try:
                 frame = self._droidcast.capture()
             except DroidCastError as exc:
-                logger.warning("DroidCast capture failed (%s), switching to adb screencap", exc)
+                logger.warning("DroidCast capture failed (%s), attempting auto-recovery...", exc)
                 self._droidcast.stop()
                 self._droidcast = None
+                if self.prefer_droidcast:
+                    ok, rec_err = self._try_start_droidcast_unlocked()
+                    if ok and self._droidcast is not None:
+                        try:
+                            frame = self._droidcast.capture()
+                            logger.info("DroidCast auto-recovered successfully")
+                        except DroidCastError as retry_exc:
+                            self._droidcast.stop()
+                            self._droidcast = None
+                            rec_err = str(retry_exc)
+                    if frame is None:
+                        cooldown = self._schedule_droidcast_retry(rec_err or str(exc))
+                        logger.warning(
+                            "DroidCast auto-recovery failed (%s), falling back to adb screencap "
+                            "(next retry in %.0fs)",
+                            rec_err or exc,
+                            cooldown,
+                        )
+                        self._capture_backend = "adb_screencap"
+                else:
+                    self._capture_backend = "adb_screencap"
+        elif (
+            self.prefer_droidcast
+            and self._capture_backend == "adb_screencap"
+            and time.monotonic() >= self._droidcast_next_retry_ts
+        ):
+            ok, rec_err = self._try_start_droidcast_unlocked()
+            if ok and self._droidcast is not None:
+                try:
+                    frame = self._droidcast.capture()
+                    logger.info("DroidCast recovered after cooldown; switched back from adb screencap")
+                except DroidCastError as retry_exc:
+                    self._droidcast.stop()
+                    self._droidcast = None
+                    rec_err = str(retry_exc)
+            if frame is None:
+                cooldown = self._schedule_droidcast_retry(rec_err or "DroidCast reconnect failed")
+                logger.debug(
+                    "Periodic DroidCast recovery retry failed (%s), next retry in %.0fs",
+                    rec_err,
+                    cooldown,
+                )
                 self._capture_backend = "adb_screencap"
 
         if frame is None:
@@ -166,7 +255,8 @@ class AdbDeviceDriver:
             self.mapper.update_screen_size(w, h)
 
         self._last_capture_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        self._last_frame = frame
+        with self._frame_lock:
+            self._last_frame = frame
         return frame
 
     def capture(self) -> np.ndarray:
@@ -174,7 +264,7 @@ class AdbDeviceDriver:
             return self._capture_unlocked()
 
     def last_frame(self) -> np.ndarray | None:
-        with self._lock:
+        with self._frame_lock:
             return None if self._last_frame is None else self._last_frame.copy()
 
     def tap(self, x: int, y: int) -> None:
@@ -216,4 +306,5 @@ class AdbDeviceDriver:
             last_capture_ms=self._last_capture_ms,
             error=self._last_error,
             model=self._model,
+            degraded_reason=self._droidcast_degraded_reason,
         )

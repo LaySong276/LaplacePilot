@@ -363,4 +363,193 @@ def test_detect_np_gauges_handles_100_percent_and_missing_hundreds_digit() -> No
     assert nps == [100, None, 0]
 
 
+def test_detect_friend_request_jp_and_cn_all_modes() -> None:
+    import cv2
+
+    for srv in ("JP", "CN"):
+        mapper = CoordinateMapper(srv, screen_size=(1920, 1080))  # type: ignore[arg-type]
+        vision = BattleVision(mapper)
+        ui_dir = PROJECT_ROOT / "backend" / "assets" / "ui" / srv.lower()
+        reject_tpl = load_image(ui_dir / "friend_apply.png")
+        send_tpl = load_image(ui_dir / "friend_apply_1.png")
+        assert reject_tpl is not None and send_tpl is not None
+
+        rh, rw = reject_tpl.shape[:2]
+        sh, sw = send_tpl.shape[:2]
+
+        # 1. Both buttons visible (standard 2-button Friend Request screen)
+        frame_both = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame_both[896 : 896 + rh, 408 : 408 + rw] = reject_tpl
+        frame_both[890 : 890 + sh, 1250 : 1250 + sw] = send_tpl
+
+        stage, boxes = vision.detect_stage(frame_both)
+        assert stage == "settlement"
+        assert any(b.label == "Friend Request" for b in boxes)
+
+        hit = vision.detect_friend_request(frame_both)
+        assert hit is not None
+        score, _, (tx, ty) = hit
+        assert score >= 0.95
+        # Must tap exact center of bottom-left '終了する / 结束', never the right '申请好友' button!
+        assert abs(tx - (408 + rw // 2)) <= 2
+        assert abs(ty - (896 + rh // 2)) <= 2
+
+        # 2. Only reject button visible (e.g. opponent's friend list is full)
+        frame_reject_only = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame_reject_only[896 : 896 + rh, 300 : 300 + rw] = reject_tpl  # 3-button left-shifted pos
+        hit_r = vision.detect_friend_request(frame_reject_only)
+        assert hit_r is not None
+        _, _, (rx, ry) = hit_r
+        assert abs(rx - (300 + rw // 2)) <= 2
+        assert abs(ry - (896 + rh // 2)) <= 2
+
+        # 3. Only send button visible (e.g. alternative left-button text) -> taps safe left fallback
+        frame_send_only = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame_send_only[890 : 890 + sh, 1250 : 1250 + sw] = send_tpl
+        hit_s = vision.detect_friend_request(frame_send_only)
+        assert hit_s is not None
+        _, _, (sx, sy) = hit_s
+        assert sx == 450
+        assert abs(sy - (890 + sh // 2)) <= 2
+
+        # 4. Downscaled 1280x720 screen still detects and maps coordinates accurately
+        frame_720 = cv2.resize(frame_both, (1280, 720), interpolation=cv2.INTER_AREA)
+        analysis_720 = vision.analyze_frame(frame_720)
+        assert analysis_720.stage == "settlement"
+        hit_720 = vision.detect_friend_request(frame_720)
+        assert hit_720 is not None
+        _, _, (tx720, ty720) = hit_720
+        assert abs(tx720 - round((408 + rw / 2) * (720 / 1080))) <= 4
+        assert abs(ty720 - round((896 + rh / 2) * (720 / 1080))) <= 4
+
+
+def test_high_dpi_4k_downsampling_preserves_accuracy_and_coords() -> None:
+    import cv2
+
+    from backend.core.vision.matcher import match_template, match_template_all
+
+    ui_jp = PROJECT_ROOT / "backend" / "assets" / "ui" / "jp"
+    atk_tpl = load_image(ui_jp / "attack.png")
+    assert atk_tpl is not None
+    th, tw = atk_tpl.shape[:2]
+
+    # Build a 4K-scaled ROI (scale=2.0) with two copies of 2x-upscaled template
+    roi_4k = np.zeros((600, 1200, 3), dtype=np.uint8)
+    tpl_2x = cv2.resize(atk_tpl, (tw * 2, th * 2), interpolation=cv2.INTER_LINEAR)
+    roi_4k[100 : 100 + th * 2, 140 : 140 + tw * 2] = tpl_2x
+    roi_4k[120 : 120 + th * 2, 680 : 680 + tw * 2] = tpl_2x
+
+    hit = match_template(roi_4k, atk_tpl, threshold=0.90, scale=2.0)
+    assert hit is not None
+    score, rect = hit
+    assert score >= 0.95
+    # Coordinates must map back into 4K ROI space accurately
+    assert abs(rect[0] - 140) <= 3 or abs(rect[0] - 680) <= 3
+    assert abs((rect[2] - rect[0]) - tw * 2) <= 3
+    assert abs((rect[3] - rect[1]) - th * 2) <= 3
+
+    hits = match_template_all(roi_4k, atk_tpl, threshold=0.90, scale=2.0, max_hits=4)
+    assert len(hits) == 2
+    xs = sorted(h[1][0] for h in hits)
+    assert abs(xs[0] - 140) <= 3
+    assert abs(xs[1] - 680) <= 3
+
+
+def test_droidcast_auto_recovery_and_lock_free_last_frame() -> None:
+    from unittest.mock import patch
+
+    import cv2
+
+    from backend.core.device.driver import AdbDeviceDriver
+    from backend.core.device.droidcast import DroidCastError
+
+    frame_ok = np.full((1080, 1920, 3), 80, dtype=np.uint8)
+    ok_png, png_buf = cv2.imencode(".png", frame_ok)
+    assert ok_png
+    png_bytes = png_buf.tobytes()
+
+    class _FakeAdb:
+        def __init__(self, *args, **kwargs) -> None:
+            self.screencap_calls = 0
+
+        def connect(self, addr: str) -> str:
+            return "connected"
+
+        def list_devices(self):
+            return []
+
+        def shell(self, serial: str, cmd: str, *, timeout: float = 15.0) -> str:
+            return "FakeModel"
+
+        def exec_out_screencap(self, serial: str, *, timeout: float = 10.0) -> bytes:
+            self.screencap_calls += 1
+            return png_bytes
+
+    dc_state = {"fail_start": False, "fail_capture": False, "starts": 0}
+
+    class _FakeDroidCast:
+        def __init__(self, adb, serial: str) -> None:
+            self.stopped = False
+
+        def start(self) -> None:
+            dc_state["starts"] += 1
+            if dc_state["fail_start"]:
+                raise DroidCastError("connection refused")
+
+        def capture(self) -> np.ndarray:
+            if dc_state["fail_capture"]:
+                raise DroidCastError("WinError 10061")
+            return frame_ok.copy()
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    with (
+        patch("backend.core.device.driver.AdbClient", _FakeAdb),
+        patch("backend.core.device.driver.DroidCastClient", _FakeDroidCast),
+    ):
+        drv = AdbDeviceDriver("127.0.0.1:5555", droidcast_retry_cooldown_sec=1.0)
+        st = drv.connect()
+        assert st.capture_backend == "droidcast"
+        assert st.degraded_reason is None
+
+        # 1. Immediate auto-recovery succeeds when DroidCast restarts cleanly
+        dc_state["fail_capture"] = True
+
+        def _recover_on_start(self) -> None:
+            dc_state["starts"] += 1
+            dc_state["fail_capture"] = False
+
+        with patch.object(_FakeDroidCast, "start", _recover_on_start):
+            _ = drv.capture()
+        assert drv.stats().capture_backend == "droidcast"
+        assert drv.adb.screencap_calls == 0  # type: ignore[attr-defined]
+
+        # 2. When immediate recovery fails, fall back to adb_screencap and record degraded_reason
+        dc_state["fail_capture"] = True
+        dc_state["fail_start"] = True
+        _ = drv.capture()
+        degraded = drv.stats()
+        assert degraded.capture_backend == "adb_screencap"
+        assert degraded.degraded_reason is not None
+        assert drv.adb.screencap_calls == 1  # type: ignore[attr-defined]
+
+        # 3. last_frame() must NOT block while self._lock is held by an in-flight ADB call
+        with drv._lock:
+            cached = drv.last_frame()
+        assert cached is not None
+        assert cached.shape == (1080, 1920, 3)
+
+        # 4. Once cooldown elapses and DroidCast becomes healthy again, driver auto-recovers
+        dc_state["fail_start"] = False
+        dc_state["fail_capture"] = False
+        drv._droidcast_next_retry_ts = 0.0
+        _ = drv.capture()
+        recovered = drv.stats()
+        assert recovered.capture_backend == "droidcast"
+        assert recovered.degraded_reason is None
+
+
+
+
 

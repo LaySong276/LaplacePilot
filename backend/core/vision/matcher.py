@@ -71,6 +71,48 @@ def _resize_template(img: np.ndarray, scale: float) -> np.ndarray:
     return cv2.resize(img, (nw, nh), interpolation=interp)
 
 
+def _prepare_match_inputs(
+    roi: np.ndarray,
+    template: np.ndarray,
+    mask: np.ndarray | None,
+    scale: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, float, float]:
+    """Normalize high-DPI ROIs (`scale > 1.05`) down to native template scale instead of
+    upscaling templates to 2K/4K, cutting template-matching compute by 4x-16x with identical geometry.
+    """
+    orig_rh, orig_rw = roi.shape[:2]
+    if scale > 1.05 and orig_rw > 2 and orig_rh > 2:
+        nw = max(2, round(orig_rw / scale))
+        nh = max(2, round(orig_rh / scale))
+        th, tw = template.shape[:2]
+        if th <= nh and tw <= nw:
+            work_roi = cv2.resize(roi, (nw, nh), interpolation=cv2.INTER_AREA)
+            return work_roi, template, mask, orig_rw / nw, orig_rh / nh
+
+    tpl = _resize_template(template, scale)
+    msk = _resize_template(mask, scale) if mask is not None else None
+    return roi, tpl, msk, 1.0, 1.0
+
+
+def _scale_rect_back(
+    x: int,
+    y: int,
+    tw: int,
+    th: int,
+    sx: float,
+    sy: float,
+    orig_rw: int,
+    orig_rh: int,
+) -> Rect:
+    if sx == 1.0 and sy == 1.0:
+        return (x, y, x + tw, y + th)
+    x1 = max(0, min(orig_rw - 1, round(x * sx)))
+    y1 = max(0, min(orig_rh - 1, round(y * sy)))
+    x2 = max(x1 + 1, min(orig_rw, round((x + tw) * sx)))
+    y2 = max(y1 + 1, min(orig_rh, round((y + th) * sy)))
+    return (x1, y1, x2, y2)
+
+
 def match_template(
     roi: np.ndarray,
     template: np.ndarray,
@@ -81,10 +123,10 @@ def match_template(
     gray: bool = False,
 ) -> tuple[float, Rect] | None:
     """Single best template match inside `roi`. Returns `(score, local_rect)` or `None`."""
-    tpl = _resize_template(template, scale)
-    msk = _resize_template(mask, scale) if mask is not None else None
+    orig_rh, orig_rw = roi.shape[:2]
+    work_roi, tpl, msk, sx, sy = _prepare_match_inputs(roi, template, mask, scale)
 
-    src = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if (gray and roi.ndim == 3) else roi
+    src = cv2.cvtColor(work_roi, cv2.COLOR_BGR2GRAY) if (gray and work_roi.ndim == 3) else work_roi
     if gray and tpl.ndim == 3:
         tpl = cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY)
 
@@ -107,7 +149,7 @@ def match_template(
     if not np.isfinite(max_val) or max_val < threshold:
         return None
     x, y = max_loc
-    return float(max_val), (x, y, x + tw, y + th)
+    return float(max_val), _scale_rect_back(x, y, tw, th, sx, sy, orig_rw, orig_rh)
 
 
 def match_template_all(
@@ -120,9 +162,9 @@ def match_template_all(
     max_hits: int = 8,
 ) -> list[tuple[float, Rect]]:
     """Find multiple non-overlapping template matches inside `roi`."""
-    tpl = _resize_template(template, scale)
-    msk = _resize_template(mask, scale) if mask is not None else None
-    rh, rw = roi.shape[:2]
+    orig_rh, orig_rw = roi.shape[:2]
+    work_roi, tpl, msk, sx, sy = _prepare_match_inputs(roi, template, mask, scale)
+    rh, rw = work_roi.shape[:2]
     th, tw = tpl.shape[:2]
     if th > rh or tw > rw:
         return []
@@ -131,9 +173,9 @@ def match_template_all(
         if msk.ndim == 3:
             msk = cv2.cvtColor(msk, cv2.COLOR_BGR2GRAY)
         _, msk = cv2.threshold(msk, 127, 255, cv2.THRESH_BINARY)
-        res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED, mask=msk)
+        res = cv2.matchTemplate(work_roi, tpl, cv2.TM_CCOEFF_NORMED, mask=msk)
     else:
-        res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+        res = cv2.matchTemplate(work_roi, tpl, cv2.TM_CCOEFF_NORMED)
 
     hits: list[tuple[float, Rect]] = []
     work = np.where(np.isfinite(res), res, -1.0) if not np.all(np.isfinite(res)) else res.copy()
@@ -142,7 +184,7 @@ def match_template_all(
         if not np.isfinite(max_val) or max_val < threshold:
             break
         x, y = max_loc
-        hits.append((float(max_val), (x, y, x + tw, y + th)))
+        hits.append((float(max_val), _scale_rect_back(x, y, tw, th, sx, sy, orig_rw, orig_rh)))
         # Suppress neighborhood to avoid duplicate hits on same object
         x1 = max(0, x - tw // 2)
         y1 = max(0, y - th // 2)

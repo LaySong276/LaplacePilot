@@ -17,6 +17,7 @@ points:
   list_update_confirm: { pos: [1255, 845], anchor: center }
   start_quest_btn:     { pos: [1760, 1005], anchor: start }
   next_btn:            { pos: [1670, 1005], anchor: start }
+  friend_apply_reject_btn: { pos: [450, 920], anchor: center }
   skip_tap:            { pos: [1160, 340], anchor: center }
   settle_skip_tap:     { pos: [1160, 340], anchor: center }
   reconnect_btn:       { pos: [1260, 845], anchor: center }
@@ -115,6 +116,8 @@ rois:
   battle_finish_1:  { rect: [85, 210, 260, 365], anchor: center }
   next_btn:         { rect: [1480, 890, 1840, 1040], anchor: start }
   run_again_btn:    { rect: [980, 760, 1580, 955], anchor: center }
+  friend_apply_reject: { rect: [120, 760, 880, 1020], anchor: center }
+  friend_apply_send:   { rect: [960, 760, 1820, 1020], anchor: center }
   apple_dialog:     { rect: [880, 855, 1040, 985], anchor: center }
   wave_current:     { rect: [1310, 15, 1365, 65], anchor: phase }
   wave_total:       { rect: [1360, 15, 1415, 65], anchor: phase }

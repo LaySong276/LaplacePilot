@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import ClassVar, Self
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -110,6 +111,35 @@ async def test_check_update_unconfigured_repo_and_api_endpoint(tmp_path: Path) -
     assert status_body["check"]["has_update"] is True
     assert status_body["check"]["latest_version"] == "0.2.0"
     assert status_body["progress"]["state"] == "idle"
+
+
+def test_updater_check_endpoint_formats_network_errors(tmp_path: Path) -> None:
+    app = create_app(AppSettings(data_dir=tmp_path / "data", github_repo="demo/LaplacePilot"))
+    client = TestClient(app)
+
+    with patch(
+        "backend.api.app.check_github_update",
+        new=AsyncMock(side_effect=httpx.ConnectTimeout("")),
+    ):
+        resp = client.get("/api/updater/check")
+        assert resp.status_code == 502
+        assert "超时" in resp.json()["detail"]
+
+    with patch(
+        "backend.api.app.check_github_update",
+        new=AsyncMock(side_effect=httpx.ProxyError("proxy refused")),
+    ):
+        resp = client.get("/api/updater/check")
+        assert resp.status_code == 502
+        assert "代理" in resp.json()["detail"]
+
+    with patch(
+        "backend.api.app.check_github_update",
+        new=AsyncMock(side_effect=httpx.ConnectError("dns fail")),
+    ):
+        resp = client.get("/api/updater/check")
+        assert resp.status_code == 502
+        assert "无法连接 GitHub" in resp.json()["detail"]
 
 
 def _make_valid_release_zip_bytes() -> bytes:

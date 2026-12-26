@@ -160,3 +160,67 @@ def test_debug_log_export_endpoints(tmp_path: Path) -> None:
     assert "attachment;" in dl_resp.headers.get("content-disposition", "")
     assert "grand_ce_mismatch" in dl_resp.text
 
+
+def test_live_preview_reuses_last_frame_while_runner_is_active(tmp_path: Path) -> None:
+    import numpy as np
+
+    from backend.core.device.driver import DeviceStats
+    from backend.core.device.mapper import CoordinateMapper
+    from backend.core.vision.matcher import DetectionBox
+
+    app = create_app(AppSettings(data_dir=tmp_path))
+
+    class _SpyDevice:
+        def __init__(self) -> None:
+            self.mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+            self.capture_calls = 0
+            self.last_frame_calls = 0
+            self._frame = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+
+        def stats(self) -> DeviceStats:
+            return DeviceStats(
+                connected=True,
+                serial="fake:5555",
+                server="JP",
+                capture_backend="adb_screencap",
+                width=1920,
+                height=1080,
+                last_capture_ms=1800.0,
+            )
+
+        def capture(self) -> np.ndarray:
+            self.capture_calls += 1
+            return self._frame.copy()
+
+        def last_frame(self) -> np.ndarray:
+            self.last_frame_calls += 1
+            return self._frame.copy()
+
+    class _ActiveRunner:
+        def __init__(self, running: bool) -> None:
+            self._running = running
+
+        def is_running(self) -> bool:
+            return self._running
+
+        def last_preview_boxes(self) -> list[DetectionBox]:
+            return [DetectionBox(label="Attack", rect=(100, 100, 200, 180), score=0.98)]
+
+    dev = _SpyDevice()
+    app.state.ctx.device = dev
+    app.state.ctx.runner = _ActiveRunner(running=True)
+
+    client = TestClient(app)
+    resp = client.get("/api/devices/screenshot?overlay=true")
+    assert resp.status_code == 200
+    assert resp.content[:2] == b"\xff\xd8"
+    assert dev.last_frame_calls == 1
+    assert dev.capture_calls == 0  # Zero device-lock / ADB capture contention while running!
+
+    # When idle, manual screenshot still performs a fresh capture
+    app.state.ctx.runner = _ActiveRunner(running=False)
+    resp2 = client.get("/api/devices/screenshot?overlay=false")
+    assert resp2.status_code == 200
+    assert dev.capture_calls == 1
+
+

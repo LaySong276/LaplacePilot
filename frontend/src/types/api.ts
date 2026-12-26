@@ -248,6 +248,7 @@ export interface DeviceStatus {
   error: string | null;
   adb_path?: string | null;
   adb_error?: string | null;
+  degraded_reason?: string | null;
 }
 
 export interface CommandCardDetection {
@@ -298,6 +299,10 @@ export interface EngineStatus {
   last_error: string | null;
   alert_title?: string | null;
   alert_detail?: string | null;
+  notice_id?: number;
+  notice_reason?: string | null;
+  notice_title?: string | null;
+  notice_detail?: string | null;
 }
 
 export interface UpdateCheckResult {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -102,6 +103,36 @@ TEMPLATE_NATIVE_RES: dict[str, tuple[int, int]] = {
 }
 
 
+@lru_cache(maxsize=64)
+def _load_mystic_code_template(path_str: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """Decode and pre-composite an Atlas Mystic Code RGBA icon once for fast matching."""
+    p = Path(path_str)
+    if not p.is_file():
+        return None
+    raw_bytes = np.fromfile(str(p), dtype=np.uint8)
+    if raw_bytes.size == 0:
+        return None
+    rgba = cv2.imdecode(raw_bytes, cv2.IMREAD_UNCHANGED)
+    if rgba is None or rgba.ndim != 3:
+        return None
+    if rgba.shape[2] == 4:
+        alpha = rgba[:, :, 3].astype(np.float32) / 255.0
+        bgr = rgba[:, :, :3].astype(np.float32)
+        comp = (bgr * alpha[:, :, None] + 245.0 * (1.0 - alpha[:, :, None])).astype(np.uint8)
+        ys, xs = np.where(rgba[:, :, 3] > 20)
+        if ys.size == 0:
+            return None
+        y1, y2 = max(0, int(ys.min()) - 2), min(rgba.shape[0], int(ys.max()) + 3)
+        x1, x2 = max(0, int(xs.min()) - 2), min(rgba.shape[1], int(xs.max()) + 3)
+        comp = comp[y1:y2, x1:x2]
+        amask = (rgba[y1:y2, x1:x2, 3] > 180).astype(np.uint8) * 255
+        inner_mask = cv2.erode(amask, np.ones((7, 7), np.uint8), iterations=1)
+    else:
+        comp = rgba
+        inner_mask = np.full(comp.shape[:2], 255, dtype=np.uint8)
+    return comp, inner_mask
+
+
 def _offset_rect(roi_rect: Rect, local_rect: Rect) -> Rect:
     return (
         roi_rect[0] + local_rect[0],
@@ -174,7 +205,43 @@ class BattleVision:
     # 1. Stage Detection
     # ------------------------------------------------------------------
 
-    def detect_stage(self, frame: np.ndarray) -> tuple[BattleStage, list[DetectionBox]]:
+    def is_stage(self, frame: np.ndarray, expected: BattleStage) -> bool:
+        """Fast single-target stage probe (~1-2ms) used by short transition waits."""
+        if expected == "battle_main":
+            return self._match_in_roi(frame, "attack_btn", "attack.png", threshold=0.76) is not None
+        if expected == "battle_cards":
+            return self._match_in_roi(frame, "back_btn", "back.png", threshold=0.76) is not None
+        if expected == "loading":
+            return self._match_in_roi(frame, "tips_loading", "tips.png", threshold=0.75) is not None
+        if expected == "team":
+            return any(
+                self._match_in_roi(frame, "start_task_btn", tpl, threshold=0.76) is not None
+                for tpl in ("start_task.png", "start_battle.png", "teamDecide.png")
+            )
+        if expected == "assist":
+            return (
+                self._match_in_roi(frame, "list_update_btn", "listupdatebtn.png", threshold=0.70)
+                is not None
+                or self._match_in_roi(
+                    frame, "assist_skill_toggle", "assist_skill_toggle.png", threshold=0.80
+                )
+                is not None
+            )
+        if expected == "connecting":
+            return (
+                self.detect_reconnect_button(frame) is not None
+                or self._match_in_roi(frame, "connecting", "connecting.png", threshold=0.76)
+                is not None
+            )
+        stage, _ = self.detect_stage(frame)
+        return stage == expected
+
+    def detect_stage(
+        self,
+        frame: np.ndarray,
+        *,
+        include_post_battle: bool = True,
+    ) -> tuple[BattleStage, list[DetectionBox]]:
         boxes: list[DetectionBox] = []
         # 1) Highest priority: modal "Data Update" popup can appear over Assist/Team/Battle screens
         upd_hit = self._match_in_roi(
@@ -239,6 +306,9 @@ class BattleVision:
                 )
                 return stage, boxes
 
+        if not include_post_battle:
+            return "unknown", boxes
+
         # Multi-scale check for "Run Again" (連続出撃) button (handles 1080p/1440p template variance)
         again_hit = self.detect_run_again(frame)
         if again_hit is not None:
@@ -246,6 +316,21 @@ class BattleVision:
             boxes.append(
                 DetectionBox(
                     label="Run Again",
+                    rect=rect,
+                    score=score,
+                    category="stage",
+                    color_bgr=COLOR_STAGE,
+                )
+            )
+            return "settlement", boxes
+
+        # Post-battle "Friend Request" (非好友助战申请好友) screen -> handled in settlement stage
+        friend_req = self.detect_friend_request(frame)
+        if friend_req is not None:
+            score, rect, _ = friend_req
+            boxes.append(
+                DetectionBox(
+                    label="Friend Request",
                     rect=rect,
                     score=score,
                     category="stage",
@@ -382,6 +467,69 @@ class BattleVision:
             if hit is not None and (best is None or hit[0] > best[0]):
                 best = (hit[0], _offset_rect(roi_rect, hit[1]))
         return best
+
+    def detect_friend_request(
+        self, frame: np.ndarray
+    ) -> tuple[float, Rect, tuple[int, int]] | None:
+        """Detect the post-battle Friend Request screen (non-friend support) and return reject tap.
+
+        Uses BBchannel's paired templates for both JP and CN servers:
+        - `friend_apply.png` ('終了する' / '结束') inside `friend_apply_reject` (bottom-left)
+        - `friend_apply_1.png` ('[handshake] フレンド申請する' / '[handshake] 申请好友') inside
+          `friend_apply_send` (bottom-right)
+
+        Always returns a tap coordinate on the bottom-left reject button, never the apply button.
+        """
+        rois = self.mapper.layout.get("rois", {})
+        if "friend_apply_reject" not in rois or "friend_apply_send" not in rois:
+            return None
+
+        base_scale = self.mapper.metrics.scale
+
+        def _match_multi_scale(
+            roi_name: str, tpl_name: str, threshold: float
+        ) -> tuple[float, Rect] | None:
+            tpl = self._ui_tpl(tpl_name)
+            if tpl is None:
+                return None
+            roi_rect = self.mapper.get_roi(roi_name)
+            roi = crop_roi(frame, roi_rect)
+            best: tuple[float, Rect] | None = None
+            for mul in (1.0, 0.92, 1.08):
+                hit = match_template(roi, tpl, threshold=threshold, scale=base_scale * mul)
+                if hit is not None and (best is None or hit[0] > best[0]):
+                    best = (hit[0], _offset_rect(roi_rect, hit[1]))
+                    if mul == 1.0 and hit[0] >= 0.85:
+                        break
+            return best
+
+        reject_hit = _match_multi_scale("friend_apply_reject", "friend_apply.png", threshold=0.74)
+        send_hit = _match_multi_scale("friend_apply_send", "friend_apply_1.png", threshold=0.72)
+
+        # Case 1: Both bottom-left '終了する/结束' and bottom-right 'フレンド申請する/申请好友' matched
+        if reject_hit is not None and send_hit is not None:
+            r_score, r_rect = reject_hit
+            s_score, _ = send_hit
+            tap = ((r_rect[0] + r_rect[2]) // 2, (r_rect[1] + r_rect[3]) // 2)
+            return max(r_score, s_score), r_rect, tap
+
+        # Case 2: Only bottom-left '終了する/结束' matched with high confidence (e.g. opponent list full)
+        if reject_hit is not None and reject_hit[0] >= 0.80:
+            r_score, r_rect = reject_hit
+            tap = ((r_rect[0] + r_rect[2]) // 2, (r_rect[1] + r_rect[3]) // 2)
+            return r_score, r_rect, tap
+
+        # Case 3: Only bottom-right '[handshake] フレンド申請する/申请好友' matched -> click left reject slot
+        if send_hit is not None and send_hit[0] >= 0.78:
+            s_score, s_rect = send_hit
+            if "friend_apply_reject_btn" in self.mapper.layout.get("points", {}):
+                fallback_x, _ = self.mapper.get_point("friend_apply_reject_btn")
+            else:
+                fallback_x, _ = self.mapper.map_point((450, 920), "center")
+            send_cy = (s_rect[1] + s_rect[3]) // 2
+            return s_score, s_rect, (fallback_x, send_cy)
+
+        return None
 
     def detect_team_modal_close(self, frame: np.ndarray) -> tuple[int, int] | None:
         """Detect a centered modal '閉じる / 关闭' dialog (e.g. Grand Duel 編成制限) on Team screen."""
@@ -553,34 +701,13 @@ class BattleVision:
             roi = roi_raw
 
         best_combined = 0.0
-        best_passed = False
         for path in item_paths.values():
-            if not path.is_file():
+            cached = _load_mystic_code_template(str(path))
+            if cached is None:
                 continue
-            raw_bytes = np.fromfile(str(path), dtype=np.uint8)
-            if raw_bytes.size == 0:
-                continue
-            rgba = cv2.imdecode(raw_bytes, cv2.IMREAD_UNCHANGED)
-            if rgba is None or rgba.ndim != 3:
-                continue
+            comp, inner_mask = cached
 
-            if rgba.shape[2] == 4:
-                alpha = rgba[:, :, 3].astype(np.float32) / 255.0
-                bgr = rgba[:, :, :3].astype(np.float32)
-                comp = (bgr * alpha[:, :, None] + 245.0 * (1.0 - alpha[:, :, None])).astype(np.uint8)
-                ys, xs = np.where(rgba[:, :, 3] > 20)
-                if ys.size == 0:
-                    continue
-                y1, y2 = max(0, int(ys.min()) - 2), min(rgba.shape[0], int(ys.max()) + 3)
-                x1, x2 = max(0, int(xs.min()) - 2), min(rgba.shape[1], int(xs.max()) + 3)
-                comp = comp[y1:y2, x1:x2]
-                amask = (rgba[y1:y2, x1:x2, 3] > 180).astype(np.uint8) * 255
-                inner_mask = cv2.erode(amask, np.ones((7, 7), np.uint8), iterations=1)
-            else:
-                comp = rgba
-                inner_mask = np.full(comp.shape[:2], 255, dtype=np.uint8)
-
-            for sc in (0.52, 0.56, 0.60, 0.64, 0.68):
+            for sc in (0.60, 0.56, 0.64, 0.52, 0.68):
                 tw, th = max(8, round(comp.shape[1] * sc)), max(8, round(comp.shape[0] * sc))
                 if th > roi.shape[0] or tw > roi.shape[1]:
                     continue
@@ -603,9 +730,9 @@ class BattleVision:
                 combined = 0.55 * float(comp_s) + 0.45 * color_sim
                 best_combined = max(best_combined, combined)
                 if float(comp_s) >= 0.76 and color_sim >= 0.68 and combined >= 0.74:
-                    best_passed = True
+                    return True, round(best_combined, 3)
 
-        return best_passed, round(best_combined, 3)
+        return False, round(best_combined, 3)
 
     def is_team_slot_loaded(self, frame: np.ndarray, slot: int) -> bool:
         """Return True if Team Formation slot `0..5` shows a loaded servant portrait (not empty/loading)."""
@@ -682,10 +809,14 @@ class BattleVision:
                 continue
             h, w = tpl.shape[:2]
             crop = tpl[int(h * 0.18) : int(h * 0.65), int(w * 0.10) : int(w * 0.90)]
-            for sc in (1.85, 2.0, 2.15):
+            for sc in (2.0, 1.85, 2.15):
                 hit = match_template(roi, crop, threshold=0.25, scale=sc)
                 if hit is not None:
                     best_score = max(best_score, float(hit[0]))
+                    if best_score >= 0.72:
+                        return True, round(best_score, 3)
+            if best_score >= 0.62:
+                return True, round(best_score, 3)
 
         if best_score < 0.62:
             for p in face_paths.values():
@@ -694,10 +825,14 @@ class BattleVision:
                     continue
                 h, w = tpl.shape[:2]
                 crop = tpl[int(h * 0.20) : int(h * 0.80), int(w * 0.18) : int(w * 0.82)]
-                for sc in (2.1, 2.3, 2.5):
+                for sc in (2.3, 2.1, 2.5):
                     hit = match_template(roi, crop, threshold=0.25, scale=sc)
                     if hit is not None:
                         best_score = max(best_score, float(hit[0]))
+                        if best_score >= 0.72:
+                            return True, round(best_score, 3)
+                if best_score >= 0.62:
+                    return True, round(best_score, 3)
 
         return best_score >= 0.62, round(best_score, 3)
 
@@ -737,10 +872,14 @@ class BattleVision:
             h, w = tpl.shape[:2]
             # Crop unobstructed central CE art (avoids Lv badge & bottom-right MLB star)
             crop = tpl[int(h * 0.12) : int(h * 0.82), int(w * 0.10) : int(w * 0.78)]
-            for sc in (1.35, 1.50, 1.65, 1.80, 1.95):
+            for sc in (1.65, 1.50, 1.80, 1.35, 1.95):
                 hit = match_template(roi, crop, threshold=0.25, scale=sc)
                 if hit is not None:
                     best_score = max(best_score, float(hit[0]))
+                    if best_score >= 0.72:
+                        return True, round(best_score, 3)
+            if best_score >= 0.62:
+                return True, round(best_score, 3)
 
         return best_score >= 0.62, round(best_score, 3)
 
@@ -1304,18 +1443,20 @@ class BattleVision:
         *,
         frontline_svt_ids: list[int | None] | None = None,
         support_slot: int | None = None,
+        include_skills: bool = True,
+        include_cards: bool = True,
+        include_post_battle: bool = True,
     ) -> FrameAnalysis:
         h, w = frame.shape[:2]
         if (w, h) != (self.mapper.metrics.width, self.mapper.metrics.height):
             self.mapper.update_screen_size(w, h)
 
-        stage, boxes = self.detect_stage(frame)
+        stage, boxes = self.detect_stage(frame, include_post_battle=include_post_battle)
         analysis = FrameAnalysis(stage=stage, boxes=boxes)
 
         if stage == "battle_main":
             wave, total, wave_boxes = self.detect_wave(frame)
             nps, np_boxes = self.detect_np_gauges(frame)
-            skills, skill_boxes = self.detect_skills_available(frame)
             sup_slot = (
                 support_slot
                 if support_slot is not None
@@ -1324,11 +1465,13 @@ class BattleVision:
             analysis.wave = wave
             analysis.total_waves = total
             analysis.np_gauges = nps
-            analysis.skills_available = skills
             analysis.support_slot = sup_slot
             analysis.boxes.extend(wave_boxes)
             analysis.boxes.extend(np_boxes)
-            analysis.boxes.extend(skill_boxes)
+            if include_skills:
+                skills, skill_boxes = self.detect_skills_available(frame)
+                analysis.skills_available = skills
+                analysis.boxes.extend(skill_boxes)
         elif stage == "battle_cards":
             wave, total, wave_boxes = self.detect_wave(frame)
             nps, np_boxes = self.detect_np_gauges(frame)
@@ -1337,18 +1480,19 @@ class BattleVision:
                 if support_slot is not None
                 else self.detect_support_slot(frame, stage="battle_cards")
             )
-            cards, card_boxes = self.recognize_command_cards(
-                frame,
-                frontline_svt_ids,
-                support_slot=sup_slot,
-            )
             analysis.wave = wave
             analysis.total_waves = total
             analysis.np_gauges = nps
             analysis.support_slot = sup_slot
-            analysis.cards = cards
             analysis.boxes.extend(wave_boxes)
             analysis.boxes.extend(np_boxes)
-            analysis.boxes.extend(card_boxes)
+            if include_cards:
+                cards, card_boxes = self.recognize_command_cards(
+                    frame,
+                    frontline_svt_ids,
+                    support_slot=sup_slot,
+                )
+                analysis.cards = cards
+                analysis.boxes.extend(card_boxes)
 
         return analysis

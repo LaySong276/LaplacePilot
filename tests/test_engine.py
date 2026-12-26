@@ -1110,7 +1110,8 @@ def test_loading_and_reconnect_never_restart_game_and_handle_centered_retry(tmp_
 def test_first_battle_settings_disables_skill_confirm_and_enables_battle_speed(
     tmp_path: Path,
 ) -> None:
-    """First battle entry must turn OFF Skill Confirmation and turn ON 2x Battle Speed before Turn 1 skills."""
+    """First battle entry must turn OFF Skill Confirmation before Turn 1 skills (without an extra
+    Attack -> Back round-trip) and piggyback 2x Battle Speed verification on first battle_cards."""
     from unittest.mock import patch
 
     from backend.core.laplace.models import BattlePlan, SkillAction, TurnPlan
@@ -1149,6 +1150,7 @@ def test_first_battle_settings_disables_skill_confirm_and_enables_battle_speed(
         attack_pt = mapper.get_point("attack_btn")
         back_pt = mapper.get_point("back_btn")
         skill0_pt = mapper.get_point("servant_skills", 0)
+        f_anim = np.zeros((1080, 1920, 3), dtype=np.uint8)
 
         class _BattleSettingsDriver(_FakeDriver):
             def __init__(self) -> None:
@@ -1158,11 +1160,17 @@ def test_first_battle_settings_disables_skill_confirm_and_enables_battle_speed(
                 self.in_cards = False
                 self.skill_confirm_on = True
                 self.speed_fast = False
-                self.skill_tapped_with_valid_settings = False
+                self.skill_tapped_without_confirm = False
                 self.menu_open_count = 0
+                self.attack_taps = 0
+                self.back_taps = 0
+                self.speed_taps = 0
+                self.card_taps = 0
 
             def capture(self) -> np.ndarray:
                 if self.in_cards:
+                    if self.card_taps >= 3:
+                        return f_anim
                     return _build_cards(self.speed_fast)
                 if self.menu_open:
                     return _build_menu(self.skill_confirm_on)
@@ -1176,10 +1184,9 @@ def test_first_battle_settings_disables_skill_confirm_and_enables_battle_speed(
                         self.menu_open_count += 1
                     elif (x, y) == attack_pt:
                         self.in_cards = True
+                        self.attack_taps += 1
                     elif (x, y) == skill0_pt:
-                        self.skill_tapped_with_valid_settings = (
-                            not self.skill_confirm_on and self.speed_fast
-                        )
+                        self.skill_tapped_without_confirm = not self.skill_confirm_on
                 elif self.menu_open:
                     if 1270 <= x <= 1430 and 505 <= y <= 630:
                         self.skill_confirm_on = not self.skill_confirm_on
@@ -1188,8 +1195,12 @@ def test_first_battle_settings_disables_skill_confirm_and_enables_battle_speed(
                 elif self.in_cards:
                     if 1585 <= x <= 1825 and 50 <= y <= 155:
                         self.speed_fast = not self.speed_fast
+                        self.speed_taps += 1
                     elif (x, y) == back_pt:
                         self.in_cards = False
+                        self.back_taps += 1
+                    else:
+                        self.card_taps += 1
 
         plan = BattlePlan(
             name=f"First Battle Settings {server}",
@@ -1209,25 +1220,107 @@ def test_first_battle_settings_disables_skill_confirm_and_enables_battle_speed(
         cfg = RunConfig(action_delay_sec=0.01)
 
         with patch.object(runner, "_sleep", return_value=None):
-            runner._handle_battle_main(plan, 1, [None, None, None], cfg)
+            runner._handle_battle_main(plan, 1, [None, None, None], cfg, frame=_build_main())
 
         assert drv.skill_confirm_on is False
-        assert drv.speed_fast is True
-        assert drv.skill_tapped_with_valid_settings is True
+        assert drv.skill_tapped_without_confirm is True
         assert drv.menu_open_count == 1
+        # No extra Attack -> Back round-trip before Turn 1 skills!
+        assert drv.attack_taps == 1
+        assert drv.back_taps == 0
         assert drv.in_cards is True  # Ended Turn 1 inside battle_cards ready for card selection
         assert any("自动点击关闭" in str(e.get("message", "")) for e in events)
+
+        # Entering battle_cards for Turn 1 piggybacks 2x Battle Speed check
+        with patch.object(runner, "_sleep", return_value=None):
+            stopped = runner._handle_battle_cards(drv.capture(), plan, [0, 0, 0], cfg)
+        assert stopped is False
+        assert drv.speed_fast is True
+        assert drv.speed_taps == 1
         assert any("倍速快进" in str(e.get("message", "")) for e in events)
 
-        # Second battle run in the same session should skip the first-battle check completely!
+        # Second battle run in the same session should skip both first-battle checks completely!
         drv.in_cards = False
+        drv.card_taps = 0
         runner._reset_battle_state(plan)
         with patch.object(runner, "_sleep", return_value=None):
-            runner._handle_battle_main(plan, 1, [None, None, None], cfg)
+            runner._handle_battle_main(plan, 1, [None, None, None], cfg, frame=_build_main())
+            runner._handle_battle_cards(drv.capture(), plan, [0, 0, 0], cfg)
         assert drv.menu_open_count == 1
+        assert drv.speed_taps == 1
 
     for srv in ("JP", "CN"):
         _run_for_server(srv)
+
+
+def test_battle_speed_retries_once_when_first_card_frame_fading_in(tmp_path: Path) -> None:
+    """If the top-right BATTLE SPEED badge is still fading in on the initial battle_cards frame,
+    `_ensure_battle_speed_fast` retries once on a fresh capture and flips normal -> fast."""
+    from unittest.mock import patch
+
+    cache = AtlasCacheStore(tmp_path / "fade.sqlite", tmp_path / "fade_assets")
+    ui_jp = PROJECT_ROOT / "backend" / "assets" / "ui" / "jp"
+
+    f_blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    f_normal = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    f_fast = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    sp_off = load_image(ui_jp / "speed_off.png")
+    sp_on = load_image(ui_jp / "speed_on.png")
+    assert sp_off is not None and sp_on is not None
+    f_normal[70 : 70 + sp_off.shape[0], 1672 : 1672 + sp_off.shape[1]] = sp_off
+    f_fast[70 : 70 + sp_on.shape[0], 1672 : 1672 + sp_on.shape[1]] = sp_on
+
+    class _FadeSpeedDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([f_normal])
+            self.speed_fast = False
+
+        def capture(self) -> np.ndarray:
+            return f_fast if self.speed_fast else f_normal
+
+        def tap(self, x: int, y: int) -> None:
+            self.taps.append((x, y))
+            if 1585 <= x <= 1825 and 50 <= y <= 155:
+                self.speed_fast = True
+
+    drv = _FadeSpeedDriver()
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path)
+    with patch.object(runner, "_sleep", return_value=None):
+        runner._ensure_battle_speed_fast(f_blank)
+
+    assert drv.speed_fast is True
+    assert runner._battle_speed_checked is True
+
+
+def test_vision_fast_stage_probe_and_post_battle_skip() -> None:
+    """`is_stage` matches target stages directly and `detect_stage(..., include_post_battle=False)`
+    skips expensive post-battle Run Again / Friend Request matching."""
+    from backend.core.vision.recognizer import BattleVision
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = BattleVision(mapper)
+    ui_jp = PROJECT_ROOT / "backend" / "assets" / "ui" / "jp"
+
+    def _stamped(tpl_name: str, x: int, y: int) -> np.ndarray:
+        f = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        tpl = load_image(ui_jp / tpl_name)
+        assert tpl is not None
+        f[y : y + tpl.shape[0], x : x + tpl.shape[1]] = tpl
+        return f
+
+    f_main = _stamped("attack.png", 1682, 959)
+    f_cards = _stamped("back.png", 1731, 997)
+    f_run_again = _stamped("run_again.png", 1050, 810)
+
+    assert vision.is_stage(f_main, "battle_main") is True
+    assert vision.is_stage(f_main, "battle_cards") is False
+    assert vision.is_stage(f_cards, "battle_cards") is True
+    assert vision.is_stage(f_cards, "battle_main") is False
+
+    stage_full, _ = vision.detect_stage(f_run_again, include_post_battle=True)
+    stage_skip, _ = vision.detect_stage(f_run_again, include_post_battle=False)
+    assert stage_full == "settlement"
+    assert stage_skip == "unknown"
 
 
 def test_battle_cards_enables_battle_speed_when_turn1_has_no_skills(tmp_path: Path) -> None:
@@ -1283,6 +1376,179 @@ def test_battle_cards_enables_battle_speed_when_turn1_has_no_skills(tmp_path: Pa
     assert stopped is False
     assert drv.speed_fast is True
     assert runner._battle_speed_checked is True
+
+
+def test_settlement_auto_rejects_non_friend_request_and_continues(tmp_path: Path) -> None:
+    """When a non-friend support triggers the post-battle Friend Request screen,
+    BattleRunner must detect it, tap bottom-left Reject ('終了する / 结束'), and reach Run Again."""
+    from unittest.mock import patch
+
+    def _run_for_server(srv: str) -> None:
+        mapper = CoordinateMapper(srv, screen_size=(1920, 1080))  # type: ignore[arg-type]
+        cache = AtlasCacheStore(tmp_path / f"fr_{srv}.sqlite", tmp_path / f"fr_{srv}_assets")
+        ui_dir = PROJECT_ROOT / "backend" / "assets" / "ui" / srv.lower()
+
+        def _stamp(tpl_name: str, x: int, y: int, base: np.ndarray | None = None) -> np.ndarray:
+            frame = np.zeros((1080, 1920, 3), dtype=np.uint8) if base is None else base
+            tpl = load_image(ui_dir / tpl_name)
+            assert tpl is not None, f"Missing {srv}/{tpl_name}"
+            h, w = tpl.shape[:2]
+            frame[y : y + h, x : x + w] = tpl
+            return frame
+
+        # Frame 1: Drops screen with 'next.png'
+        f_drops = _stamp("next.png", 1560, 940)
+        # Frame 2: Post-battle Friend Request screen ('終了する/结束' left + 'フレンド申請する/申请好友' right)
+        f_friend_req = _stamp("friend_apply.png", 408, 896)
+        _stamp("friend_apply_1.png", 1250, 890, f_friend_req)
+        # Frame 3: Run Again dialog ('連続出撃 / 连续出击')
+        f_run_again = _stamp("run_again.png", 1050, 810)
+
+        class _FriendReqDriver(_FakeDriver):
+            def __init__(self) -> None:
+                super().__init__([f_drops, f_friend_req, f_run_again])
+                self.mapper = mapper
+                self.phase = 0
+                self.rejected_friend_req = False
+                self.accidentally_applied = False
+
+            def capture(self) -> np.ndarray:
+                return self._frames[self.phase]
+
+            def tap(self, x: int, y: int) -> None:
+                self.taps.append((x, y))
+                if self.phase == 0 and x >= 1480 and y >= 890:
+                    self.phase = 1
+                elif self.phase == 1:
+                    if 120 <= x <= 880 and 760 <= y <= 1020:
+                        self.rejected_friend_req = True
+                        self.phase = 2
+                    elif x >= 960 and 760 <= y <= 1020:
+                        self.accidentally_applied = True
+
+        plan = LaplaceCompiler().compile(decode_laplace_share(SAMPLE_SHARE_URL), server=srv)  # type: ignore[arg-type]
+        drv = _FriendReqDriver()
+        events: list[dict] = []
+        runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+
+        with patch.object(runner, "_sleep", return_value=None):
+            runner.start(plan, RunConfig(target_runs=1, action_delay_sec=0.01))
+            deadline = time.monotonic() + 5.0
+            while runner.is_running() and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+        st = runner.status()
+        assert st.state == "finished"
+        assert st.runs_completed == 1
+        assert drv.rejected_friend_req is True
+        assert drv.accidentally_applied is False
+        assert any("好友申请界面" in str(e.get("message", "")) for e in events)
+
+    for srv in ("JP", "CN"):
+        _run_for_server(srv)
+
+
+def test_runner_emits_non_blocking_notice_on_droidcast_degradation_and_keeps_farming(
+    tmp_path: Path,
+) -> None:
+    """When DroidCast fails to auto-recover and degrades to adb_screencap, BattleRunner must
+    emit a deduplicated non-blocking `notice` modal event and continue farming to completion."""
+    from unittest.mock import patch
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    ui_dir = PROJECT_ROOT / "backend" / "assets" / "ui" / "jp"
+    tpl = load_image(ui_dir / "run_again.png")
+    assert tpl is not None
+    f_again = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    h, w = tpl.shape[:2]
+    f_again[810 : 810 + h, 1050 : 1050 + w] = tpl
+
+    class _DegradedDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([f_again])
+            self.mapper = mapper
+            self.prefer_droidcast = True
+
+        def stats(self) -> DeviceStats:
+            return DeviceStats(
+                connected=True,
+                serial="fake:5555",
+                server="JP",
+                capture_backend="adb_screencap",
+                width=3840,
+                height=2160,
+                last_capture_ms=2150.0,
+                degraded_reason="DroidCast HTTP capture error: WinError 10061",
+            )
+
+    plan = LaplaceCompiler().compile(decode_laplace_share(SAMPLE_SHARE_URL), server="JP")
+    drv = _DegradedDriver()
+    events: list[dict] = []
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+
+    with patch.object(runner, "_sleep", return_value=None):
+        runner.start(plan, RunConfig(target_runs=1, action_delay_sec=0.01))
+        deadline = time.monotonic() + 5.0
+        while runner.is_running() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    st = runner.status()
+    # Crucially: farming finished normally and was NOT paused or interrupted!
+    assert st.state == "finished"
+    assert st.runs_completed == 1
+    assert st.notice_id == 1
+    assert st.notice_reason == "droidcast_degraded"
+    assert st.notice_title and "DroidCast" in st.notice_title
+    assert st.notice_detail and "重启模拟器" in st.notice_detail
+
+    notices = [e for e in events if e.get("type") == "notice"]
+    assert len(notices) == 1
+    assert notices[0].get("non_blocking") is True
+    assert notices[0].get("reason") == "droidcast_degraded"
+    assert not any(e.get("type") == "alert" for e in events)
+
+
+def test_runner_emits_deduplicated_slow_capture_notice_without_stopping(tmp_path: Path) -> None:
+    cache = AtlasCacheStore(tmp_path / "slow.sqlite", tmp_path / "slow_assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    f_blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    class _SlowDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([f_blank])
+            self.mapper = mapper
+            self.prefer_droidcast = True
+            self.backend_name = "droidcast"
+            self.cap_ms = 1850.0
+
+        def stats(self) -> DeviceStats:
+            return DeviceStats(
+                connected=True,
+                serial="fake:5555",
+                server="JP",
+                capture_backend=self.backend_name,
+                width=1920,
+                height=1080,
+                last_capture_ms=self.cap_ms,
+            )
+
+    drv = _SlowDriver()
+    events: list[dict] = []
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+
+    for _ in range(12):
+        runner._check_runtime_health()
+
+    notices = [e for e in events if e.get("type") == "notice"]
+    assert len(notices) == 1
+    assert notices[0].get("reason") == "slow_capture_persistent"
+    assert notices[0].get("non_blocking") is True
+    assert not runner._stop_event.is_set()
+    assert not runner._alert_triggered
+
+
+
 
 
 

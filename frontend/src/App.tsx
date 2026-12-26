@@ -8,7 +8,7 @@ import {
   SlidersHorizontal,
   Smartphone,
 } from "lucide-react";
-import { api } from "./lib/api";
+import { ApiNetworkError, api } from "./lib/api";
 import { ChaldeaShareModal } from "./components/ChaldeaShareModal";
 import { SpotlightTour } from "./components/SpotlightTour";
 import { TutorialModal } from "./components/TutorialModal";
@@ -29,6 +29,49 @@ import type {
 } from "./types/api";
 
 type NavKey = "dashboard" | "workbench" | "devices" | "cache";
+
+interface UpdateNoticeState {
+  text: string;
+  title: string;
+  tone: "info" | "error";
+}
+
+function formatUpdateCheckError(err: unknown): UpdateNoticeState {
+  if (err instanceof ApiNetworkError) {
+    return {
+      text: "本地服务断开，请重试",
+      title: "本地后台服务连接中断或网络刚切换，请重试；若仍失败请重启软件，或检查代理设置是否跳过 127.0.0.1",
+      tone: "error",
+    };
+  }
+  const raw = err instanceof Error ? err.message : "检查更新失败";
+  if (/超时|timeout/i.test(raw)) {
+    return {
+      text: "连接超时，请检查代理",
+      title: raw,
+      tone: "error",
+    };
+  }
+  if (/代理|proxy/i.test(raw)) {
+    return {
+      text: "代理异常，请检查设置",
+      title: raw,
+      tone: "error",
+    };
+  }
+  if (/无法连接|connecterror|getaddrinfo|network/i.test(raw)) {
+    return {
+      text: "无法连接 GitHub",
+      title: raw,
+      tone: "error",
+    };
+  }
+  return {
+    text: raw,
+    title: raw,
+    tone: "error",
+  };
+}
 
 const NAV_ITEMS: { key: NavKey; label: string; hint: string; icon: typeof LayoutDashboard }[] = [
   { key: "dashboard", label: "实战主控台", hint: "一站式启动", icon: LayoutDashboard },
@@ -75,11 +118,31 @@ export default function App() {
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
+  const [updateNotice, setUpdateNotice] = useState<UpdateNoticeState | null>(null);
   const [chaldeaStatus, setChaldeaStatus] = useState<ChaldeaBrowserStatus | null>(null);
   const [openingChaldea, setOpeningChaldea] = useState(false);
   const autoCheckedRef = useRef(false);
   const autoDownloadRequestedVersionRef = useRef<string | null>(null);
+  const updateNoticeTimerRef = useRef<number | null>(null);
+
+  const showUpdateNotice = useCallback((notice: UpdateNoticeState, durationMs: number) => {
+    if (updateNoticeTimerRef.current !== null) {
+      window.clearTimeout(updateNoticeTimerRef.current);
+    }
+    setUpdateNotice(notice);
+    updateNoticeTimerRef.current = window.setTimeout(() => {
+      setUpdateNotice(null);
+      updateNoticeTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (updateNoticeTimerRef.current !== null) {
+        window.clearTimeout(updateNoticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const startBackgroundDownloadIfNeeded = useCallback(
     (res: UpdateCheckResult, currentProg: UpdateProgress | null) => {
@@ -253,6 +316,10 @@ export default function App() {
       return;
     }
     setCheckingUpdate(true);
+    if (updateNoticeTimerRef.current !== null) {
+      window.clearTimeout(updateNoticeTimerRef.current);
+      updateNoticeTimerRef.current = null;
+    }
     setUpdateNotice(null);
     try {
       const res = await api.checkUpdate();
@@ -264,12 +331,14 @@ export default function App() {
           startBackgroundDownloadIfNeeded(res, updateProgress);
         }
       } else {
-        setUpdateNotice(res.message || `已是最新 v${res.current_version}`);
-        window.setTimeout(() => setUpdateNotice(null), 3500);
+        const text = `已是最新 v${res.current_version}`;
+        showUpdateNotice(
+          { text, title: res.message || text, tone: "info" },
+          3500,
+        );
       }
     } catch (err) {
-      setUpdateNotice(err instanceof Error ? err.message : "检查更新失败");
-      window.setTimeout(() => setUpdateNotice(null), 4000);
+      showUpdateNotice(formatUpdateCheckError(err), 4500);
     } finally {
       setCheckingUpdate(false);
     }
@@ -483,8 +552,13 @@ export default function App() {
               </button>
             )}
             {updateNotice && (
-              <div className="mt-1.5 truncate text-[10px] text-sky-300" title={updateNotice}>
-                {updateNotice}
+              <div
+                className={`mt-1.5 truncate text-[10px] leading-tight ${
+                  updateNotice.tone === "error" ? "text-amber-300" : "text-sky-300"
+                }`}
+                title={updateNotice.title}
+              >
+                {updateNotice.text}
               </div>
             )}
           </div>

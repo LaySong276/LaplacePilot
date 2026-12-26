@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -120,6 +120,15 @@ export function DashboardPage({
   const [exportingLogs, setExportingLogs] = useState(false);
   const [exportLogHint, setExportLogHint] = useState<string | null>(null);
   const [alertModal, setAlertModal] = useState<{ title: string; detail: string } | null>(null);
+  const [noticeModal, setNoticeModal] = useState<{
+    id: number;
+    title: string;
+    detail: string;
+    reason?: string;
+  } | null>(null);
+  const dismissedNoticeIdRef = useRef<number>(0);
+  const onDeviceStatusChangeRef = useRef(onDeviceStatusChange);
+  onDeviceStatusChangeRef.current = onDeviceStatusChange;
   const [engineStatus, setEngineStatus] = useState<EngineStatus>({
     state: "idle",
     plan_id: null,
@@ -140,7 +149,22 @@ export function DashboardPage({
   useEffect(() => {
     void api
       .getEngineStatus()
-      .then(setEngineStatus)
+      .then((st) => {
+        setEngineStatus(st);
+        if (
+          st.state === "running" &&
+          st.notice_id &&
+          st.notice_title &&
+          st.notice_id > dismissedNoticeIdRef.current
+        ) {
+          setNoticeModal({
+            id: st.notice_id,
+            title: st.notice_title,
+            detail: st.notice_detail || "",
+            reason: st.notice_reason || undefined,
+          });
+        }
+      })
       .catch(() => undefined);
   }, []);
 
@@ -174,6 +198,8 @@ export function DashboardPage({
         on_card_miss: settings.on_card_miss,
       });
       setAlertModal(null);
+      setNoticeModal(null);
+      dismissedNoticeIdRef.current = 0;
       setEngineStatus(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -269,12 +295,42 @@ export function DashboardPage({
               detail: nextStatus.alert_detail || nextStatus.last_error || "",
             });
           }
+          if (
+            nextStatus.state === "running" &&
+            nextStatus.notice_id &&
+            nextStatus.notice_title &&
+            nextStatus.notice_id > dismissedNoticeIdRef.current
+          ) {
+            setNoticeModal({
+              id: nextStatus.notice_id,
+              title: nextStatus.notice_title,
+              detail: nextStatus.notice_detail || "",
+              reason: nextStatus.notice_reason || undefined,
+            });
+          } else if (!nextStatus.notice_reason) {
+            setNoticeModal((prev) => (prev?.reason === "droidcast_degraded" ? null : prev));
+          }
         }
         if (data.type === "alert" && data.title) {
           setAlertModal({
             title: String(data.title),
             detail: String(data.detail || data.message || ""),
           });
+        }
+        if (data.type === "notice" && data.title) {
+          const nid = Number(data.notice_id ?? 0);
+          if (nid === 0 || nid > dismissedNoticeIdRef.current) {
+            setNoticeModal({
+              id: nid,
+              title: String(data.title),
+              detail: String(data.detail || data.message || ""),
+              reason: data.reason ? String(data.reason) : undefined,
+            });
+          }
+          void api
+            .getDeviceStatus()
+            .then((st) => onDeviceStatusChangeRef.current(st))
+            .catch(() => undefined);
         }
         if (data.message) {
           setLogs((prev) =>
@@ -1423,8 +1479,25 @@ export function DashboardPage({
             </div>
             {deviceStatus.connected && (
               <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px]">
-                <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-emerald-300">
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                <span
+                  className={`inline-flex min-w-0 items-center gap-1.5 truncate ${
+                    deviceStatus.capture_backend === "adb_screencap"
+                      ? "text-amber-300"
+                      : "text-emerald-300"
+                  }`}
+                  title={
+                    deviceStatus.capture_backend === "adb_screencap"
+                      ? "当前处于兼容截屏模式（较慢），建议在周回结束后重新连接设备以恢复 DroidCast"
+                      : "高速截屏通道正常"
+                  }
+                >
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      deviceStatus.capture_backend === "adb_screencap"
+                        ? "bg-amber-400"
+                        : "bg-emerald-400"
+                    }`}
+                  />
                   {deviceStatus.capture_backend} · {deviceStatus.last_capture_ms}ms
                 </span>
                 {deviceStatus.width > 0 && deviceStatus.height > 0 && (
@@ -1541,6 +1614,64 @@ export function DashboardPage({
                 className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
               >
                 知道了
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Non-Blocking Fallback Notice Modal (does NOT interrupt background farming) */}
+      {noticeModal && !alertModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-sky-500/50 bg-slate-900 p-5 shadow-2xl shadow-black/60">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/40">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="text-sm font-bold text-sky-100">{noticeModal.title}</div>
+                  <div className="mt-0.5 inline-flex items-center gap-1.5 text-[11px] text-emerald-300">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                    后台刷本仍在继续 · 未被打断
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  dismissedNoticeIdRef.current = Math.max(
+                    dismissedNoticeIdRef.current,
+                    noticeModal.id,
+                  );
+                  setNoticeModal(null);
+                }}
+                className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 whitespace-pre-line rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-xs leading-relaxed text-slate-200">
+              {noticeModal.detail}
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-400">
+                关闭此提示不会影响当前周回执行
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  dismissedNoticeIdRef.current = Math.max(
+                    dismissedNoticeIdRef.current,
+                    noticeModal.id,
+                  );
+                  setNoticeModal(null);
+                }}
+                className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-sky-400"
+              >
+                我知道了（继续后台刷本）
               </button>
             </div>
           </div>

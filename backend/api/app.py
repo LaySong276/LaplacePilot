@@ -7,6 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -368,18 +369,36 @@ def create_app(
     ) -> Response:
         if ctx.device is None or not ctx.device.stats().connected:
             raise HTTPException(status_code=400, detail="当前未连接任何 ADB 设备")
+
+        def _render_preview() -> bytes:
+            dev = ctx.device
+            if dev is None or not dev.stats().connected:
+                raise RuntimeError("当前未连接任何 ADB 设备")
+            runner = ctx.runner
+            runner_active = runner is not None and runner.is_running()
+            if runner_active:
+                frame = dev.last_frame()
+                if frame is None:
+                    frame = dev.capture()
+                if overlay:
+                    boxes = runner.last_preview_boxes()
+                    if boxes:
+                        frame = render_overlay(frame, boxes)
+            else:
+                frame = dev.capture()
+                if overlay:
+                    vision = ctx.build_vision()
+                    front_ids, sup_slot = _frontline_context_for_plan(plan_id)
+                    analysis = vision.analyze_frame(
+                        frame,
+                        frontline_svt_ids=front_ids,
+                        support_slot=sup_slot,
+                    )
+                    frame = render_overlay(frame, analysis.boxes)
+            return encode_jpeg(frame, quality=80, max_width=1280)
+
         try:
-            frame = ctx.device.capture()
-            if overlay:
-                vision = ctx.build_vision()
-                front_ids, sup_slot = _frontline_context_for_plan(plan_id)
-                analysis = vision.analyze_frame(
-                    frame,
-                    frontline_svt_ids=front_ids,
-                    support_slot=sup_slot,
-                )
-                frame = render_overlay(frame, analysis.boxes)
-            jpeg = encode_jpeg(frame, quality=80, max_width=1280)
+            jpeg = await asyncio.to_thread(_render_preview)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"截屏失败: {exc}") from exc
         return Response(content=jpeg, media_type="image/jpeg")
@@ -389,8 +408,12 @@ def create_app(
         if ctx.device is None or not ctx.device.stats().connected:
             raise HTTPException(status_code=400, detail="当前未连接任何 ADB 设备")
         plan_id = req.plan_id if req else None
-        try:
-            frame = ctx.device.capture()
+
+        def _run_analyze() -> dict[str, Any]:
+            dev = ctx.device
+            if dev is None or not dev.stats().connected:
+                raise RuntimeError("当前未连接任何 ADB 设备")
+            frame = dev.capture()
             vision = ctx.build_vision()
             front_ids, sup_slot = _frontline_context_for_plan(plan_id)
             analysis = vision.analyze_frame(
@@ -398,13 +421,16 @@ def create_app(
                 frontline_svt_ids=front_ids,
                 support_slot=sup_slot,
             )
-            stats = ctx.device.stats()
+            stats = dev.stats()
+            return {
+                "stats": asdict(stats),
+                "analysis": analysis.to_dict(),
+            }
+
+        try:
+            return await asyncio.to_thread(_run_analyze)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"画面识别失败: {exc}") from exc
-        return {
-            "stats": asdict(stats),
-            "analysis": analysis.to_dict(),
-        }
 
     # ------------------------------------------------------------------
     # BattleEngine Start / Stop / Status & Live WebSocket Broadcast (M4)
@@ -502,8 +528,21 @@ def create_app(
             )
             ctx.updater.set_last_check(res)
             return res.to_dict()
+        except httpx.TimeoutException as exc:
+            raise HTTPException(
+                status_code=502, detail="检查更新失败：连接 GitHub 超时，请检查网络或代理"
+            ) from exc
+        except httpx.ProxyError as exc:
+            raise HTTPException(
+                status_code=502, detail="检查更新失败：代理连接失败，请检查代理配置"
+            ) from exc
+        except httpx.ConnectError as exc:
+            raise HTTPException(
+                status_code=502, detail="检查更新失败：无法连接 GitHub，请检查网络或代理"
+            ) from exc
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"检查更新失败：{exc}") from exc
+            reason = str(exc).strip() or exc.__class__.__name__
+            raise HTTPException(status_code=502, detail=f"检查更新失败：{reason}") from exc
 
     @app.get("/api/updater/status")
     async def updater_status() -> dict[str, Any]:

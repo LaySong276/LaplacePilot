@@ -26,7 +26,7 @@ from backend.core.laplace.models import (
     SkillAction,
     TurnPlan,
 )
-from backend.core.vision.matcher import crop_roi, load_image, match_template
+from backend.core.vision.matcher import DetectionBox, crop_roi, load_image, match_template
 from backend.core.vision.recognizer import BattleStage, BattleVision
 
 logger = logging.getLogger(__name__)
@@ -71,6 +71,10 @@ class EngineStatus:
     last_error: str | None = None
     alert_title: str | None = None
     alert_detail: str | None = None
+    notice_id: int = 0
+    notice_reason: str | None = None
+    notice_title: str | None = None
+    notice_detail: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -97,10 +101,16 @@ class BattleRunner:
         self.card_picker = CardPicker()
 
         self._lock = threading.Lock()
+        self._preview_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._alert_triggered = False
         self._thread: threading.Thread | None = None
         self._status = EngineStatus()
+        self._last_preview_boxes: list[DetectionBox] = []
+        self._emitted_notice_reasons: set[str] = set()
+        self._slow_capture_streak: int = 0
+        self._slow_capture_samples: list[float] = []
+        self._adb_degraded_streak: int = 0
 
         # Per-run dynamic state
         self._turn_counter = 0
@@ -135,6 +145,14 @@ class BattleRunner:
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    def last_preview_boxes(self) -> list[DetectionBox]:
+        with self._preview_lock:
+            return list(self._last_preview_boxes)
+
+    def _set_preview_boxes(self, boxes: list[DetectionBox]) -> None:
+        with self._preview_lock:
+            self._last_preview_boxes = list(boxes)
+
     def start(self, plan: BattlePlan, config: RunConfig | None = None) -> EngineStatus:
         if self.is_running():
             raise RuntimeError("刷本任务已在运行中")
@@ -148,6 +166,11 @@ class BattleRunner:
         self._battle_speed_checked = False
         self._loading_wait_since = None
         self._loading_wait_last_log = 0.0
+        self._emitted_notice_reasons.clear()
+        self._slow_capture_streak = 0
+        self._slow_capture_samples.clear()
+        self._adb_degraded_streak = 0
+        self._set_preview_boxes([])
         self._reset_battle_state(plan)
 
         with self._lock:
@@ -245,6 +268,104 @@ class BattleRunner:
             for k, v in kwargs.items():
                 setattr(self._status, k, v)
 
+    def _emit_notice(self, *, reason: str, title: str, detail: str) -> bool:
+        """Emit a non-blocking fallback notice modal without interrupting background farming."""
+        if reason in self._emitted_notice_reasons:
+            return False
+        self._emitted_notice_reasons.add(reason)
+        with self._lock:
+            self._status.notice_id += 1
+            nid = self._status.notice_id
+            self._status.notice_reason = reason
+            self._status.notice_title = title
+            self._status.notice_detail = detail
+        self._emit(
+            "notice",
+            title,
+            extra={
+                "notice_id": nid,
+                "reason": reason,
+                "title": title,
+                "detail": detail,
+                "non_blocking": True,
+            },
+        )
+        return True
+
+    def _check_runtime_health(self) -> None:
+        """Detect degraded capture / persistent lag that cannot be auto-healed and notify non-blockingly."""
+        stats_fn = getattr(self.device, "stats", None)
+        if not callable(stats_fn):
+            return
+        stats = stats_fn()
+        if stats is None:
+            return
+        prefer_dc = bool(getattr(self.device, "prefer_droidcast", False))
+
+        if stats.capture_backend == "droidcast":
+            self._adb_degraded_streak = 0
+            if "droidcast_degraded" in self._emitted_notice_reasons:
+                self._emitted_notice_reasons.discard("droidcast_degraded")
+                with self._lock:
+                    if self._status.notice_reason == "droidcast_degraded":
+                        self._status.notice_reason = None
+                        self._status.notice_title = None
+                        self._status.notice_detail = None
+                self._emit("log", "高速截屏通道（DroidCast）已自动恢复，刷本速度将恢复正常")
+        elif prefer_dc and stats.capture_backend == "adb_screencap":
+            self._adb_degraded_streak += 1
+            degraded_reason = getattr(stats, "degraded_reason", None)
+            if degraded_reason or self._adb_degraded_streak >= 2:
+                res_txt = (
+                    f"{stats.width}×{stats.height}"
+                    if stats.width > 0 and stats.height > 0
+                    else "当前分辨率"
+                )
+                ms_txt = f"（单帧约 {stats.last_capture_ms:.0f}ms）" if stats.last_capture_ms > 0 else ""
+                err_line = f"\n诊断信息：{degraded_reason}" if degraded_reason else ""
+                self._emit_notice(
+                    reason="droidcast_degraded",
+                    title="高速截屏（DroidCast）自动恢复失败，已降级兼容模式",
+                    detail=(
+                        "检测到高速截屏通道（DroidCast）断开且自动重连未能成功，"
+                        "已自动降级为 ADB 兼容截屏继续运行。\n"
+                        f"后台刷本不会被中断，但运行速度会明显变慢（当前 {res_txt}{ms_txt}）。\n\n"
+                        "建议解决方案（可在当前周回结束后操作）：\n"
+                        "1. 点击顶部「断开」再点「连接」重新拉起 DroidCast；\n"
+                        "2. 若仍无法恢复，建议重启模拟器或重启 LaplacePilot；\n"
+                        "3. 若当前为 2K/4K 高分辨率，调至 1920×1080 可显著提速。"
+                        f"{err_line}"
+                    ),
+                )
+            self._slow_capture_streak = 0
+            self._slow_capture_samples.clear()
+            return
+
+        # General persistent slow-capture fallback (e.g. simulator/ADB hung or severe lag)
+        cap_ms = float(stats.last_capture_ms or 0.0)
+        if cap_ms >= 1500.0:
+            self._slow_capture_streak += 1
+            self._slow_capture_samples.append(cap_ms)
+            if self._slow_capture_streak >= 8:
+                avg_ms = sum(self._slow_capture_samples[-8:]) / 8.0
+                self._emit_notice(
+                    reason="slow_capture_persistent",
+                    title="检测到画面截屏持续过慢，建议稍后重启恢复",
+                    detail=(
+                        f"连续 {self._slow_capture_streak} 次截屏耗时超过 1.5 秒"
+                        f"（近期均值约 {avg_ms:.0f}ms），脚本难以在运行中自主修复。\n"
+                        "后台刷本将继续执行，不会被中断。\n\n"
+                        "建议解决方案：\n"
+                        "1. 在本轮刷本结束后重启模拟器，清理长时间挂机累积的图形/ADB 卡顿；\n"
+                        "2. 重启 LaplacePilot 或重新断开/连接设备；\n"
+                        "3. 建议将模拟器分辨率设为 1920×1080 以获得最佳效率。"
+                    ),
+                )
+        else:
+            self._slow_capture_streak = 0
+            if self._slow_capture_samples:
+                self._slow_capture_samples.clear()
+
     def _sleep(self, sec: float) -> None:
         self._stop_event.wait(timeout=max(0.0, sec))
 
@@ -259,12 +380,24 @@ class BattleRunner:
         try:
             while not self._stop_event.is_set():
                 frame = self.device.capture()
+                self._check_runtime_health()
 
+                include_post_battle = self._last_known_stage not in (
+                    "assist",
+                    "team",
+                    "loading",
+                    "apple",
+                    "quest_confirm",
+                )
                 analysis = self.vision.analyze_frame(
                     frame,
                     frontline_svt_ids=self._live_frontline_ids,
                     support_slot=self._live_support_slot,
+                    include_skills=False,
+                    include_cards=False,
+                    include_post_battle=include_post_battle,
                 )
+                self._set_preview_boxes(analysis.boxes)
                 stage: BattleStage = analysis.stage
                 stage_changed = stage != self._last_logged_stage
                 if stage_changed:
@@ -323,7 +456,13 @@ class BattleRunner:
                 elif stage == "battle_main":
                     if self._dismiss_stray_popup(frame, context="战斗界面"):
                         continue
-                    self._handle_battle_main(plan, analysis.wave, self._last_np_gauges, cfg)
+                    self._handle_battle_main(
+                        plan,
+                        analysis.wave,
+                        self._last_np_gauges,
+                        cfg,
+                        frame=frame,
+                    )
                 elif stage == "battle_cards":
                     if self._handle_battle_cards(frame, plan, self._last_np_gauges, cfg):
                         break
@@ -331,7 +470,7 @@ class BattleRunner:
                     if self._handle_settlement(frame, plan, cfg):
                         break
                 elif stage == "loading":
-                    self._sleep(0.6)
+                    self._sleep(0.35)
                 else:
                     # Check for Bond 10 CE obtain / detail screen ('< 閉じる') or stray popup ('X') first!
                     top_close_pt = self.vision.detect_top_left_close(frame)
@@ -352,9 +491,9 @@ class BattleRunner:
                         # because (1160, 340) lands directly on Row 1 of the Assist List!
                         x, y = self.device.mapper.get_point("settle_skip_tap")
                         self.device.tap(x, y)
-                        self._sleep(0.45)
+                        self._sleep(0.35)
                     else:
-                        self._sleep(0.45)
+                        self._sleep(0.25)
 
             if self._alert_triggered:
                 # Already emitted paused_alert status & popup alert payload
@@ -1249,18 +1388,26 @@ class BattleRunner:
             return
         state, pt = self.vision.detect_battle_speed_state(frame)
         if state == "unknown":
-            return
+            # Briefly retry once in case the top-right badge was still fading in
+            self._sleep(0.12)
+            if self._stop_event.is_set():
+                return
+            state, pt = self.vision.detect_battle_speed_state(self.device.capture())
+            if state == "unknown":
+                return
         if state == "normal":
             tx, ty = pt if pt is not None else self.device.mapper.get_point("battle_speed_btn")
             self._emit("log", "初次入战检测：「BATTLE SPEED」当前为等速（▶），自动切换为倍速快进（▶▶）")
             self.device.tap(tx, ty)
-            self._sleep(0.4)
+            self._sleep(0.16)
+            if self._stop_event.is_set():
+                return
             recheck = self.device.capture()
             state2, pt2 = self.vision.detect_battle_speed_state(recheck)
             if state2 == "normal":
                 tx2, ty2 = pt2 if pt2 is not None else (tx, ty)
                 self.device.tap(tx2, ty2)
-                self._sleep(0.35)
+                self._sleep(0.20)
             self._battle_speed_checked = True
             return
         self._emit("log", "初次入战检测：「BATTLE SPEED」已处于倍速快进（▶▶）")
@@ -1268,95 +1415,81 @@ class BattleRunner:
 
     def _ensure_first_battle_settings(
         self,
-        plan: BattlePlan,
-        wave: int | None,
         cfg: RunConfig,
-    ) -> None:
-        """On first battle entry of a session (BBChannel-style), verify two critical FGO settings:
-        1. 'スキル使用確認 / 技能使用确认' is OFF inside Battle Menu (otherwise skill taps open modals).
-        2. 'BATTLE SPEED' is ON (`▶▶` fast-forward) on battle_cards before executing Turn 1 skills.
-        """
-        if not cfg.check_first_battle_settings:
-            return
-        if self._skill_confirm_checked and self._battle_speed_checked:
-            return
+        *,
+        frame: np.ndarray | None = None,
+    ) -> bool:
+        """On first battle entry of a session, ensure 'スキル使用確認 / 技能使用确认' is OFF
+        inside Battle Menu so skill taps never stall on confirmation modals.
 
-        cur = self.device.capture()
+        Returns True if the Battle Menu was opened/inspected (so entry animation has already
+        settled), or False if skipped. Note: 'BATTLE SPEED' (`▶▶`) is checked piggybacked on
+        the first `battle_cards` visit to eliminate an extra Attack -> Back round-trip.
+        """
+        if not cfg.check_first_battle_settings or self._skill_confirm_checked:
+            return False
+
+        cur = frame if frame is not None else self.device.capture()
         menu_already_open = self.vision.is_battle_menu_open(cur)
         menu_btn_pt = None if menu_already_open else self.vision.detect_battle_menu_button(cur)
+        if not menu_already_open and menu_btn_pt is None:
+            return False
 
-        # 1) Check & turn OFF 'スキル使用確認 / 技能使用确认' in Battle Menu
-        if not self._skill_confirm_checked and (menu_already_open or menu_btn_pt is not None):
-            menu_frame = cur
-            menu_open = menu_already_open
-            if not menu_open and menu_btn_pt is not None:
-                self._emit("log", "初次入战检测：打开战斗菜单检查「スキル使用確認 / 技能使用确认」")
-                self.device.tap(*menu_btn_pt)
-                open_deadline = time.monotonic() + 2.5
-                while not self._stop_event.is_set() and time.monotonic() < open_deadline:
-                    self._sleep(0.25)
-                    menu_frame = self.device.capture()
-                    if self.vision.is_battle_menu_open(menu_frame):
-                        menu_open = True
-                        break
+        menu_frame = cur
+        menu_open = menu_already_open
+        if not menu_open and menu_btn_pt is not None:
+            self._emit("log", "初次入战检测：打开战斗菜单检查「スキル使用確認 / 技能使用确认」")
+            self.device.tap(*menu_btn_pt)
+            open_deadline = time.monotonic() + 2.5
+            self._sleep(0.12)
+            while not self._stop_event.is_set() and time.monotonic() < open_deadline:
+                menu_frame = self.device.capture()
+                if self.vision.is_battle_menu_open(menu_frame):
+                    menu_open = True
+                    break
+                self._sleep(0.10)
 
-            if menu_open and not self._stop_event.is_set():
-                sc_state, sc_pt = self.vision.detect_skill_confirm_state(menu_frame)
-                if sc_state == "on":
-                    tx, ty = (
-                        sc_pt
-                        if sc_pt is not None
-                        else self.device.mapper.get_point("skill_confirm_toggle")
-                    )
-                    self._emit(
-                        "log",
-                        "初次入战检测：「スキル使用確認 / 技能使用确认」当前为开启状态，自动点击关闭",
-                    )
-                    self.device.tap(tx, ty)
-                    self._sleep(0.4)
+        if menu_open and not self._stop_event.is_set():
+            sc_state, sc_pt = self.vision.detect_skill_confirm_state(menu_frame)
+            if sc_state == "on":
+                tx, ty = (
+                    sc_pt
+                    if sc_pt is not None
+                    else self.device.mapper.get_point("skill_confirm_toggle")
+                )
+                self._emit(
+                    "log",
+                    "初次入战检测：「スキル使用確認 / 技能使用确认」当前为开启状态，自动点击关闭",
+                )
+                self.device.tap(tx, ty)
+                self._sleep(0.16)
+                if not self._stop_event.is_set():
                     recheck = self.device.capture()
                     sc_state2, sc_pt2 = self.vision.detect_skill_confirm_state(recheck)
                     if sc_state2 == "on":
                         tx2, ty2 = sc_pt2 if sc_pt2 is not None else (tx, ty)
                         self.device.tap(tx2, ty2)
-                        self._sleep(0.4)
+                        self._sleep(0.20)
                         recheck = self.device.capture()
                     menu_frame = recheck
-                elif sc_state == "off":
-                    self._emit("log", "初次入战检测：「スキル使用確認 / 技能使用确认」已处于关闭状态")
+            elif sc_state == "off":
+                self._emit("log", "初次入战检测：「スキル使用確認 / 技能使用确认」已处于关闭状态")
 
-                close_pt = (
-                    self.vision.detect_battle_menu_close(menu_frame)
-                    or self.device.mapper.get_point("battle_menu_close")
-                )
-                self.device.tap(*close_pt)
-                close_deadline = time.monotonic() + 2.5
-                while not self._stop_event.is_set() and time.monotonic() < close_deadline:
-                    self._sleep(0.25)
-                    after_close = self.device.capture()
-                    if not self.vision.is_battle_menu_open(after_close):
-                        break
-                self._sleep(0.25)
+            close_pt = (
+                self.vision.detect_battle_menu_close(menu_frame)
+                or self.device.mapper.get_point("battle_menu_close")
+            )
+            self.device.tap(*close_pt)
+            close_deadline = time.monotonic() + 2.5
+            self._sleep(0.12)
+            while not self._stop_event.is_set() and time.monotonic() < close_deadline:
+                after_close = self.device.capture()
+                if not self.vision.is_battle_menu_open(after_close):
+                    break
+                self._sleep(0.10)
 
-            self._skill_confirm_checked = True
-
-        if self._stop_event.is_set() or self._battle_speed_checked:
-            return
-
-        # 2) Check & enable 'BATTLE SPEED' (`▶▶`) before Turn 1 skills so skill animations run at 2x
-        # If Turn 1 has no actions at all, skip Attack->Back round-trip and let _handle_battle_cards check it.
-        first_turn = self._select_turn_plan(plan, 1, wave)
-        if first_turn is not None and not first_turn.actions:
-            return
-        if not menu_already_open and menu_btn_pt is None:
-            return
-
-        if self._open_battle_cards(cfg, max_attempts=2) and not self._stop_event.is_set():
-            self._ensure_battle_speed_fast(self.device.capture())
-            bx, by = self.device.mapper.get_point("back_btn")
-            self.device.tap(bx, by)
-            self._wait_for_stage("battle_main", timeout=3.0)
-            self._sleep(0.25)
+        self._skill_confirm_checked = True
+        return True
 
     def _handle_battle_main(
         self,
@@ -1364,18 +1497,23 @@ class BattleRunner:
         wave: int | None,
         np_gauges: list[int | None],
         cfg: RunConfig,
+        *,
+        frame: np.ndarray | None = None,
     ) -> None:
         total_acts = 0
         if not self._turn_actions_done:
-            # Brief settle delay so Wave 2/3 entry animations unlock before tapping target/skills/Attack
-            settle_sec = min(0.45, max(0.0, cfg.action_delay_sec * 1.4))
-            if settle_sec > 0:
-                self._sleep(settle_sec)
-            if self._stop_event.is_set():
-                return
-
+            did_menu_check = False
             if self._turn_counter == 0:
-                self._ensure_first_battle_settings(plan, wave, cfg)
+                did_menu_check = self._ensure_first_battle_settings(cfg, frame=frame)
+                if self._stop_event.is_set():
+                    return
+
+            # Brief settle delay so Wave 2/3 entry animations unlock before tapping target/skills/Attack
+            # (skip when Battle Menu check just ran, as the menu open/close already gave UI time to settle)
+            if not did_menu_check:
+                settle_sec = min(0.45, max(0.0, cfg.action_delay_sec * 1.4))
+                if settle_sec > 0:
+                    self._sleep(settle_sec)
                 if self._stop_event.is_set():
                     return
 
@@ -1479,6 +1617,7 @@ class BattleRunner:
                         f"Turn {self._turn_counter} 点击 Attack 未响应，第 {attempt + 1}/{max_attempts} 次重试",
                     )
             self.device.tap(ax, ay)
+            self._sleep(0.12)
             if self._wait_for_stage("battle_cards", timeout=1.8):
                 # Let NP & command cards finish sliding in so the 1st tap (usually NP) is never dropped
                 card_settle = min(0.45, max(0.0, cfg.action_delay_sec * 1.6))
@@ -1626,11 +1765,13 @@ class BattleRunner:
     ) -> bool:
         if cfg.check_first_battle_settings and not self._battle_speed_checked:
             self._ensure_battle_speed_fast(frame)
-        cards, _ = self.vision.recognize_command_cards(
+        cards, card_boxes = self.vision.recognize_command_cards(
             frame,
             self._live_frontline_ids,
             support_slot=self._live_support_slot,
         )
+        if card_boxes:
+            self._set_preview_boxes([*self.last_preview_boxes(), *card_boxes])
         effective_turn = max(1, self._turn_counter)
         turn_plan = self._select_turn_plan(plan, effective_turn, self.status().current_wave)
         card_plan = (
@@ -1778,7 +1919,24 @@ class BattleRunner:
         self._saw_settlement = True
         scale = self.device.mapper.metrics.scale
 
-        # 1. Full Bond Stop check
+        # 1. Check "Friend Request" (非好友助战好友申请) screen -> always click Reject ('終了する / 结束')
+        friend_req = self.vision.detect_friend_request(frame)
+        if friend_req is not None:
+            score, rect, (fx, fy) = friend_req
+            self._emit(
+                "log",
+                f"检测到非好友助战的好友申请界面（匹配度 {score:.2f}），已自动点击拒绝",
+            )
+            self._emit_debug(
+                "engine.settlement",
+                "自动拒绝好友申请界面",
+                {"score": round(score, 3), "rect": list(rect), "tap": [fx, fy]},
+            )
+            self.device.tap(fx, fy)
+            self._sleep(0.9)
+            return False
+
+        # 2. Full Bond Stop check
         if cfg.stop_on_full_bond:
             jb_tpl = load_image(self.vision.ui_dir / "jbMax.png")
             if jb_tpl is not None:
@@ -1787,7 +1945,7 @@ class BattleRunner:
                     self._emit("status", "检测到有从者羁绊已满，按设置自动停机！")
                     return True
 
-        # 2. Check "Run Again" (连续出击) prompt via multi-scale matcher
+        # 3. Check "Run Again" (连续出击) prompt via multi-scale matcher
         again_hit = self.vision.detect_run_again(frame)
         if again_hit is not None:
             if self._record_completed_run(plan, cfg):
@@ -1801,7 +1959,7 @@ class BattleRunner:
             self._sleep(1.2)
             return False
 
-        # 3. Tap Next button if visible; otherwise tap safe bottom-center margin to advance Bond/EXP
+        # 4. Tap Next button if visible; otherwise tap safe bottom-center margin to advance Bond/EXP
         if self.vision._match_in_roi(frame, "next_btn", "next.png", threshold=0.74):
             nx, ny = self.device.mapper.get_point("next_btn")
         else:
@@ -1854,13 +2012,12 @@ class BattleRunner:
         deadline = time.monotonic() + timeout
         while not self._stop_event.is_set() and time.monotonic() < deadline:
             frame = self.device.capture()
-            stage, _ = self.vision.detect_stage(frame)
-            if stage == expected:
+            if self.vision.is_stage(frame, expected):
                 # Never treat battle_main as ready while a detail popup ('X') sits on top of it!
                 if expected == "battle_main" and self._dismiss_stray_popup(frame, context="战斗界面"):
                     continue
                 return True
-            self._sleep(0.25)
+            self._sleep(0.10)
         return False
 
     @staticmethod

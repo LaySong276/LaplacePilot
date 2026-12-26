@@ -150,6 +150,7 @@ class DebugLogStore:
         level_map = {
             "error": "ERROR",
             "alert": "WARN",
+            "notice": "WARN",
             "status": "INFO",
             "log": "INFO",
             "debug": "DEBUG",
@@ -159,7 +160,7 @@ class DebugLogStore:
         detail: dict[str, Any] | None = None
         if isinstance(raw_detail, dict) and raw_detail:
             detail = raw_detail
-        elif ev_type in ("alert", "error"):
+        elif ev_type in ("alert", "notice", "error"):
             extra = {
                 k: v
                 for k, v in payload.items()
