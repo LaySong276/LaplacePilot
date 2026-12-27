@@ -1923,6 +1923,159 @@ def test_battle_defeat_continue_pauses_immediately_with_alert(tmp_path: Path) ->
     assert list((tmp_path / "stuck").glob("stuck_*.png"))
 
 
+def test_targeted_skill_detects_selector_when_attack_remains_visible(tmp_path: Path) -> None:
+    """Real FGO regression (v0.1.14): the centered 'Select Target' modal sits ABOVE the
+    bottom-right Attack button (`attack.png` stays ~0.99 matched!). Runner must detect the
+    modal via its diamond 'X' close button, tap `ally_target`, and retry tapping `ally_target`
+    if the first target tap is dropped under device lag.
+    """
+    from unittest.mock import patch
+
+    from backend.core.laplace.models import SkillAction
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    f_main = _make_screen_with_template(mapper, "attack_btn", "attack.png")
+
+    f_bar_open = f_main.copy()
+    bx1, by1, bx2, by2 = mapper.get_roi("master_skill_bar")
+    f_bar_open[by1:by2, bx1:bx2] = (180, 210, 240)
+
+    # Realistic target selector modal: Attack button STILL visible + diamond 'X' at (1617, 193)!
+    x_tpl = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "x.png")
+    assert x_tpl is not None
+    f_target_modal = f_main.copy()
+    f_target_modal[193 : 193 + x_tpl.shape[0], 1617 : 1617 + x_tpl.shape[1]] = x_tpl
+
+    toggle_pt = mapper.get_point("master_skill_toggle")
+    ms3_pt = mapper.get_point("master_skills", 2)
+    ally2_pt = mapper.get_point("ally_targets", 2)
+
+    class _RealModalDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([f_main])
+            self.mapper = mapper
+            self.bar_open = False
+            self.target_modal_open = False
+            self.ally_taps = 0
+
+        def capture(self) -> np.ndarray:
+            if self.target_modal_open:
+                return f_target_modal
+            if self.bar_open:
+                return f_bar_open
+            return f_main
+
+        def tap(self, x: int, y: int) -> None:
+            self.taps.append((x, y))
+            if (x, y) == toggle_pt:
+                self.bar_open = True
+            elif (x, y) == ms3_pt and self.bar_open:
+                self.target_modal_open = True
+            elif (x, y) == ally2_pt and self.target_modal_open:
+                self.ally_taps += 1
+                # Drop 1st target tap under lag; 2nd tap closes modal and casts skill
+                if self.ally_taps >= 2:
+                    self.target_modal_open = False
+                    self.bar_open = False
+
+    drv = _RealModalDriver()
+    cache = AtlasCacheStore(tmp_path / "real_modal.sqlite", tmp_path / "real_modal_assets")
+    events: list[dict] = []
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+    runner._turn_counter = 1
+
+    # Confirm the fixture truly keeps battle_main active while modal is open
+    assert runner.vision.is_stage(f_target_modal, "battle_main") is True
+    assert runner.vision.detect_target_selector_open(f_target_modal) is True
+    assert runner.vision.detect_target_selector_open(f_main) is False
+
+    clock = [300.0]
+
+    def _fake_monotonic() -> float:
+        clock[0] += 0.25
+        return clock[0]
+
+    act = SkillAction(source="master", skill_index=2, needs_ally_target=True, ally_target=2)
+    with (
+        patch.object(runner, "_sleep", return_value=None),
+        patch("backend.core.engine.runner.time.monotonic", side_effect=_fake_monotonic),
+    ):
+        runner._execute_action(
+            act,
+            RunConfig(action_delay_sec=0.01),
+            step_index=8,
+            total_steps=8,
+            action_label="御主S3→3号",
+        )
+
+    assert drv.taps.count(ms3_pt) == 1  # Detected selector on 1st attempt without false retry!
+    assert drv.ally_taps == 2  # Retried ally_target tap once when modal stayed open
+    assert drv.target_modal_open is False
+    assert not any("未检测到目标选择界面" in str(e.get("message", "")) for e in events)
+    assert any("目标选择界面未关闭，重试点击目标" in str(e.get("message", "")) for e in events)
+
+
+def test_open_battle_cards_dismisses_lingering_target_selector_modal(tmp_path: Path) -> None:
+    """If a target-selector modal is somehow left open when tapping Attack, `modal_close_x`
+    (extended to y=310) must detect and close it so Attack enters battle_cards instead of stalling.
+    """
+    from unittest.mock import patch
+
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    f_main = _make_screen_with_template(mapper, "attack_btn", "attack.png")
+    f_cards = _make_screen_with_template(mapper, "back_btn", "back.png")
+
+    x_tpl = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "jp" / "x.png")
+    assert x_tpl is not None
+    f_lingering = f_main.copy()
+    f_lingering[193 : 193 + x_tpl.shape[0], 1617 : 1617 + x_tpl.shape[1]] = x_tpl
+
+    attack_pt = mapper.get_point("attack_btn")
+
+    class _LingeringModalDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__([f_lingering])
+            self.mapper = mapper
+            self.modal_open = True
+            self.in_cards = False
+
+        def capture(self) -> np.ndarray:
+            if self.in_cards:
+                return f_cards
+            return f_lingering if self.modal_open else f_main
+
+        def tap(self, x: int, y: int) -> None:
+            self.taps.append((x, y))
+            if self.modal_open and 1600 <= x <= 1700 and 180 <= y <= 270:
+                self.modal_open = False
+            elif not self.modal_open and (x, y) == attack_pt:
+                self.in_cards = True
+
+    drv = _LingeringModalDriver()
+    cache = AtlasCacheStore(tmp_path / "linger.sqlite", tmp_path / "linger_assets")
+    events: list[dict] = []
+    runner = BattleRunner(drv, cache, logs_dir=tmp_path, on_event=events.append)
+    runner._turn_counter = 1
+
+    clock = [400.0]
+
+    def _fake_monotonic() -> float:
+        clock[0] += 0.5
+        return clock[0]
+
+    with (
+        patch.object(runner, "_sleep", return_value=None),
+        patch("backend.core.engine.runner.time.monotonic", side_effect=_fake_monotonic),
+    ):
+        ok = runner._open_battle_cards(RunConfig(action_delay_sec=0.01))
+
+    assert ok is True
+    assert drv.modal_open is False
+    assert drv.in_cards is True
+    assert any("点击 Attack 前检测到意外弹窗" in str(e.get("message", "")) for e in events)
+
+
+
 
 
 

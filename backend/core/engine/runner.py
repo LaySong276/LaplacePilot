@@ -1729,8 +1729,19 @@ class BattleRunner:
                 self._sleep(0.10)
         return False
 
+    def _is_target_selector_open(self, frame: np.ndarray) -> bool:
+        """Return True when an ally-target or order-change selector modal is open.
+
+        Checks both the modal's diamond 'X' button (essential because the ally-target selector
+        does NOT obscure the bottom-right Attack button!) and `not is_stage('battle_main')`
+        (for full-screen order-change modals or dimmed states where Attack is hidden).
+        """
+        return self.vision.detect_target_selector_open(frame) or not self.vision.is_stage(
+            frame, "battle_main"
+        )
+
     def _wait_for_target_selector(self, *, timeout: float = 1.6) -> bool:
-        """Wait until the ally/order-change target selector modal opens (Attack button dims/hides).
+        """Wait until the ally/order-change target selector modal opens.
 
         Prevents blind-tapping `ally_targets[0]` on a still-active `battle_main` screen under
         device lag — which otherwise taps the frontline servant sprite and opens the Buff & Debuff
@@ -1740,10 +1751,8 @@ class BattleRunner:
         deadline = time.monotonic() + timeout
         while not self._stop_event.is_set() and time.monotonic() < deadline:
             frame = self.device.capture()
-            if not self.vision.is_stage(frame, "battle_main"):
+            if self._is_target_selector_open(frame):
                 return True
-            if self._dismiss_stray_popup(frame, context="等待目标选择界面时"):
-                return False
             self._sleep(0.10)
         return False
 
@@ -1803,8 +1812,11 @@ class BattleRunner:
                 if self._stop_event.is_set():
                     return
                 if attempt > 0:
-                    self._emit("log", f"{step_prefix} 未检测到换人界面，正在重试...")
                     cur = self.device.capture()
+                    if self._is_target_selector_open(cur):
+                        modal_opened = True
+                        break
+                    self._emit("log", f"{step_prefix} 未检测到换人界面，正在重试...")
                     self._dismiss_stray_popup(cur, context="换人重试前")
                     if not self._is_master_skill_bar_open(cur, closed_bar_sig):
                         self._open_master_skill_bar(closed_bar_sig, step_prefix=step_prefix)
@@ -1904,11 +1916,14 @@ class BattleRunner:
                     if self._stop_event.is_set():
                         return
                     if attempt > 0:
+                        cur = self.device.capture()
+                        if self._is_target_selector_open(cur):
+                            selector_opened = True
+                            break
                         self._emit(
                             "log",
                             f"{step_prefix} 未检测到目标选择界面，正在重试触发技能...",
                         )
-                        cur = self.device.capture()
                         self._dismiss_stray_popup(cur, context="技能重试前")
                         if act.source == "master" and not self._is_master_skill_bar_open(
                             cur, closed_bar_sig
@@ -1931,7 +1946,23 @@ class BattleRunner:
                     return
 
                 self._sleep(0.12)
-                self.device.tap(*target_pt)
+                for tap_attempt in range(2):
+                    if self._stop_event.is_set():
+                        return
+                    if tap_attempt > 0:
+                        self._emit("log", f"{step_prefix} 目标选择界面未关闭，重试点击目标...")
+                    self.device.tap(*target_pt)
+                    self._sleep(0.22)
+                    confirm_deadline = time.monotonic() + 0.75
+                    selector_closed = False
+                    while not self._stop_event.is_set() and time.monotonic() < confirm_deadline:
+                        cur = self.device.capture()
+                        if not self.vision.detect_target_selector_open(cur):
+                            selector_closed = True
+                            break
+                        self._sleep(0.10)
+                    if selector_closed:
+                        break
             else:
                 if act.source == "master":
                     self._open_master_skill_bar(closed_bar_sig, step_prefix=step_prefix)

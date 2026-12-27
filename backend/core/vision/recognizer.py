@@ -677,6 +677,29 @@ class BattleVision:
         abs_rect = _offset_rect(roi_rect, local_rect)
         return ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
 
+    def detect_target_selector_open(self, frame: np.ndarray) -> bool:
+        """Detect whether an ally-target or order-change selector modal is currently open.
+
+        On FGO battle screens the centered 'Select Target / 対象を選択してください' modal sits
+        above the bottom-right Attack button (`attack.png` still matches ~0.99!), so checking
+        `not is_stage('battle_main')` alone misses it. The modal's diamond 'X' close button
+        (`x.png`) inside `target_select_close_x` matches ~0.99 vs <0.42 on battle_main.
+        """
+        x_tpl = self._ui_tpl("x.png")
+        if x_tpl is None:
+            return False
+        rois_cfg = self.mapper.layout.get("rois", {})
+        roi_name = (
+            "target_select_close_x" if "target_select_close_x" in rois_cfg else "modal_close_x"
+        )
+        roi_rect = self.mapper.get_roi(roi_name)
+        roi = crop_roi(frame, roi_rect)
+        base_scale = self.mapper.metrics.scale
+        for mul in (0.85, 1.0):
+            if match_template(roi, x_tpl, threshold=0.80, scale=base_scale * mul) is not None:
+                return True
+        return False
+
     def detect_battle_defeat_continue(self, frame: np.ndarray) -> bool:
         """Detect the party-wipe 'Continue / 续关' dialog (撤退する / 令呪を使う / 聖晶石を使う).
 
