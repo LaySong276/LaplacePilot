@@ -797,3 +797,107 @@ def test_ce_box_scan_budget_and_transient_unchanged_resilience(tmp_path: Path) -
         ),
     )
     assert res == "ok"
+
+
+def test_ce_filter_mlb_button_and_bottom_up_bond_filter_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CE MLB filter ticks '最大進化済み' (never '所持状況'), and bond filter jumps to bottom then scans up."""
+    from backend.core.vision.ocr import LocalOcrEngine
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+    base = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+
+    monkeypatch.setattr(LocalOcrEngine, "is_available", classmethod(lambda cls, server="JP": True))
+
+    # 1) When 強化状況 is peeking at bottom (abs_y=785), row_y=885 is clipped -> must return None (trigger scroll)
+    top_peeking_boxes = [
+        ("強化状況", (740, 595, 900, 625), 0.99),  # abs_cy = 175 + 610 = 785
+    ]
+    monkeypatch.setattr(
+        LocalOcrEngine, "read_boxes", classmethod(lambda cls, img, server="JP": top_peeking_boxes)
+    )
+    assert vision.find_ce_filter_mlb_button(base) is None
+
+    # 2) After 1 scroll: 強化状況 at abs_cy=403, 最大進化済み at abs (537, 503), 所持状況 at abs_cy=700
+    scrolled_mlb_boxes = [
+        ("強化状況", (740, 213, 900, 243), 0.99),       # abs_cy = 403
+        ("最大進化済み", (270, 310, 524, 346), 0.99),    # abs_cx = 537, abs_cy = 503
+        ("最大進化可能", (560, 310, 810, 346), 0.99),
+        ("所持状況", (740, 510, 900, 540), 0.99),       # abs_cy = 700
+        ("最大進化済み未所持", (260, 600, 530, 640), 0.99),  # abs_cy = 795 (must NEVER match)
+    ]
+    monkeypatch.setattr(
+        LocalOcrEngine, "read_boxes", classmethod(lambda cls, img, server="JP": scrolled_mlb_boxes)
+    )
+    mlb_hit = vision.find_ce_filter_mlb_button(base)
+    assert mlb_hit is not None
+    assert 500 <= mlb_hit[0][0] <= 575 and 485 <= mlb_hit[0][1] <= 525
+
+    # 3) If ONLY 所持状況 ('最大進化済み未所持' / '最大進化済み1枚以上所持') is visible -> must return None!
+    own_only_boxes = [
+        ("所持状況", (740, 213, 900, 243), 0.99),
+        ("最大進化済み未所持", (260, 310, 530, 346), 0.99),
+        ("最大進化済み1枚以上所持", (560, 310, 820, 346), 0.99),
+    ]
+    monkeypatch.setattr(
+        LocalOcrEngine, "read_boxes", classmethod(lambda cls, img, server="JP": own_only_boxes)
+    )
+    assert vision.find_ce_filter_mlb_button(base) is None
+
+    # 4) Bond CE filter: starts at top, drags scrollbar thumb to bottom, then swipes UPWARD to find 絆ポイント
+    f_modal_top = _draw_scrollbar_thumb(base, x1=1688, x2=1720, y1=159, y2=307)
+    f_modal_bot = _draw_scrollbar_thumb(base, x1=1688, x2=1720, y1=710, y2=858)
+    f_modal_up1 = _draw_scrollbar_thumb(base, x1=1688, x2=1720, y1=560, y2=708)
+    assert vision.is_filter_modal_at_top(f_modal_top) is True
+    assert vision.is_filter_modal_at_bottom(f_modal_top) is False
+    assert vision.is_filter_modal_at_bottom(f_modal_bot) is True
+
+    # Scripted frames:
+    # - open/reset/top: f_modal_top (★5 tapped)
+    # - _scroll_filter_modal_to_bottom captures f_modal_top -> drags thumb to y=860 -> captures f_modal_bot
+    # - bottom scan (scroll 0): no bond button -> swipes finger DOWN (320 -> 720, scrolling list UP)
+    # - upward scan (scroll 1): f_modal_up1 has '絆ポイント' -> clicks it & confirms!
+    ocr_calls = {"n": 0}
+
+    def _fake_read_boxes(_cls, _img, server="JP"):
+        ocr_calls["n"] += 1
+        if ocr_calls["n"] == 1:
+            return [("レアリティ", (740, 75, 900, 105), 0.99), ("★5", (215, 170, 295, 204), 0.99)]
+        if ocr_calls["n"] == 2:
+            # Very bottom page: other effect labels, no bond yet
+            return [("QP獲得量アップ", (215, 300, 450, 340), 0.99)]
+        # One step up from bottom: 2-line wrapped '絆ポイント' hit!
+        return [("絆ポイント", (215, 340, 420, 380), 0.99)]
+
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_fake_read_boxes))
+    # Give f_modal_up1 distinct grid content so unchanged check doesn't match f_modal_bot
+    f_modal_up1_diff = f_modal_up1.copy()
+    cv2.rectangle(f_modal_up1_diff, (300, 300), (900, 600), (90, 90, 90), -1)
+
+    driver = _ScriptedDriver(
+        [
+            base,             # tap box_filter_btn -> f_modal_top
+            f_modal_top,      # is_filter_modal_open + reset tap -> f_modal_top
+            f_modal_top,      # ★5 tap -> f_modal_top
+            f_modal_top,      # _scroll_filter_modal_to_bottom initial capture -> drags thumb -> f_modal_bot
+            f_modal_bot,      # bottom capture -> swipe finger DOWN (scroll UP) -> f_modal_up1_diff
+            f_modal_up1_diff, # upward scan hits '絆ポイント' -> tap -> confirm
+            f_modal_up1_diff,
+        ]
+    )
+    builder = TeamFormationBuilder(driver, cache)
+    monkeypatch.setattr(builder.team_vision, "is_filter_modal_open", lambda _f: True)
+    ok = builder._apply_bond_ce_box_filter(
+        TeamSyncConfig(bond_include_4star=False, action_delay_sec=0.01)
+    )
+    assert ok is True
+    # Verify swipe[0] dragged modal scrollbar thumb straight to bottom (x≈1704, y2>=850)
+    # and swipe[1] swiped finger DOWN (y1 < y2) to scroll the modal UPWARD!
+    assert len(driver.swipes) == 2
+    s0 = driver.swipes[0]
+    assert 1685 <= s0[0] <= 1725 and s0[0] == s0[2] and s0[3] >= 850
+    s1 = driver.swipes[1]
+    assert s1[1] < s1[3]

@@ -1112,18 +1112,40 @@ class TeamVision:
         cleaned = (text or "").strip().replace(" ", "").replace("\u3000", "").lower()
         if not cleaned:
             return False
-        # Explicitly reject '絆礼装 / 羁绊礼装 / 牵绊礼装' (Lv10 servant-exclusive CEs)
-        if any(bad in cleaned for bad in ("礼装", "禮裝", "礼裝", "装備")):
+        # Explicitly reject '絆礼装 / 羁绊礼装 / 牵绊礼装' (Lv10 servant-exclusive CEs) & headers
+        if any(
+            bad in cleaned
+            for bad in ("礼装", "禮裝", "礼裝", "装備", "装备", "種別", "种类", "所持", "持有")
+        ):
             return False
         has_bond = any(k in cleaned for k in ("絆", "羁绊", "牵绊", "羈絆", "牽絆"))
         if not has_bond:
             return False
-        # Accept '絆アップ', '絆up', '絆ポイント', '絆獲得', '牵绊提升', '羁绊加成', or standalone '絆'/'牵绊'/'羁绊'
+        # Accept standalone '絆'/'牵绊'/'羁绊' or JP/CN effect labels (including 2-line wraps)
         if cleaned in ("絆", "羁绊", "牵绊", "羈絆", "牽絆"):
             return True
         return any(
             k in cleaned
-            for k in ("アップ", "up", "ポイント", "獲得", "提升", "加成", "获得", "点数", "增加", "量")
+            for k in (
+                "アップ",
+                "up",
+                "ポイント",
+                "獲得",
+                "ボーナス",
+                "bonus",
+                "exp",
+                "増",
+                "增",
+                "提升",
+                "加成",
+                "获得",
+                "点数",
+                "增加",
+                "量",
+                "值",
+                "经验",
+                "經驗",
+            )
         )
 
     def find_ce_filter_bond_button(
@@ -1251,6 +1273,15 @@ class TeamVision:
         thumb = self.detect_scrollbar_thumb(frame, "filter_modal")
         return True if thumb is None else thumb[5]
 
+    def is_filter_modal_at_bottom(self, frame: np.ndarray) -> bool:
+        """Return True if the Filter modal's internal scrollbar thumb sits at the very bottom."""
+        thumb = self.detect_scrollbar_thumb(frame, "filter_modal")
+        if thumb is None:
+            return True
+        _, thumb_y2, _, _, track_bottom_y, _ = thumb
+        tol = max(10, round(24 * self.mapper.metrics.scale))
+        return thumb_y2 >= track_bottom_y - tol
+
     def is_box_scrolled_to_top(self, frame: np.ndarray, *, is_ce: bool = False) -> bool:
         """Return True if Servant Box or CE Box is already at the top (or has no scrollbar)."""
         thumb = self.detect_scrollbar_thumb(frame, "ce_box" if is_ce else "servant_box")
@@ -1349,8 +1380,8 @@ class TeamVision:
             anchor_tag = f"稀有度锚定★{rarity}"
 
         if row_y is not None:
-            vis_y1 = modal_rect[1] + round(140 * scale)
-            vis_y2 = modal_rect[3] - round(135 * scale)
+            vis_y1 = modal_rect[1] + round(165 * scale)
+            vis_y2 = modal_rect[3] - round(190 * scale)
             if vis_y1 <= row_y <= vis_y2:
                 col_x, _ = self.mapper.map_point(
                     (FILTER_GRID_COL_XS[FILTER_RARITY_COL_IDX[rarity]], 362), "center"
@@ -1446,11 +1477,126 @@ class TeamVision:
 
         if row0_y is not None:
             target_y = row0_y + round(target_row * 120 * scale)
-            vis_y1 = modal_rect[1] + round(140 * scale)
-            vis_y2 = modal_rect[3] - round(135 * scale)
+            vis_y1 = modal_rect[1] + round(165 * scale)
+            vis_y2 = modal_rect[3] - round(190 * scale)
             if vis_y1 <= target_y <= vis_y2:
                 col_x, _ = self.mapper.map_point((FILTER_GRID_COL_XS[target_col], 600), "center")
                 return (col_x, target_y), anchor_tag
+        return None
+
+    def find_ce_filter_mlb_button(
+        self, frame: np.ndarray
+    ) -> tuple[tuple[int, int], str] | None:
+        """Locate '最大進化済み / 已最大进化' under '強化状況 / 强化状况' in the CE Filter modal.
+
+        Strictly avoids the lower '所持状況' buttons ('最大進化済み未所持', '1枚以上所持', etc.).
+        """
+        if not LocalOcrEngine.is_available(self.server):
+            return None
+        modal_rect = self.mapper.get_roi("box_filter_modal")
+        modal_roi = crop_roi(frame, modal_rect)
+        if modal_roi.size == 0:
+            return None
+        scale = max(0.2, self.mapper.metrics.scale)
+        mh = modal_roi.shape[0]
+        body_y1 = int(mh * 0.14)
+        body_y2 = int(mh * 0.85)
+        body_roi = modal_roi[body_y1:body_y2, :]
+        if body_roi.size == 0:
+            return None
+
+        boxes = LocalOcrEngine.read_boxes(body_roi, server=self.server)
+        if not boxes:
+            return None
+
+        enh_header_cy: int | None = None
+        own_header_cy: int | None = None
+        for text, rect, _score in boxes:
+            cleaned = self._clean_filter_ocr_text(text)
+            cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
+            if any(kw in cleaned for kw in ("強化状況", "强化状况", "強化狀況")):
+                enh_header_cy = cy
+            elif any(kw in cleaned for kw in ("所持状況", "持有状况", "所持狀況")):
+                own_header_cy = cy
+
+        exact_mlb = {
+            "最大進化済み",
+            "最大進化済",
+            "最大進化のみ",
+            "最大进化済み",
+            "最大进化済",
+            "已最大进化",
+            "已最大進化",
+            "最大解放済み",
+            "最大解放済",
+            "已最大解放",
+            "最大解放",
+        }
+        reject_substrings = (
+            "所持",
+            "持有",
+            "枚",
+            "张",
+            "張",
+            "以上",
+            "可能",
+            "未進化",
+            "未进化",
+            "未解放",
+            "強化",
+            "强化",
+            "未",
+        )
+        sibling_row1 = {
+            "最大進化可能",
+            "進化可能",
+            "未進化",
+            "能最大进化",
+            "能进化",
+            "未进化",
+            "可最大进化",
+            "可进化",
+        }
+
+        sibling_ys: list[int] = []
+        for text, rect, _score in boxes:
+            cleaned = self._clean_filter_ocr_text(text)
+            if not cleaned:
+                continue
+            cx = modal_rect[0] + (rect[0] + rect[2]) // 2
+            cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
+
+            # Never touch buttons below the '所持状況 / 持有状况' section divider
+            if own_header_cy is not None and cy >= own_header_cy - round(10 * scale):
+                continue
+            if enh_header_cy is not None and not (
+                enh_header_cy < cy <= enh_header_cy + round(190 * scale)
+            ):
+                continue
+
+            if cleaned in exact_mlb and not any(bad in cleaned for bad in reject_substrings):
+                return (cx, cy), text
+
+            if cleaned in sibling_row1:
+                sibling_ys.append(cy)
+
+        # Geometric anchor fallback from '強化状況' header or sibling Row-1 buttons (x=537, +100px)
+        row_y: int | None = None
+        anchor_tag = ""
+        if sibling_ys:
+            row_y = round(sum(sibling_ys) / len(sibling_ys))
+            anchor_tag = "强化行锚定:最大進化済み"
+        elif enh_header_cy is not None:
+            row_y = enh_header_cy + round(100 * scale)
+            anchor_tag = "强化标题锚定:最大進化済み"
+
+        if row_y is not None:
+            vis_y1 = modal_rect[1] + round(165 * scale)
+            vis_y2 = modal_rect[3] - round(190 * scale)
+            above_own = own_header_cy is None or row_y < own_header_cy - round(25 * scale)
+            if vis_y1 <= row_y <= vis_y2 and above_own:
+                col_x, _ = self.mapper.map_point((537, 503), "center")
+                return (col_x, row_y), anchor_tag
         return None
 
     def detect_team_slot_ce_id(
@@ -2091,6 +2237,47 @@ class TeamFormationBuilder:
         if thumb is None or thumb[5]:
             return modal_frame
 
+    def _scroll_filter_modal_to_bottom(
+        self, cfg: TeamSyncConfig, frame: np.ndarray
+    ) -> np.ndarray:
+        """Jump the open Filter modal's internal list straight to the very bottom."""
+        modal_frame = frame
+        thumb = self.team_vision.detect_scrollbar_thumb(modal_frame, "filter_modal")
+        if thumb is None or self.team_vision.is_filter_modal_at_bottom(modal_frame):
+            return modal_frame
+
+        # 1) Fast path: drag the modal scrollbar thumb straight to track bottom in one gesture
+        thumb_y1, thumb_y2, thumb_cx, _, track_bottom_y, _ = thumb
+        thumb_cy = (thumb_y1 + thumb_y2) // 2
+        self.device.swipe(thumb_cx, thumb_cy, thumb_cx, track_bottom_y, duration_ms=420)
+        self._sleep(max(0.45, cfg.action_delay_sec))
+        modal_frame = self.device.capture()
+        if self.team_vision.is_filter_modal_at_bottom(modal_frame):
+            return modal_frame
+
+        # 2) Fallback: large upward-finger swipes until scrollbar hits bottom or 2 unchanged frames
+        prev_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
+        unchanged_streak = 0
+        for _ in range(10):
+            if self._stop_event.is_set():
+                break
+            sx, sy1 = self.device.mapper.map_point((960, 825), "center")
+            _, sy2 = self.device.mapper.map_point((960, 235), "center")
+            self.device.swipe(sx, sy1, sx, sy2, duration_ms=340)
+            self._sleep(max(0.40, cfg.action_delay_sec))
+            modal_frame = self.device.capture()
+            if self.team_vision.is_filter_modal_at_bottom(modal_frame):
+                break
+            cur_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
+            if self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
+                unchanged_streak += 1
+                if unchanged_streak >= 2:
+                    break
+            else:
+                unchanged_streak = 0
+            prev_sig = cur_sig
+        return modal_frame
+
         # 1) Fast path: drag the modal scrollbar thumb straight to track top in a single gesture
         thumb_y1, thumb_y2, thumb_cx, track_top_y, _, _ = thumb
         thumb_cy = (thumb_y1 + thumb_y2) // 2
@@ -2099,6 +2286,47 @@ class TeamFormationBuilder:
         modal_frame = self.device.capture()
         if self.team_vision.is_filter_modal_at_top(modal_frame):
             return modal_frame
+
+    def _scroll_filter_modal_to_bottom(
+        self, cfg: TeamSyncConfig, frame: np.ndarray
+    ) -> np.ndarray:
+        """Jump the open Filter modal's internal list straight to the very bottom."""
+        modal_frame = frame
+        thumb = self.team_vision.detect_scrollbar_thumb(modal_frame, "filter_modal")
+        if thumb is None or self.team_vision.is_filter_modal_at_bottom(modal_frame):
+            return modal_frame
+
+        # 1) Fast path: drag the modal scrollbar thumb straight to track bottom in one gesture
+        thumb_y1, thumb_y2, thumb_cx, _, track_bottom_y, _ = thumb
+        thumb_cy = (thumb_y1 + thumb_y2) // 2
+        self.device.swipe(thumb_cx, thumb_cy, thumb_cx, track_bottom_y, duration_ms=420)
+        self._sleep(max(0.45, cfg.action_delay_sec))
+        modal_frame = self.device.capture()
+        if self.team_vision.is_filter_modal_at_bottom(modal_frame):
+            return modal_frame
+
+        # 2) Fallback: large upward-finger swipes until scrollbar hits bottom or 2 unchanged frames
+        prev_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
+        unchanged_streak = 0
+        for _ in range(10):
+            if self._stop_event.is_set():
+                break
+            sx, sy1 = self.device.mapper.map_point((960, 825), "center")
+            _, sy2 = self.device.mapper.map_point((960, 235), "center")
+            self.device.swipe(sx, sy1, sx, sy2, duration_ms=340)
+            self._sleep(max(0.40, cfg.action_delay_sec))
+            modal_frame = self.device.capture()
+            if self.team_vision.is_filter_modal_at_bottom(modal_frame):
+                break
+            cur_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
+            if self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
+                unchanged_streak += 1
+                if unchanged_streak >= 2:
+                    break
+            else:
+                unchanged_streak = 0
+            prev_sig = cur_sig
+        return modal_frame
 
         # 2) Reliable fallback: downward-finger swipes inside modal body until top or unchanged
         prev_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
@@ -2115,6 +2343,47 @@ class TeamFormationBuilder:
             cur_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
             if self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
                 break
+            prev_sig = cur_sig
+        return modal_frame
+
+    def _scroll_filter_modal_to_bottom(
+        self, cfg: TeamSyncConfig, frame: np.ndarray
+    ) -> np.ndarray:
+        """Jump the open Filter modal's internal list straight to the very bottom."""
+        modal_frame = frame
+        thumb = self.team_vision.detect_scrollbar_thumb(modal_frame, "filter_modal")
+        if thumb is None or self.team_vision.is_filter_modal_at_bottom(modal_frame):
+            return modal_frame
+
+        # 1) Fast path: drag the modal scrollbar thumb straight to track bottom in one gesture
+        thumb_y1, thumb_y2, thumb_cx, _, track_bottom_y, _ = thumb
+        thumb_cy = (thumb_y1 + thumb_y2) // 2
+        self.device.swipe(thumb_cx, thumb_cy, thumb_cx, track_bottom_y, duration_ms=420)
+        self._sleep(max(0.45, cfg.action_delay_sec))
+        modal_frame = self.device.capture()
+        if self.team_vision.is_filter_modal_at_bottom(modal_frame):
+            return modal_frame
+
+        # 2) Fallback: large upward-finger swipes until scrollbar hits bottom or 2 unchanged frames
+        prev_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
+        unchanged_streak = 0
+        for _ in range(10):
+            if self._stop_event.is_set():
+                break
+            sx, sy1 = self.device.mapper.map_point((960, 825), "center")
+            _, sy2 = self.device.mapper.map_point((960, 235), "center")
+            self.device.swipe(sx, sy1, sx, sy2, duration_ms=340)
+            self._sleep(max(0.40, cfg.action_delay_sec))
+            modal_frame = self.device.capture()
+            if self.team_vision.is_filter_modal_at_bottom(modal_frame):
+                break
+            cur_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
+            if self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
+                unchanged_streak += 1
+                if unchanged_streak >= 2:
+                    break
+            else:
+                unchanged_streak = 0
             prev_sig = cur_sig
         return modal_frame
 
@@ -2214,29 +2483,34 @@ class TeamFormationBuilder:
         class_key: str | None,
         rarity: int | None,
         cfg: TeamSyncConfig,
-    ) -> None:
-        """Reset Box filter to top and apply rarity-first, OCR-verified rarity & class filters."""
+        require_mlb: bool = False,
+    ) -> bool:
+        """Reset Box filter to top and apply rarity-first, OCR-verified rarity/class/MLB filters.
+
+        Returns True if the CE MLB filter ('最大進化済み / 已最大进化') was applied in-game.
+        """
         if not cfg.use_box_filter:
-            return
+            return False
         cur_box = self.device.capture()
         has_active_filter = self.team_vision.is_box_filter_active(cur_box)
-        if class_key is None and rarity is None and not has_active_filter:
-            return
+        if class_key is None and rarity is None and not require_mlb and not has_active_filter:
+            return False
 
         modal_frame = self._open_and_reset_filter_modal(cfg)
         if modal_frame is None or self._stop_event.is_set():
-            return
+            return False
 
         ocr_ready = LocalOcrEngine.is_available(self.team_vision.server)
         applied_parts: list[str] = []
+        mlb_filter_applied = False
 
-        # 1) Always select rarity FIRST (e.g. 5★) before class/effect rows
+        # 1) Always select rarity FIRST (e.g. 5★) before class/enhancement/effect rows
         if rarity is not None:
             rar_clicked = False
             if ocr_ready:
                 for r_scroll in range(2):
                     if self._stop_event.is_set():
-                        return
+                        return False
                     cur_modal = self.device.capture() if r_scroll > 0 else modal_frame
                     rar_hit = self.team_vision.find_filter_rarity_button(cur_modal, rarity)
                     if rar_hit is not None:
@@ -2269,14 +2543,43 @@ class TeamFormationBuilder:
                     applied_parts.append(f"{rarity}★(坐标)")
                     self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
 
-        # 2) Select Servant class via OCR + grid-anchor (scroll down modal if pushed down)
+        # 2) For CE Box with MLB required, also tick '最大進化済み / 已最大进化' under '強化状況'
+        if require_mlb and class_key is None and ocr_ready:
+            prev_mlb_sig: np.ndarray | None = None
+            for mlb_scroll in range(4):
+                if self._stop_event.is_set():
+                    return False
+                cur_modal = self.device.capture() if mlb_scroll > 0 else modal_frame
+                mlb_hit = self.team_vision.find_ce_filter_mlb_button(cur_modal)
+                if mlb_hit is not None:
+                    (px, py), lbl = mlb_hit
+                    self.device.tap(px, py)
+                    applied_parts.append(f"最大进化(OCR:{lbl})")
+                    mlb_filter_applied = True
+                    self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
+                    break
+                cur_mlb_sig = self.team_vision.grid_signature(
+                    cur_modal, roi_name="box_filter_modal"
+                )
+                if mlb_scroll > 0 and self.team_vision.is_grid_unchanged(
+                    prev_mlb_sig, cur_mlb_sig
+                ):
+                    break
+                prev_mlb_sig = cur_mlb_sig
+                if mlb_scroll < 3:
+                    sx, sy1 = self.device.mapper.map_point((960, 740), "center")
+                    _, sy2 = self.device.mapper.map_point((960, 420), "center")
+                    self.device.swipe(sx, sy1, sx, sy2, duration_ms=380)
+                    self._sleep(max(0.40, cfg.action_delay_sec))
+
+        # 3) Select Servant class via OCR + grid-anchor (scroll down modal if pushed down)
         if class_key is not None:
             cls_clicked = False
             if ocr_ready:
                 prev_m_sig: np.ndarray | None = None
                 for m_scroll in range(4):
                     if self._stop_event.is_set():
-                        return
+                        return False
                     cur_modal = self.device.capture() if m_scroll > 0 else modal_frame
                     cls_hit = self.team_vision.find_filter_class_button(cur_modal, class_key)
                     if cls_hit is not None:
@@ -2331,6 +2634,7 @@ class TeamFormationBuilder:
         )
         self.device.tap(cx, cy)
         self._sleep(max(0.70, cfg.action_delay_sec))
+        return mlb_filter_applied
 
     def _scroll_box_down(
         self, cfg: TeamSyncConfig, *, is_ce: bool = False, firm: bool = False
@@ -2510,10 +2814,18 @@ class TeamFormationBuilder:
                 )
             return "error"
 
+        mlb_filter_applied = False
         if not skip_filter:
             _, rarity = self.team_vision.resolve_entity_filter_meta("equip", ce_id)
-            self._apply_box_filter(class_key=None, rarity=rarity, cfg=cfg)
+            mlb_filter_applied = self._apply_box_filter(
+                class_key=None,
+                rarity=rarity,
+                cfg=cfg,
+                require_mlb=require_mlb,
+            )
         self._scroll_box_to_top(cfg, is_ce=True)
+        # When FGO's own '最大進化済み' filter is active, every displayed CE is guaranteed MLB
+        check_mlb_in_box = bool(require_mlb and not mlb_filter_applied)
 
         scroll_limit = (
             max_scrolls_override
@@ -2529,7 +2841,7 @@ class TeamFormationBuilder:
                 return "error"
             cur_frame = self.device.capture()
             outcome = self.team_vision.find_ce_in_box(
-                cur_frame, ce_id, require_mlb=require_mlb
+                cur_frame, ce_id, require_mlb=check_mlb_in_box
             )
             best_seen_score = max(best_seen_score, outcome.best_raw_score)
             saw_non_mlb = saw_non_mlb or outcome.found_non_mlb
@@ -2683,13 +2995,16 @@ class TeamFormationBuilder:
                     self.device.tap(*rar_pt)
                     self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
 
-        # Locate & tap the '絆アップ / 牵绊提升' effect toggle inside the scrollable filter modal
+        # Jump straight to the very bottom of the tall CE Filter modal (where '絆アップ / 牵绊提升'
+        # resides near the end of '効果'), then step UPWARD smoothly until matched or top reached.
+        modal_frame = self._scroll_filter_modal_to_bottom(cfg, self.device.capture())
         bond_clicked = False
         prev_modal_sig: np.ndarray | None = None
-        for modal_scroll in range(5):
+        unchanged_streak = 0
+        for modal_scroll in range(12):
             if self._stop_event.is_set():
                 return False
-            cur_modal = self.device.capture()
+            cur_modal = modal_frame if modal_scroll == 0 else self.device.capture()
             hit = self.team_vision.find_ce_filter_bond_button(cur_modal)
             if hit is not None:
                 (bx, by), label = hit
@@ -2698,13 +3013,20 @@ class TeamFormationBuilder:
                 self._sleep(cfg.action_delay_sec)
                 bond_clicked = True
                 break
+            if modal_scroll > 0 and self.team_vision.is_filter_modal_at_top(cur_modal):
+                break
             cur_sig = self.team_vision.grid_signature(cur_modal, roi_name="box_filter_modal")
             if modal_scroll > 0 and self.team_vision.is_grid_unchanged(prev_modal_sig, cur_sig):
-                break
+                unchanged_streak += 1
+                if unchanged_streak >= 2:
+                    break
+            else:
+                unchanged_streak = 0
             prev_modal_sig = cur_sig
-            if modal_scroll < 4:
-                sx, sy1 = self.device.mapper.map_point((960, 760), "center")
-                _, sy2 = self.device.mapper.map_point((960, 420), "center")
+            if modal_scroll < 11:
+                # Swipe finger DOWN to scroll the modal list UPWARD half a screen at a time
+                sx, sy1 = self.device.mapper.map_point((960, 320), "center")
+                _, sy2 = self.device.mapper.map_point((960, 720), "center")
                 self.device.swipe(sx, sy1, sx, sy2, duration_ms=420)
                 self._sleep(max(0.45, cfg.action_delay_sec))
 
