@@ -124,6 +124,16 @@ class CoordinateMapper:
             entry = entry[index]
         return self.map_point(entry["pos"], entry.get("anchor"))
 
+    def get_group_point(self, group_name: str, key: str) -> tuple[int, int] | None:
+        """Resolve a keyed point entry inside a dict point group (e.g. `box_filter_classes`)."""
+        group = self.layout.get("points", {}).get(group_name)
+        if not isinstance(group, dict):
+            return None
+        entry = group.get(str(key))
+        if not isinstance(entry, dict) or "pos" not in entry:
+            return None
+        return self.map_point(entry["pos"], entry.get("anchor"))
+
     def get_roi(self, name: str, index: int | None = None) -> Rect:
         entry = self.layout["rois"][name]
         if index is not None:

@@ -20,7 +20,7 @@ from backend.config import PROJECT_ROOT, AppSettings, ServerRegion
 from backend.core.atlas import import_laplace_share
 from backend.core.chaldea_browser import ChaldeaSite, detect_default_chaldea_site
 from backend.core.device import AdbClient, AdbDeviceDriver, AdbError, resolve_adb_path
-from backend.core.engine import RunConfig
+from backend.core.engine import RunConfig, SupportPolicy, TeamSyncConfig
 from backend.core.laplace import LaplaceDecodeError, recompute_assist_and_team_check
 from backend.core.laplace.models import BattlePlan, CardMissPolicy
 from backend.core.plan_store import PersistedSettings, PlanSummary
@@ -74,6 +74,17 @@ class StartEngineRequest(BaseModel):
     clear_ap_after_target: bool = False
     stop_on_full_bond: bool = True
     on_card_miss: CardMissPolicy | None = None
+
+
+class StartTeamSyncRequest(BaseModel):
+    plan_id: str = Field(min_length=1)
+    support_policy: SupportPolicy | None = None
+    sync_ce: bool | None = None
+    respect_member_ce_toggle: bool | None = None
+    require_mlb_ce: bool | None = None
+    sync_mystic_code: bool | None = None
+    keep_empty_slot_servants: bool | None = None
+    use_box_filter: bool = True
 
 
 class ApplyUpdateRequest(BaseModel):
@@ -389,12 +400,18 @@ def create_app(
                 raise RuntimeError("当前未连接任何 ADB 设备")
             runner = ctx.runner
             runner_active = runner is not None and runner.is_running()
-            if runner_active:
+            builder = ctx.team_builder
+            builder_active = builder is not None and builder.is_running()
+            if runner_active or builder_active:
                 frame = dev.last_frame()
                 if frame is None:
                     frame = dev.capture()
                 if overlay:
-                    boxes = runner.last_preview_boxes()
+                    boxes = (
+                        runner.last_preview_boxes()
+                        if runner_active and runner is not None
+                        else (builder.last_preview_boxes() if builder is not None else [])
+                    )
                     if boxes:
                         frame = render_overlay(frame, boxes)
             else:
@@ -477,6 +494,85 @@ def create_app(
     async def stop_engine() -> dict[str, Any]:
         return ctx.stop_battle().to_dict()
 
+    @app.get("/api/engine/team-sync/status")
+    async def get_team_sync_status() -> dict[str, Any]:
+        return ctx.team_sync_status().to_dict()
+
+    @app.post("/api/engine/team-sync/start")
+    async def start_team_sync(req: StartTeamSyncRequest) -> dict[str, Any]:
+        plan = ctx.plan_store.get(req.plan_id)
+        if plan is None:
+            raise HTTPException(status_code=404, detail=f"未找到剧本 '{req.plan_id}'")
+
+        # Merge request overrides onto the plan's persisted auto_team config and save back locally
+        stored_cfg = plan.auto_team
+        eff_support_policy: SupportPolicy = (
+            req.support_policy if req.support_policy is not None else stored_cfg.support_policy
+        )
+        eff_sync_ce = req.sync_ce if req.sync_ce is not None else stored_cfg.sync_ce
+        eff_respect_toggle = (
+            req.respect_member_ce_toggle
+            if req.respect_member_ce_toggle is not None
+            else stored_cfg.respect_member_ce_toggle
+        )
+        eff_require_mlb = (
+            req.require_mlb_ce if req.require_mlb_ce is not None else stored_cfg.require_mlb_ce
+        )
+        eff_sync_mc = (
+            req.sync_mystic_code
+            if req.sync_mystic_code is not None
+            else stored_cfg.sync_mystic_code
+        )
+        eff_keep_empty = (
+            req.keep_empty_slot_servants
+            if req.keep_empty_slot_servants is not None
+            else stored_cfg.keep_empty_slot_servants
+        )
+
+        # If user switched this plan to self_replace ("取消助战"), clear is_support on the plan so
+        # subsequent farming pre-battle checks stay consistent with the synced self-party formation.
+        if eff_support_policy == "self_replace" and any(m.is_support for m in plan.team):
+            for m in plan.team:
+                m.is_support = False
+                m.support_type = "none"
+            plan = recompute_assist_and_team_check(
+                plan,
+                inferred_from_share=False,
+                preserve_policies=True,
+            )
+
+        plan.auto_team = plan.auto_team.model_copy(
+            update={
+                "support_policy": eff_support_policy,
+                "sync_ce": eff_sync_ce,
+                "respect_member_ce_toggle": eff_respect_toggle,
+                "require_mlb_ce": eff_require_mlb,
+                "sync_mystic_code": eff_sync_mc,
+                "keep_empty_slot_servants": eff_keep_empty,
+            }
+        )
+        plan = ctx.plan_store.save(plan)
+
+        ctx.monitor_hub.bind_loop(asyncio.get_running_loop())
+        sync_cfg = TeamSyncConfig(
+            support_policy=eff_support_policy,
+            sync_ce=eff_sync_ce,
+            respect_member_ce_toggle=eff_respect_toggle,
+            require_mlb_ce=eff_require_mlb,
+            sync_mystic_code=eff_sync_mc,
+            keep_empty_slot_servants=eff_keep_empty,
+            use_box_filter=req.use_box_filter,
+        )
+        try:
+            status = ctx.start_team_sync(plan, sync_cfg)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return status.to_dict()
+
+    @app.post("/api/engine/team-sync/stop")
+    async def stop_team_sync() -> dict[str, Any]:
+        return ctx.stop_team_sync().to_dict()
+
     @app.get("/api/logs/summary")
     async def get_logs_summary() -> dict[str, Any]:
         return {"entry_count": ctx.debug_logs.count()}
@@ -515,6 +611,7 @@ def create_app(
                 "type": "status",
                 "message": "实时监控通道已连接",
                 "status": ctx.engine_status().to_dict(),
+                "team_sync_status": ctx.team_sync_status().to_dict(),
             }
         )
         try:
@@ -580,8 +677,10 @@ def create_app(
 
     @app.post("/api/updater/apply")
     async def updater_apply(req: ApplyUpdateRequest) -> dict[str, Any]:
-        if ctx.runner is not None and ctx.runner.is_running():
-            raise HTTPException(status_code=400, detail="请先停止正在运行的刷本任务后再执行更新")
+        if (ctx.runner is not None and ctx.runner.is_running()) or ctx.is_team_sync_running():
+            raise HTTPException(
+                status_code=400, detail="请先停止正在运行的刷本或自动配队任务后再执行更新"
+            )
         rt = ctx.runtime_settings()
         try:
             prog = ctx.updater.start_apply(

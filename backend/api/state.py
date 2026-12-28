@@ -16,7 +16,14 @@ from backend.core.atlas import AtlasService
 from backend.core.chaldea_browser import ChaldeaBrowserManager
 from backend.core.debug_log import DebugLogStore
 from backend.core.device import AdbDeviceDriver, DeviceStats
-from backend.core.engine import BattleRunner, EngineStatus, RunConfig
+from backend.core.engine import (
+    BattleRunner,
+    EngineStatus,
+    RunConfig,
+    TeamFormationBuilder,
+    TeamSyncConfig,
+    TeamSyncStatus,
+)
 from backend.core.laplace.models import (
     BattlePlan,
     EnemyTargetAction,
@@ -70,6 +77,7 @@ class AppContext:
         self.settings_store = SettingsStore(self.base_settings.data_dir / "settings.json")
         self.device: AdbDeviceDriver | None = None
         self.runner: BattleRunner | None = None
+        self.team_builder: TeamFormationBuilder | None = None
         self.monitor_hub = MonitorHub()
         self.debug_logs = DebugLogStore(logs_dir=self.base_settings.logs_dir)
         self.debug_logs.attach_python_logger("backend")
@@ -86,6 +94,14 @@ class AppContext:
 
     def is_farming_running(self) -> bool:
         return self.runner is not None and self.runner.is_running()
+
+    def team_sync_status(self) -> TeamSyncStatus:
+        if self.team_builder is None:
+            return TeamSyncStatus()
+        return self.team_builder.status()
+
+    def is_team_sync_running(self) -> bool:
+        return self.team_builder is not None and self.team_builder.is_running()
 
     def _run_deferred_chaldea_preload_if_idle(self) -> None:
         if self.is_farming_running():
@@ -124,11 +140,18 @@ class AppContext:
             if state in ("finished", "idle", "paused_alert", "error"):
                 self._run_deferred_chaldea_preload_if_idle()
 
+    def _handle_team_sync_event(self, payload: dict[str, Any]) -> None:
+        self.debug_logs.record_runner_event(payload)
+        if payload.get("type") != "debug":
+            self.monitor_hub.publish_from_thread(payload)
+
     def start_battle(self, plan: BattlePlan, run_cfg: RunConfig) -> EngineStatus:
         if self.device is None or not self.device.stats().connected:
             raise RuntimeError("请先在顶部连接 ADB 设备后再启动刷本")
         if self.runner is not None and self.runner.is_running():
             raise RuntimeError("已有刷本任务正在运行中")
+        if self.is_team_sync_running():
+            raise RuntimeError("自动配队正在执行中，请等待完成或停止后再启动刷本")
         self.debug_logs.record(
             "INFO",
             "api.engine",
@@ -146,6 +169,31 @@ class AppContext:
             on_event=self._handle_runner_event,
         )
         return self.runner.start(plan, run_cfg)
+
+    def start_team_sync(self, plan: BattlePlan, cfg: TeamSyncConfig) -> TeamSyncStatus:
+        if self.device is None or not self.device.stats().connected:
+            raise RuntimeError("请先在顶部连接 ADB 设备后再启动自动配队")
+        if self.is_farming_running():
+            raise RuntimeError("当前正在运行刷本任务，请先停止刷本后再使用自动配队")
+        if self.is_team_sync_running():
+            raise RuntimeError("自动配队任务已在运行中")
+        self.debug_logs.record(
+            "INFO",
+            "api.team_sync",
+            f"启动自动配队请求: plan={plan.name} (id={plan.plan_id}, server={plan.server})",
+            detail={"team_sync_config": asdict(cfg)},
+        )
+        self.team_builder = TeamFormationBuilder(
+            self.device,
+            self.atlas_service().cache,
+            on_event=self._handle_team_sync_event,
+        )
+        return self.team_builder.start(plan, cfg)
+
+    def stop_team_sync(self) -> TeamSyncStatus:
+        if self.team_builder is None:
+            return TeamSyncStatus()
+        return self.team_builder.stop()
 
     def build_plan_debug_snapshot(self, plan_id: str | None) -> dict[str, Any] | None:
         target_id = plan_id or self.engine_status().plan_id

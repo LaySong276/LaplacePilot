@@ -919,6 +919,27 @@ class BattleVision:
         else:
             roi = roi_raw
 
+        def _score_with_color(
+            crop: np.ndarray, hit: tuple[float, Rect]
+        ) -> tuple[float, float, float]:
+            cc = float(hit[0])
+            lx1, ly1, lx2, ly2 = hit[1]
+            patch = roi[ly1:ly2, lx1:lx2]
+            if patch.size == 0:
+                return cc, cc, cc
+            interp = (
+                cv2.INTER_AREA
+                if patch.shape[1] <= crop.shape[1] and patch.shape[0] <= crop.shape[0]
+                else cv2.INTER_LINEAR
+            )
+            cr_res = cv2.resize(crop, (patch.shape[1], patch.shape[0]), interpolation=interp)
+            mae = float(
+                np.mean(np.abs(patch.astype(np.float32) - cr_res.astype(np.float32)))
+            )
+            color_sim = max(0.0, 1.0 - mae / 128.0)
+            combined = 0.55 * cc + 0.45 * color_sim
+            return cc, color_sim, combined
+
         best_score = 0.0
         for p in narrow_paths.values():
             tpl = load_image(p)
@@ -929,29 +950,26 @@ class BattleVision:
             for sc in (2.0, 1.85, 2.15):
                 hit = match_template(roi, crop, threshold=0.25, scale=sc)
                 if hit is not None:
-                    best_score = max(best_score, float(hit[0]))
-                    if best_score >= 0.72:
+                    cc, color_sim, combined = _score_with_color(crop, hit)
+                    best_score = max(best_score, combined)
+                    if cc >= 0.62 and color_sim >= 0.65:
                         return True, round(best_score, 3)
-            if best_score >= 0.62:
-                return True, round(best_score, 3)
 
-        if best_score < 0.62:
-            for p in face_paths.values():
-                tpl = load_image(p)
-                if tpl is None:
-                    continue
-                h, w = tpl.shape[:2]
-                crop = tpl[int(h * 0.20) : int(h * 0.80), int(w * 0.18) : int(w * 0.82)]
-                for sc in (2.3, 2.1, 2.5):
-                    hit = match_template(roi, crop, threshold=0.25, scale=sc)
-                    if hit is not None:
-                        best_score = max(best_score, float(hit[0]))
-                        if best_score >= 0.72:
-                            return True, round(best_score, 3)
-                if best_score >= 0.62:
-                    return True, round(best_score, 3)
+        for p in face_paths.values():
+            tpl = load_image(p)
+            if tpl is None:
+                continue
+            h, w = tpl.shape[:2]
+            crop = tpl[int(h * 0.20) : int(h * 0.80), int(w * 0.18) : int(w * 0.82)]
+            for sc in (2.3, 2.1, 2.5):
+                hit = match_template(roi, crop, threshold=0.25, scale=sc)
+                if hit is not None:
+                    cc, color_sim, combined = _score_with_color(crop, hit)
+                    best_score = max(best_score, combined)
+                    if cc >= 0.72 and color_sim >= 0.68 and combined >= 0.71:
+                        return True, round(best_score, 3)
 
-        return best_score >= 0.62, round(best_score, 3)
+        return False, round(best_score, 3)
 
     def verify_team_ce(
         self, frame: np.ndarray, slot: int, ce_id: int

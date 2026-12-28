@@ -90,6 +90,64 @@ points:
     - { pos: [942, 190], anchor: classIcon }
     - { pos: [1042, 190], anchor: classIcon }
 
+  # Auto-Team Formation Builder points (1920x1080 calibrated on live JP)
+  team_servant_slots:
+    - { pos: [200, 440], anchor: center }
+    - { pos: [498, 440], anchor: center }
+    - { pos: [796, 440], anchor: center }
+    - { pos: [1123, 440], anchor: center }
+    - { pos: [1421, 440], anchor: center }
+    - { pos: [1719, 440], anchor: center }
+
+  team_ce_slots:
+    - { pos: [200, 745], anchor: center }
+    - { pos: [498, 745], anchor: center }
+    - { pos: [796, 745], anchor: center }
+    - { pos: [1123, 745], anchor: center }
+    - { pos: [1421, 745], anchor: center }
+    - { pos: [1719, 745], anchor: center }
+
+  team_mc_btn:             { pos: [140, 1018], anchor: left }
+  team_party_swap_btn:     { pos: [336, 1018], anchor: left }
+  team_party_swap_cancel:  { pos: [212, 1018], anchor: left }
+  team_party_swap_confirm: { pos: [1760, 1005], anchor: start }
+  box_filter_btn:          { pos: [1458, 192], anchor: classIcon }
+  box_decide_btn:          { pos: [1700, 455], anchor: center }
+  box_remove_btn:          { pos: [260, 895], anchor: center }
+  box_back_btn:            { pos: [135, 64], anchor: left }
+  box_filter_reset_btn:    { pos: [338, 952], anchor: center }
+  box_filter_cancel_btn:   { pos: [1229, 952], anchor: center }
+  box_filter_confirm_btn:  { pos: [1582, 952], anchor: center }
+  mc_select_decide_btn:    { pos: [135, 64], anchor: left }
+  mc_select_back_btn:      { pos: [135, 64], anchor: left }
+  mc_select_prev_arrow:    { pos: [792, 976], anchor: center }
+  mc_select_next_arrow:    { pos: [1855, 976], anchor: center }
+
+  # Servant Box Filter Modal class buttons (1920x1080 calibrated on live JP)
+  box_filter_classes:
+    saber:      { pos: [397, 600], anchor: center }
+    archer:     { pos: [680, 600], anchor: center }
+    lancer:     { pos: [961, 600], anchor: center }
+    rider:      { pos: [1243, 600], anchor: center }
+    caster:     { pos: [1524, 600], anchor: center }
+    assassin:   { pos: [397, 720], anchor: center }
+    berserker:  { pos: [680, 720], anchor: center }
+    shielder:   { pos: [961, 720], anchor: center }
+    ruler:      { pos: [1243, 720], anchor: center }
+    avenger:    { pos: [1524, 720], anchor: center }
+    mooncancer: { pos: [397, 840], anchor: center }
+    alterego:   { pos: [680, 840], anchor: center }
+    foreigner:  { pos: [961, 840], anchor: center }
+    pretender:  { pos: [1243, 840], anchor: center }
+    beast:      { pos: [1524, 840], anchor: center }
+
+  box_filter_rarities:
+    "5": { pos: [397, 362], anchor: center }
+    "4": { pos: [680, 362], anchor: center }
+    "3": { pos: [961, 362], anchor: center }
+    "2": { pos: [1243, 362], anchor: center }
+    "1": { pos: [1524, 362], anchor: center }
+
 # Detection ROIs [x1, y1, x2, y2] on 1920x1080
 rois:
   attack_btn:       { rect: [1650, 940, 1850, 1040], anchor: attack }
@@ -169,3 +227,25 @@ rois:
     digit_step_dx: 21
     digit_step_one_dx: 21
     threshold: 0.70
+
+  # Auto-Team Formation Builder ROIs (1920x1080 calibrated on live JP)
+  team_party_swap_btn:     { rect: [270, 960, 405, 1075], anchor: left }
+  team_support_badges:
+    - { rect: [130, 240, 355, 345], anchor: center }
+    - { rect: [428, 240, 653, 345], anchor: center }
+    - { rect: [726, 240, 951, 345], anchor: center }
+    - { rect: [1053, 240, 1278, 345], anchor: center }
+    - { rect: [1351, 240, 1576, 345], anchor: center }
+    - { rect: [1649, 240, 1874, 345], anchor: center }
+  box_header_title:        { rect: [1220, 0, 1915, 130], anchor: top_right }
+  box_grid:                { rect: [105, 245, 1830, 1075], anchor: center }
+  ce_box_grid:             { rect: [105, 525, 1830, 1075], anchor: center }
+  box_scrollbar:           { rect: [1835, 250, 1910, 1065], anchor: slideBar }
+  box_filter_btn:          { rect: [1370, 145, 1545, 240], anchor: classIcon }
+  box_decide_btn:          { rect: [1555, 395, 1845, 515], anchor: center }
+  box_remove_btn:          { rect: [105, 245, 1830, 1075], anchor: center }
+  box_filter_modal:        { rect: [140, 35, 1780, 1035], anchor: center }
+  box_filter_reset_btn:    { rect: [155, 895, 520, 1005], anchor: center }
+  box_filter_confirm_btn:  { rect: [1400, 895, 1765, 1005], anchor: center }
+  mc_preview_icon:         { rect: [880, 225, 1140, 485], anchor: center }
+  mc_select_list:          { rect: [820, 910, 1830, 1055], anchor: center }

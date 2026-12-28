@@ -7,7 +7,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -31,6 +31,12 @@ class PersistedSettings(BaseModel):
     stop_on_full_bond: bool = True
     on_card_miss: CardMissPolicy = "max_damage"
     tutorial_seen: bool = False
+    auto_team_tutorial_seen: bool = False
+    auto_team_support_policy: Literal["keep", "self_replace"] = "keep"
+    auto_team_sync_ce: bool = True
+    auto_team_respect_member_ce_toggle: bool = True
+    auto_team_require_mlb_ce: bool = True
+    auto_team_sync_mc: bool = True
     auto_check_update: bool = True
     auto_download_update: bool = True
     preload_chaldea_browser: bool = True

@@ -11,6 +11,7 @@ from backend.config import ServerRegion
 CardColor = Literal["A", "B", "Q"]
 FallbackCardMode = Literal["avoid_chain", "max_damage", "max_crit_damage", "np_gain"]
 CardMissPolicy = Literal["max_damage", "stop_and_alert"]
+SupportPolicy = Literal["keep", "self_replace"]
 
 # Native FGO / Chaldea cardType integer codes
 CARD_TYPE_TO_COLOR: dict[int, CardColor] = {
@@ -245,6 +246,17 @@ class TeamCheckConfig(BaseModel):
     script_uses_support_cards: bool = False
 
 
+class AutoTeamConfig(BaseModel):
+    """Per-plan persisted auto-team formation strategy (preserved locally until re-imported)."""
+
+    support_policy: SupportPolicy = "keep"
+    sync_ce: bool = True
+    respect_member_ce_toggle: bool = True
+    require_mlb_ce: bool = True
+    sync_mystic_code: bool = True
+    keep_empty_slot_servants: bool = True
+
+
 class AssistFilter(BaseModel):
     mode: Literal["servant_ce", "ce_only", "servant_only", "any"] = "servant_ce"
     slot: int | None = Field(default=None, description="Which team slot (0..5) is the support")
@@ -364,6 +376,7 @@ class BattlePlan(BaseModel):
     mystic_code: MysticCodePlan | None = None
     team: list[TeamMember] = Field(default_factory=list)
     team_check: TeamCheckConfig = Field(default_factory=TeamCheckConfig)
+    auto_team: AutoTeamConfig = Field(default_factory=AutoTeamConfig)
     assist: AssistFilter = Field(default_factory=AssistFilter)
     turns: list[TurnPlan] = Field(default_factory=list)
     extra_turn_fallback: FallbackCardMode = "max_damage"

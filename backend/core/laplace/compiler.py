@@ -12,6 +12,7 @@ from backend.config import PROJECT_ROOT, ServerRegion
 from backend.core.laplace.models import (
     CARD_TYPE_TO_COLOR,
     AssistFilter,
+    AutoTeamConfig,
     BattlePlan,
     CardColor,
     CardSelectionPlan,
@@ -715,6 +716,26 @@ def recompute_assist_and_team_check(
     )
 
     plan.warnings = [w for w in plan.warnings if "未标记助战槽位" not in w]
+
+    occupied_count = sum(1 for m in plan.team if 0 <= m.slot < 6)
+    inferred_support_policy = (
+        "keep" if (support_member is not None or occupied_count >= 6) else "self_replace"
+    )
+    if inferred_from_share:
+        # Fresh import refreshes per-plan auto-team config from the Chaldea share
+        plan.auto_team = AutoTeamConfig(
+            support_policy=inferred_support_policy,
+            sync_ce=True,
+            respect_member_ce_toggle=True,
+            require_mlb_ce=True,
+            sync_mystic_code=plan.mystic_code is not None,
+            keep_empty_slot_servants=True,
+        )
+    else:
+        # Preserve the plan's saved CE/MC preferences; only keep support_policy aligned with slot toggle
+        plan.auto_team = plan.auto_team.model_copy(
+            update={"support_policy": inferred_support_policy}
+        )
 
     if support_member is None:
         if inferred_from_share:

@@ -1,0 +1,602 @@
+"""Unit & simulated end-to-end tests for Auto-Team Formation Builder (JP & CN)."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.api.app import create_app
+from backend.config import PROJECT_ROOT, AppSettings, ServerRegion
+from backend.core.atlas.cache import AtlasCacheStore
+from backend.core.device.driver import DeviceStats
+from backend.core.device.mapper import CoordinateMapper
+from backend.core.engine.team_builder import (
+    TeamFormationBuilder,
+    TeamSyncConfig,
+    TeamSyncPlan,
+    TeamSyncPrecheckError,
+    TeamVision,
+    build_team_sync_plan,
+    validate_support_slot_precheck,
+)
+from backend.core.laplace import LaplaceCompiler, decode_laplace_share
+from backend.core.laplace.models import BattlePlan, MysticCodePlan, TeamMember
+from backend.core.vision.matcher import load_image
+from tests.test_laplace_and_atlas import SAMPLE_SHARE_URL
+
+
+def _make_plan(
+    *,
+    num_members: int = 3,
+    support_slot: int | None = 1,
+    with_ce: bool = True,
+    with_mc: bool = True,
+) -> BattlePlan:
+    members: list[TeamMember] = []
+    for idx in range(num_members):
+        members.append(
+            TeamMember(
+                slot=idx,
+                svt_id=100100 + idx,
+                name=f"Servant{idx}",
+                name_cn=f"从者{idx + 1}",
+                class_name="caster" if idx == 1 else "berserker",
+                ce_id=(900100 + idx) if with_ce else None,
+                ce_name_cn=f"礼装{idx + 1}" if with_ce else None,
+                ce_limit_break=True,
+                check_ce=True,
+                is_support=(support_slot is not None and idx == support_slot),
+                support_type=(
+                    "friend" if (support_slot is not None and idx == support_slot) else "none"
+                ),
+            )
+        )
+    return BattlePlan(
+        plan_id="plan-auto-team",
+        name="自动配队测试剧本",
+        server="JP",
+        team=members,
+        mystic_code=(
+            MysticCodePlan(mc_id=20, name="Atlas", name_cn="阿特拉斯院制服") if with_mc else None
+        ),
+    )
+
+
+def _write_synthetic_patch(
+    path: Path, seed: int, size: tuple[int, int] = (128, 128), *, cool_palette: bool = False
+) -> Path:
+    rng = np.random.default_rng(seed)
+    # High-frequency pattern with clear spatial structure for deterministic matching
+    if cool_palette:
+        # Cool blue/purple palette avoids accidental green/gold noise when testing MLB badges
+        base = np.zeros((size[1] // 4, size[0] // 4, 3), dtype=np.uint8)
+        base[:, :, 0] = rng.integers(120, 220, size=base.shape[:2], dtype=np.uint8)
+        base[:, :, 1] = rng.integers(30, 95, size=base.shape[:2], dtype=np.uint8)
+        base[:, :, 2] = rng.integers(60, 150, size=base.shape[:2], dtype=np.uint8)
+    else:
+        base = rng.integers(50, 210, size=(size[1] // 4, size[0] // 4, 3), dtype=np.uint8)
+    img = cv2.resize(base, size, interpolation=cv2.INTER_NEAREST)
+    cv2.circle(img, (size[0] // 2, size[1] // 2), size[0] // 4, (220, 120 + (seed % 90), 80), -1)
+    cv2.rectangle(img, (18, 18), (size[0] - 18, size[1] - 18), (210, 140, 70), 4)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    path.write_bytes(buf.tobytes())
+    return path
+
+
+def _make_team_frame(mapper: CoordinateMapper, *, support_slot: int | None = None) -> np.ndarray:
+    frame = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+    ui_dir = PROJECT_ROOT / "backend" / "assets" / "ui" / mapper.server.lower()
+    tpl = load_image(ui_dir / "start_task.png")
+    assert tpl is not None
+    scale = 1920.0 / 1788.0
+    tpl_scaled = cv2.resize(tpl, (round(tpl.shape[1] * scale), round(tpl.shape[0] * scale)))
+    x1, y1, _, _ = mapper.get_roi("start_task_btn")
+    th, tw = tpl_scaled.shape[:2]
+    frame[y1 + 5 : y1 + 5 + th, x1 + 5 : x1 + 5 + tw] = tpl_scaled
+
+    if support_slot is not None:
+        sup_tpl = load_image(ui_dir / "assist.png")
+        assert sup_tpl is not None
+        sx1, sy1, _, _ = mapper.get_roi("team_support_badges", support_slot)
+        sh, sw = sup_tpl.shape[:2]
+        frame[sy1 + 10 : sy1 + 10 + sh, sx1 + 10 : sx1 + 10 + sw] = sup_tpl
+    return frame
+
+
+class _ScriptedDriver:
+    """Scripted DeviceDriver whose screen advances deterministically across Team/Box states."""
+
+    def __init__(self, frames: list[np.ndarray], server: ServerRegion = "JP") -> None:
+        self.mapper = CoordinateMapper(server, screen_size=(1920, 1080))
+        self._frames = frames
+        self._idx = 0
+        self.taps: list[tuple[int, int]] = []
+        self.swipes: list[tuple[int, int, int, int]] = []
+
+    def connect(self) -> DeviceStats:
+        return DeviceStats(
+            connected=True,
+            serial="sim-1",
+            server=self.mapper.server,
+            width=1920,
+            height=1080,
+        )
+
+    def disconnect(self) -> None:
+        pass
+
+    def capture(self) -> np.ndarray:
+        return self._frames[min(self._idx, len(self._frames) - 1)]
+
+    def tap(self, x: int, y: int) -> None:
+        self.taps.append((x, y))
+        if self._idx < len(self._frames) - 1:
+            self._idx += 1
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 350) -> None:
+        self.swipes.append((x1, y1, x2, y2))
+        if self._idx < len(self._frames) - 1:
+            self._idx += 1
+
+    def check_game_alive(self) -> bool:
+        return True
+
+    def restart_game(self) -> None:
+        pass
+
+    def stats(self) -> DeviceStats:
+        return self.connect()
+
+
+# ---------------------------------------------------------------------------
+# 1. Dual-Server YAML Layout Integrity Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("server", ["JP", "CN"])
+def test_dual_server_team_builder_layout_entries(server: ServerRegion) -> None:
+    mapper = CoordinateMapper(server, screen_size=(1920, 1080))
+    for slot in range(6):
+        sx, sy = mapper.get_point("team_servant_slots", slot)
+        cx, cy = mapper.get_point("team_ce_slots", slot)
+        assert 0 <= sx < 1920 and 0 <= sy < 1080
+        assert 0 <= cx < 1920 and sy < cy < 1080
+        rx1, ry1, rx2, ry2 = mapper.get_roi("team_support_badges", slot)
+        assert rx2 > rx1 and ry2 > ry1
+
+    for pt in (
+        "team_mc_btn",
+        "team_party_swap_btn",
+        "team_party_swap_confirm",
+        "box_filter_btn",
+        "box_decide_btn",
+        "box_remove_btn",
+        "box_back_btn",
+        "box_filter_reset_btn",
+        "box_filter_confirm_btn",
+        "mc_select_decide_btn",
+        "mc_select_next_arrow",
+    ):
+        px, py = mapper.get_point(pt)
+        assert 0 <= px < 1920 and 0 <= py < 1080
+
+    for cls_key in (
+        "saber",
+        "archer",
+        "lancer",
+        "rider",
+        "caster",
+        "assassin",
+        "berserker",
+        "shielder",
+        "ruler",
+        "avenger",
+        "mooncancer",
+        "alterego",
+        "foreigner",
+        "pretender",
+        "beast",
+    ):
+        assert mapper.get_group_point("box_filter_classes", cls_key) is not None
+    for rar in ("1", "2", "3", "4", "5"):
+        assert mapper.get_group_point("box_filter_rarities", rar) is not None
+
+
+# ---------------------------------------------------------------------------
+# 2. Precheck & Diff Planning Pure Logic Tests
+# ---------------------------------------------------------------------------
+
+
+def test_support_precheck_keep_and_self_replace_rules() -> None:
+    plan_3 = _make_plan(num_members=3, support_slot=1)
+
+    # Keep mode: matching slot passes, mismatched slot alerts
+    assert validate_support_slot_precheck(plan_3, TeamSyncConfig(support_policy="keep"), 1) is None
+    err_mismatch = validate_support_slot_precheck(plan_3, TeamSyncConfig(support_policy="keep"), 2)
+    assert err_mismatch is not None and err_mismatch.reason == "auto_team_support_slot_mismatch"
+
+    err_missing = validate_support_slot_precheck(
+        plan_3, TeamSyncConfig(support_policy="keep"), None
+    )
+    assert isinstance(err_missing, TeamSyncPrecheckError)
+    assert err_missing.reason == "auto_team_support_slot_not_found"
+
+    # Keep mode without plan support slot alerts
+    plan_no_sup = _make_plan(num_members=3, support_slot=None)
+    err_no_sup = validate_support_slot_precheck(
+        plan_no_sup, TeamSyncConfig(support_policy="keep"), 1
+    )
+    assert isinstance(err_no_sup, TeamSyncPrecheckError)
+    assert err_no_sup.reason == "auto_team_no_plan_support"
+
+    # Cancel support (self_replace): support slot placed in empty slot 5 passes
+    assert (
+        validate_support_slot_precheck(plan_3, TeamSyncConfig(support_policy="self_replace"), 5)
+        is None
+    )
+    # Support slot occupying target slot 1 (which now needs self servant) conflicts
+    err_conflict = validate_support_slot_precheck(
+        plan_3, TeamSyncConfig(support_policy="self_replace"), 1
+    )
+    assert err_conflict is not None and err_conflict.reason == "auto_team_support_slot_conflict"
+
+    # 6-member full plan cannot cancel support on pre-battle Team screen
+    plan_6 = _make_plan(num_members=6, support_slot=1)
+    err_full = validate_support_slot_precheck(
+        plan_6, TeamSyncConfig(support_policy="self_replace"), 5
+    )
+    assert err_full is not None and err_full.reason == "auto_team_support_slot_conflict"
+
+
+def test_build_team_sync_plan_swaps_removals_and_ce_toggles() -> None:
+    plan = _make_plan(num_members=3, support_slot=1)
+    plan.team[2].check_ce = False  # slot 2 CE disabled by user
+
+    # Slot 0 target servant (100100) is in slot 4 -> swap (4, 0) instead of Box pick
+    # Slot 5 has an unwanted extra servant -> should remove slot 5
+    # Slot 2 target servant (100102) is missing -> should pick from Box
+    # Default keeps servants in plan-empty slots (bond farming preservation)
+    result_keep_bond = build_team_sync_plan(
+        plan,
+        TeamSyncConfig(
+            support_policy="keep",
+            sync_ce=True,
+            respect_member_ce_toggle=True,
+            sync_mystic_code=True,
+        ),
+        game_support_slot=1,
+        current_slots_svt={0: None, 1: None, 2: None, 3: None, 4: 100100, 5: 999999},
+        current_slots_loaded={0: False, 1: True, 2: True, 3: False, 4: True, 5: True},
+        current_ce_ok={0: False, 1: True, 2: False, 3: False, 4: False, 5: False},
+        current_mc_ok=False,
+    )
+    assert isinstance(result_keep_bond, TeamSyncPlan)
+    assert result_keep_bond.party_swaps == [(4, 0)]
+    assert result_keep_bond.slots_to_remove == []
+    assert [s for s, _ in result_keep_bond.servants_to_pick] == [2]
+    # Slot 0 needs CE (swapped), slot 2 has check_ce=False so skipped, slot 1 is support so skipped
+    assert [s for s, _ in result_keep_bond.ces_to_pick] == [0]
+    assert result_keep_bond.need_mc_sync is True
+
+    # Explicitly disabling keep_empty_slot_servants removes unwanted occupied slot 5
+    result_remove = build_team_sync_plan(
+        plan,
+        TeamSyncConfig(
+            support_policy="keep",
+            keep_empty_slot_servants=False,
+        ),
+        game_support_slot=1,
+        current_slots_svt={0: None, 1: None, 2: None, 3: None, 4: 100100, 5: 999999},
+        current_slots_loaded={0: False, 1: True, 2: True, 3: False, 4: True, 5: True},
+        current_ce_ok={0: False, 1: True, 2: False, 3: False, 4: False, 5: False},
+        current_mc_ok=False,
+    )
+    assert isinstance(result_remove, TeamSyncPlan)
+    assert result_remove.slots_to_remove == [5]
+
+    # Self-replace mode with support parked at slot 5 picks original support servant (slot 1) too
+    result_self = build_team_sync_plan(
+        plan,
+        TeamSyncConfig(support_policy="self_replace", sync_ce=False, sync_mystic_code=False),
+        game_support_slot=5,
+        current_slots_svt={0: 100100, 1: None, 2: None, 3: None, 4: None, 5: None},
+        current_slots_loaded={0: True, 1: False, 2: False, 3: False, 4: False, 5: True},
+        current_ce_ok={},
+        current_mc_ok=True,
+    )
+    assert isinstance(result_self, TeamSyncPlan)
+    assert [s for s, _ in result_self.servants_to_pick] == [1, 2]
+    assert result_self.ces_to_pick == []
+    assert result_self.need_mc_sync is False
+
+
+# ---------------------------------------------------------------------------
+# 3. TeamVision Synthetic Matching Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("server", ["JP", "CN"])
+def test_team_vision_detect_support_slot_and_box_matching(
+    tmp_path: Path, server: ServerRegion
+) -> None:
+    mapper = CoordinateMapper(server, screen_size=(1920, 1080))
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    vision = TeamVision(mapper, cache)
+
+    # 1) Support slot detection on Team screen
+    team_frame = _make_team_frame(mapper, support_slot=2)
+    detected_slot, boxes = vision.detect_team_support_slot(team_frame)
+    assert detected_slot == 2
+    assert len(boxes) == 1
+
+    # 2) Servant face matching in Box grid + dimmed 'in-party' exclusion
+    face_path = _write_synthetic_patch(tmp_path / "assets" / "svt_face.png", seed=42)
+    cache.upsert_entity(
+        "servant", 100100, server, {"id": 100100, "className": "saber", "rarity": 5}
+    )
+    cache.upsert_asset("servant", 100100, "faces", "asc_4", "http://example/face.png", face_path)
+
+    face_img = load_image(face_path)
+    assert face_img is not None
+    box_frame = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    # Place a darkened (in-party) copy at (200, 320) and a bright available copy at (520, 320)
+    box_frame[320:448, 200:328] = (face_img.astype(np.float32) * 0.35).astype(np.uint8)
+    box_frame[320:448, 520:648] = face_img
+
+    outcome = vision.find_servant_in_box(box_frame, 100100, exclude_in_party=True)
+    assert outcome.match is not None
+    assert 520 <= outcome.match.click_pos[0] <= 648
+    assert outcome.match.is_in_party is False
+
+    # 3) CE matching with MLB golden star distinction
+    ce_path = _write_synthetic_patch(
+        tmp_path / "assets" / "ce_face.png", seed=99, cool_palette=True
+    )
+    cache.upsert_entity("equip", 900100, server, {"id": 900100, "rarity": 5})
+    cache.upsert_asset("equip", 900100, "equip_face", "equip_1", "http://example/ce.png", ce_path)
+    ce_img = load_image(ce_path)
+    assert ce_img is not None
+
+    ce_box_non_mlb = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    ce_box_non_mlb[580:708, 300:428] = ce_img
+    non_mlb_res = vision.find_ce_in_box(ce_box_non_mlb, 900100, require_mlb=True)
+    assert non_mlb_res.match is None
+    assert non_mlb_res.found_non_mlb is True
+
+    # Draw golden MLB star badge in bottom-right corner -> should now match MLB requirement
+    ce_box_mlb = ce_box_non_mlb.copy()
+    cv2.circle(ce_box_mlb, (416, 694), 14, (0, 220, 255), -1)  # bright gold in BGR
+    mlb_res = vision.find_ce_in_box(ce_box_mlb, 900100, require_mlb=True)
+    assert mlb_res.match is not None
+    assert mlb_res.match.is_mlb is True
+
+    # 4) Red TOTAL COST over-limit detection
+    normal_team = np.full((1080, 1920, 3), 25, dtype=np.uint8)
+    assert vision.is_total_cost_exceeded(normal_team, on_box_screen=False) is False
+    over_cost_team = normal_team.copy()
+    cv2.rectangle(over_cost_team, (1390, 1020), (1470, 1060), (20, 20, 235), -1)  # bright red BGR
+    assert vision.is_total_cost_exceeded(over_cost_team, on_box_screen=False) is True
+
+
+# ---------------------------------------------------------------------------
+# 4. TeamFormationBuilder Simulated End-to-End Flows
+# ---------------------------------------------------------------------------
+
+
+def _run_builder_and_wait(
+    builder: TeamFormationBuilder,
+    plan: BattlePlan,
+    cfg: TeamSyncConfig,
+) -> None:
+    builder.start(plan, cfg)
+    deadline = time.monotonic() + 8.0
+    while builder.is_running() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not builder.is_running()
+
+
+def test_team_builder_alerts_on_wrong_screen_and_support_mismatch(tmp_path: Path) -> None:
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    plan = _make_plan(num_members=3, support_slot=1)
+
+    # Wrong screen (blank/unknown frame) -> pauses with auto_team_wrong_screen
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    events: list[dict] = []
+    builder = TeamFormationBuilder(_ScriptedDriver([blank]), cache, on_event=events.append)
+    _run_builder_and_wait(builder, plan, TeamSyncConfig(action_delay_sec=0.01))
+    st = builder.status()
+    assert st.state == "paused_alert"
+    assert st.alert_reason == "auto_team_wrong_screen"
+    assert any(e["type"] == "alert" and e["reason"] == "auto_team_wrong_screen" for e in events)
+
+    # Team screen with support at slot 4 instead of slot 1 -> alerts support mismatch
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    f_team_wrong_sup = _make_team_frame(mapper, support_slot=4)
+    builder2 = TeamFormationBuilder(_ScriptedDriver([f_team_wrong_sup]), cache)
+    _run_builder_and_wait(
+        builder2, plan, TeamSyncConfig(support_policy="keep", action_delay_sec=0.01)
+    )
+    st2 = builder2.status()
+    assert st2.state == "paused_alert"
+    assert st2.alert_reason == "auto_team_support_slot_mismatch"
+
+
+def test_team_builder_alerts_when_servant_not_found_in_box(tmp_path: Path) -> None:
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+
+    # 2-member plan: slot 0 own servant (100100), slot 1 support
+    plan = _make_plan(num_members=2, support_slot=1, with_ce=False, with_mc=False)
+    face_path = _write_synthetic_patch(tmp_path / "assets" / "svt_0.png", seed=17)
+    cache.upsert_entity(
+        "servant", 100100, "JP", {"id": 100100, "className": "berserker", "rarity": 5}
+    )
+    cache.upsert_asset("servant", 100100, "faces", "asc_4", "http://example/svt0.png", face_path)
+
+    # Frame 0: Team screen with support in slot 1 and slot 0 empty
+    # Frame 1+: Empty Servant Box (unchanged after first scroll -> triggers bottom-reached alert)
+    f_team = _make_team_frame(mapper, support_slot=1)
+    f_empty_box = np.full((1080, 1920, 3), 35, dtype=np.uint8)
+    driver = _ScriptedDriver([f_team, f_empty_box, f_empty_box])
+
+    events: list[dict] = []
+    builder = TeamFormationBuilder(driver, cache, on_event=events.append)
+    _run_builder_and_wait(
+        builder,
+        plan,
+        TeamSyncConfig(
+            support_policy="keep",
+            sync_ce=False,
+            sync_mystic_code=False,
+            use_box_filter=False,
+            max_box_scrolls=3,
+            action_delay_sec=0.01,
+            screen_wait_timeout_sec=1.0,
+        ),
+    )
+    st = builder.status()
+    assert st.state == "paused_alert"
+    assert st.alert_reason == "auto_team_servant_not_found"
+    assert "从者1" in (st.alert_title or "")
+    assert any(
+        e["type"] == "alert" and e["reason"] == "auto_team_servant_not_found" for e in events
+    )
+
+
+def test_team_builder_happy_path_picks_servant_and_verifies(tmp_path: Path) -> None:
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+
+    plan = _make_plan(num_members=2, support_slot=1, with_ce=False, with_mc=False)
+    face_path = _write_synthetic_patch(tmp_path / "assets" / "svt_ok.png", seed=55)
+    cache.upsert_entity(
+        "servant", 100100, "JP", {"id": 100100, "className": "berserker", "rarity": 5}
+    )
+    cache.upsert_asset("servant", 100100, "faces", "asc_4", "http://example/svt_ok.png", face_path)
+    face_img = load_image(face_path)
+    assert face_img is not None
+
+    # Initial Team screen (slot 0 empty, slot 1 support)
+    f_team_before = _make_team_frame(mapper, support_slot=1)
+    # Servant Box containing target servant face
+    f_box = np.full((1080, 1920, 3), 28, dtype=np.uint8)
+    f_box[320:448, 360:488] = face_img
+    # Final Team screen with slot 0 now populated with target servant portrait
+    f_team_after = _make_team_frame(mapper, support_slot=1)
+    portrait_scaled = cv2.resize(face_img, (295, 295), interpolation=cv2.INTER_LINEAR)
+    f_team_after[250:545, 55:350] = portrait_scaled
+
+    # Tap 1 (slot 0) -> enters f_box; Tap 2 (face) -> returns directly to f_team_after
+    driver = _ScriptedDriver([f_team_before, f_box, f_team_after])
+    builder = TeamFormationBuilder(driver, cache)
+    _run_builder_and_wait(
+        builder,
+        plan,
+        TeamSyncConfig(
+            support_policy="keep",
+            sync_ce=False,
+            sync_mystic_code=False,
+            use_box_filter=False,
+            action_delay_sec=0.01,
+            screen_wait_timeout_sec=1.0,
+        ),
+    )
+    st = builder.status()
+    assert st.state == "finished"
+    assert st.slots_updated == [0]
+
+
+# ---------------------------------------------------------------------------
+# 5. FastAPI Endpoints & Settings Persistence Tests
+# ---------------------------------------------------------------------------
+
+
+def test_team_sync_api_routes_and_settings(tmp_path: Path) -> None:
+    app = create_app(AppSettings(data_dir=tmp_path))
+    client = TestClient(app)
+
+    # Default auto-team settings present and persisted cleanly
+    s0 = client.get("/api/settings").json()
+    assert s0["auto_team_tutorial_seen"] is False
+    assert s0["auto_team_support_policy"] == "keep"
+    assert s0["auto_team_sync_ce"] is True
+
+    s0["auto_team_tutorial_seen"] = True
+    s0["auto_team_support_policy"] = "self_replace"
+    s0["auto_team_sync_ce"] = False
+    saved = client.put("/api/settings", json=s0)
+    assert saved.status_code == 200
+    assert saved.json()["auto_team_tutorial_seen"] is True
+    assert saved.json()["auto_team_support_policy"] == "self_replace"
+    assert saved.json()["auto_team_sync_ce"] is False
+
+    # Seed a plan (sample share has 3 members and no support -> defaults to self_replace)
+    plan = LaplaceCompiler().compile(decode_laplace_share(SAMPLE_SHARE_URL), server="JP")
+    assert plan.auto_team.support_policy == "self_replace"
+    assert plan.auto_team.sync_ce is True
+    stored = app.state.ctx.plan_store.save(plan)
+    assert stored.plan_id is not None
+
+    # Persist custom per-plan auto_team strategy (e.g. disable CE sync)
+    fetched = client.get(f"/api/plans/{stored.plan_id}").json()
+    fetched["auto_team"]["sync_ce"] = False
+    fetched["auto_team"]["sync_mystic_code"] = False
+    r_save = client.put(f"/api/plans/{stored.plan_id}", json=fetched)
+    assert r_save.status_code == 200
+    assert r_save.json()["auto_team"]["sync_ce"] is False
+
+    # Toggling support slot aligns support_policy -> "keep" while preserving saved CE/MC toggles
+    r_sup = client.post(f"/api/plans/{stored.plan_id}/support", json={"slot": 2})
+    assert r_sup.status_code == 200
+    sup_body = r_sup.json()
+    assert sup_body["auto_team"]["support_policy"] == "keep"
+    assert sup_body["auto_team"]["sync_ce"] is False
+    assert sup_body["auto_team"]["sync_mystic_code"] is False
+
+    # Canceling support slot aligns support_policy -> "self_replace" and preserves saved CE/MC toggles
+    r_nosup = client.post(f"/api/plans/{stored.plan_id}/support", json={"slot": None})
+    assert r_nosup.status_code == 200
+    nosup_body = r_nosup.json()
+    assert nosup_body["auto_team"]["support_policy"] == "self_replace"
+    assert nosup_body["auto_team"]["sync_ce"] is False
+    assert nosup_body["assist"]["mode"] == "any"
+
+    # Re-compiling from share link refreshes auto_team back to fresh imported defaults
+    reimported = LaplaceCompiler().compile(decode_laplace_share(SAMPLE_SHARE_URL), server="JP")
+    assert reimported.auto_team.sync_ce is True
+    assert reimported.auto_team.sync_mystic_code is True
+
+    # Status starts idle
+    st = client.get("/api/engine/team-sync/status")
+    assert st.status_code == 200
+    assert st.json()["state"] == "idle"
+
+    # Starting without connected device returns 400 (and persists self_replace + clears support)
+    client.post(f"/api/plans/{stored.plan_id}/support", json={"slot": 1})
+    r_err = client.post(
+        "/api/engine/team-sync/start",
+        json={"plan_id": stored.plan_id, "support_policy": "self_replace", "sync_ce": False},
+    )
+    assert r_err.status_code == 400
+    reloaded = client.get(f"/api/plans/{stored.plan_id}").json()
+    assert reloaded["auto_team"]["support_policy"] == "self_replace"
+    assert reloaded["auto_team"]["sync_ce"] is False
+    assert all(not m["is_support"] for m in reloaded["team"])
+
+    # Stop is idempotent
+    r_stop = client.post("/api/engine/team-sync/stop")
+    assert r_stop.status_code == 200
+    assert r_stop.json()["state"] == "idle"
+
+    # WebSocket welcome includes team_sync_status
+    with client.websocket_connect("/ws/monitor") as ws:
+        welcome = ws.receive_json()
+        assert "team_sync_status" in welcome
+        assert welcome["team_sync_status"]["state"] == "idle"

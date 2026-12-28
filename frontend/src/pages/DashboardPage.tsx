@@ -27,11 +27,13 @@ import {
 import { api } from "../lib/api";
 import { ChaldeaLauncher } from "../components/ChaldeaLauncher";
 import { TeamGrid } from "../components/TeamGrid";
+import { AutoTeamPanel } from "../components/AutoTeamPanel";
 import { AssistAndTeamCheckCard } from "../components/AssistAndTeamCheckCard";
 import { AppleIcon, CardEmblem, NpSwordIcon, ToggleSwitch } from "../components/GameIcons";
 import type {
   AssistFilter,
   AtlasSyncSummary,
+  AutoTeamConfig,
   BattlePlan,
   CardMissPolicy,
   ChaldeaBrowserStatus,
@@ -41,7 +43,9 @@ import type {
   PersistedSettings,
   PlanSummary,
   ServerRegion,
+  SupportPolicy,
   TeamCheckConfig,
+  TeamSyncStatus,
 } from "../types/api";
 
 interface DashboardPageProps {
@@ -147,8 +151,23 @@ export function DashboardPage({
     last_message: "空闲",
     last_error: null,
   });
+  const [teamSyncStatus, setTeamSyncStatus] = useState<TeamSyncStatus>({
+    state: "idle",
+    plan_id: null,
+    plan_name: null,
+    step_index: 0,
+    total_steps: 0,
+    current_step_label: null,
+    slots_updated: [],
+    ces_updated: [],
+    mc_updated: false,
+    last_message: "空闲",
+    last_error: null,
+  });
 
   const isRunning = engineStatus.state === "running" || engineStatus.state === "stopping";
+  const isTeamSyncRunning =
+    teamSyncStatus.state === "running" || teamSyncStatus.state === "stopping";
 
   useEffect(() => {
     void api
@@ -177,13 +196,26 @@ export function DashboardPage({
         }
       })
       .catch(() => undefined);
+    void api
+      .getTeamSyncStatus()
+      .then((ts) => {
+        setTeamSyncStatus(ts);
+        if (ts.state === "paused_alert" && ts.alert_title) {
+          setAlertModal({
+            title: ts.alert_title,
+            detail: ts.alert_detail || ts.last_error || "",
+            reason: ts.alert_reason || undefined,
+          });
+        }
+      })
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
-    if (!isRunning || !deviceStatus.connected) return;
+    if ((!isRunning && !isTeamSyncRunning) || !deviceStatus.connected) return;
     const timer = window.setInterval(() => setFrameTick((t) => t + 1), 1500);
     return () => window.clearInterval(timer);
-  }, [isRunning, deviceStatus.connected]);
+  }, [isRunning, isTeamSyncRunning, deviceStatus.connected]);
 
   const handleStartBattle = async () => {
     if (!activePlan?.plan_id) {
@@ -221,6 +253,41 @@ export function DashboardPage({
     try {
       const next = await api.stopEngine();
       setEngineStatus(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStartTeamSync = async (payload: {
+    plan_id: string;
+    support_policy: SupportPolicy;
+    sync_ce: boolean;
+    respect_member_ce_toggle: boolean;
+    require_mlb_ce: boolean;
+    sync_mystic_code: boolean;
+    use_box_filter: boolean;
+  }) => {
+    if (!deviceStatus.connected) {
+      setError("请先在顶部点击「连接」连接 ADB 设备");
+      return;
+    }
+    setError(null);
+    try {
+      if (planDirty) {
+        await handleSavePlan();
+      }
+      const next = await api.startTeamSync(payload);
+      setAlertModal(null);
+      setTeamSyncStatus(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStopTeamSync = async () => {
+    try {
+      const next = await api.stopTeamSync();
+      setTeamSyncStatus(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -321,6 +388,17 @@ export function DashboardPage({
             });
           } else if (!nextStatus.notice_reason) {
             setNoticeModal((prev) => (prev?.reason === "droidcast_degraded" ? null : prev));
+          }
+        }
+        if (data.team_sync_status) {
+          const nextTeamSync = data.team_sync_status as TeamSyncStatus;
+          setTeamSyncStatus(nextTeamSync);
+          if (nextTeamSync.state === "paused_alert" && nextTeamSync.alert_title) {
+            setAlertModal({
+              title: nextTeamSync.alert_title,
+              detail: nextTeamSync.alert_detail || nextTeamSync.last_error || "",
+              reason: nextTeamSync.alert_reason || undefined,
+            });
           }
         }
         if (data.type === "alert" && data.title) {
@@ -434,6 +512,37 @@ export function DashboardPage({
     if (!activePlan) return;
     onSelectPlan({ ...activePlan, team_check: next });
     setPlanDirty(true);
+  };
+
+  const handleUpdatePlanAutoTeam = async (patch: Partial<AutoTeamConfig>) => {
+    if (!activePlan) return;
+    const base: AutoTeamConfig = {
+      support_policy:
+        activePlan.auto_team?.support_policy ??
+        (activePlan.team.some((m) => m.is_support) ? "keep" : "self_replace"),
+      sync_ce: activePlan.auto_team?.sync_ce ?? true,
+      respect_member_ce_toggle: activePlan.auto_team?.respect_member_ce_toggle ?? true,
+      require_mlb_ce: activePlan.auto_team?.require_mlb_ce ?? true,
+      sync_mystic_code: activePlan.auto_team?.sync_mystic_code ?? activePlan.mystic_code != null,
+      keep_empty_slot_servants: activePlan.auto_team?.keep_empty_slot_servants ?? true,
+    };
+    const nextPlan: BattlePlan = {
+      ...activePlan,
+      auto_team: { ...base, ...patch },
+    };
+    onSelectPlan(nextPlan);
+    if (nextPlan.plan_id) {
+      try {
+        const saved = await api.savePlan(nextPlan.plan_id, nextPlan);
+        onSelectPlan(saved);
+        setPlanDirty(false);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        setPlanDirty(true);
+      }
+    } else {
+      setPlanDirty(true);
+    }
   };
 
   const handleSavePlan = async () => {
@@ -709,6 +818,20 @@ export function DashboardPage({
                 supportRequireGrand={Boolean(activePlan.assist.require_grand)}
                 onToggleSupport={(slot) => void handleToggleSupport(slot)}
                 onToggleCheckCe={handleToggleCheckCe}
+              />
+
+              {/* Auto-Team Formation Builder Panel + First-Time Tutorial */}
+              <AutoTeamPanel
+                plan={activePlan}
+                settings={settings}
+                deviceConnected={deviceStatus.connected}
+                farmingRunning={isRunning}
+                teamSyncStatus={teamSyncStatus}
+                onUpdateSettings={persistSettingPatch}
+                onUpdatePlanAutoTeam={handleUpdatePlanAutoTeam}
+                onCancelPlanSupport={() => void handleToggleSupport(null)}
+                onStartTeamSync={handleStartTeamSync}
+                onStopTeamSync={handleStopTeamSync}
               />
 
               {/* Assist Filter + Pre-battle Team Check Rules */}
@@ -1383,7 +1506,12 @@ export function DashboardPage({
             <div className="mt-4 grid grid-cols-[1fr_auto] gap-2">
               <button
                 type="button"
-                disabled={isRunning || !deviceStatus.connected || !activePlan?.plan_id}
+                disabled={
+                  isRunning ||
+                  isTeamSyncRunning ||
+                  !deviceStatus.connected ||
+                  !activePlan?.plan_id
+                }
                 onClick={() => void handleStartBattle()}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 px-4 py-2.5 text-xs font-bold text-white shadow-lg shadow-emerald-950/50 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
               >
@@ -1594,7 +1722,13 @@ export function DashboardPage({
               ? "检测到战斗失败（团灭续关弹窗） · 已安全暂停"
               : alertModal.reason === "screen_stuck"
                 ? "画面长时间无变化 · 已安全暂停"
-                : "检测到校验/选卡异常 · 已安全暂停";
+                : alertModal.reason?.startsWith("auto_team_support") ||
+                    alertModal.reason === "auto_team_wrong_screen" ||
+                    alertModal.reason === "auto_team_no_plan_support"
+                  ? "自动配队前置条件未满足 · 已安全停机"
+                  : alertModal.reason?.startsWith("auto_team_")
+                    ? "自动配队识别异常 · 已安全停机"
+                    : "检测到校验/选卡异常 · 已安全暂停";
         return (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
             <div className="w-full max-w-md rounded-2xl border border-amber-500/50 bg-slate-900 p-5 shadow-2xl shadow-black/60">

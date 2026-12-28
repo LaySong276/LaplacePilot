@@ -3,6 +3,7 @@ export type CardColor = "A" | "B" | "Q";
 export type FallbackCardMode = "avoid_chain" | "max_damage" | "max_crit_damage" | "np_gain";
 export type CardMissPolicy = "max_damage" | "stop_and_alert";
 export type CheckPolicy = "auto" | "always" | "never";
+export type SupportPolicy = "keep" | "self_replace";
 
 export interface TeamCheckConfig {
   check_own_servants: CheckPolicy;
@@ -12,6 +13,15 @@ export interface TeamCheckConfig {
   script_uses_support_skill: boolean;
   script_uses_support_np: boolean;
   script_uses_support_cards: boolean;
+}
+
+export interface AutoTeamConfig {
+  support_policy: SupportPolicy;
+  sync_ce: boolean;
+  respect_member_ce_toggle: boolean;
+  require_mlb_ce: boolean;
+  sync_mystic_code: boolean;
+  keep_empty_slot_servants: boolean;
 }
 
 export interface QuestInfo {
@@ -166,6 +176,7 @@ export interface BattlePlan {
   mystic_code: MysticCodePlan | null;
   team: TeamMember[];
   team_check: TeamCheckConfig;
+  auto_team?: AutoTeamConfig;
   assist: AssistFilter;
   turns: TurnPlan[];
   extra_turn_fallback: FallbackCardMode;
@@ -213,6 +224,12 @@ export interface PersistedSettings {
   stop_on_full_bond: boolean;
   on_card_miss: CardMissPolicy;
   tutorial_seen?: boolean;
+  auto_team_tutorial_seen?: boolean;
+  auto_team_support_policy?: SupportPolicy;
+  auto_team_sync_ce?: boolean;
+  auto_team_respect_member_ce_toggle?: boolean;
+  auto_team_require_mlb_ce?: boolean;
+  auto_team_sync_mc?: boolean;
   auto_check_update: boolean;
   auto_download_update: boolean;
   preload_chaldea_browser: boolean;
@@ -305,6 +322,23 @@ export interface EngineStatus {
   notice_reason?: string | null;
   notice_title?: string | null;
   notice_detail?: string | null;
+}
+
+export interface TeamSyncStatus {
+  state: "idle" | "running" | "stopping" | "finished" | "paused_alert" | "error";
+  plan_id: string | null;
+  plan_name: string | null;
+  step_index: number;
+  total_steps: number;
+  current_step_label: string | null;
+  slots_updated: number[];
+  ces_updated: number[];
+  mc_updated: boolean;
+  last_message: string;
+  last_error: string | null;
+  alert_title?: string | null;
+  alert_detail?: string | null;
+  alert_reason?: string | null;
 }
 
 export interface UpdateCheckResult {

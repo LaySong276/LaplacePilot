@@ -1,0 +1,2019 @@
+"""Automatic party formation builder syncing in-game FGO Team screen to a compiled BattlePlan."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import cv2
+import numpy as np
+
+from backend.config import PROJECT_ROOT, ServerRegion
+from backend.core.atlas.cache import AtlasCacheStore
+from backend.core.device.driver import DeviceDriver
+from backend.core.device.mapper import CoordinateMapper, Rect
+from backend.core.engine.assist import EXTRA_CLASSES
+from backend.core.laplace.models import BattlePlan, TeamMember
+from backend.core.vision.matcher import (
+    DetectionBox,
+    crop_roi,
+    load_image,
+    match_template,
+    match_template_all,
+)
+from backend.core.vision.ocr import LocalOcrEngine
+from backend.core.vision.recognizer import BattleVision
+
+logger = logging.getLogger(__name__)
+
+SupportPolicy = Literal["keep", "self_replace"]
+TeamSyncState = Literal["idle", "running", "stopping", "finished", "paused_alert", "error"]
+BoxKind = Literal["servant", "ce", "mc", "unknown"]
+
+CLASS_FILTER_LABELS_CN: dict[str, str] = {
+    "saber": "剑阶",
+    "archer": "弓阶",
+    "lancer": "枪阶",
+    "rider": "骑阶",
+    "caster": "术阶",
+    "assassin": "杀阶",
+    "berserker": "狂阶",
+    "shielder": "盾阶",
+    "ruler": "尺阶",
+    "avenger": "仇阶",
+    "mooncancer": "月癌",
+    "alterego": "丑阶",
+    "foreigner": "降临者",
+    "pretender": "伪阶",
+    "beast": "兽阶",
+    "extra": "Extra",
+}
+
+COLOR_BOX_MATCH = (110, 231, 183)
+COLOR_SUPPORT_BADGE = (80, 200, 255)
+
+
+def normalize_filter_class(class_name: str | None) -> str | None:
+    """Normalize an Atlas servant className into FGO Box Filter class key."""
+    if not class_name:
+        return None
+    key = class_name.strip().lower().replace("_", "").replace(" ", "")
+    if key in CLASS_FILTER_LABELS_CN:
+        return key
+    if "beast" in key:
+        return "beast"
+    if key in EXTRA_CLASSES:
+        return "extra"
+    return None
+
+
+@dataclass(slots=True)
+class TeamSyncConfig:
+    """User-configurable strategy for automatic party formation synchronization."""
+
+    support_policy: SupportPolicy = "keep"
+    sync_ce: bool = True
+    respect_member_ce_toggle: bool = True
+    require_mlb_ce: bool = True
+    sync_mystic_code: bool = True
+    keep_empty_slot_servants: bool = True
+    use_box_filter: bool = True
+    max_box_scrolls: int = 18
+    action_delay_sec: float = 0.35
+    screen_wait_timeout_sec: float = 5.0
+
+
+@dataclass(slots=True)
+class TeamSyncStatus:
+    state: TeamSyncState = "idle"
+    plan_id: str | None = None
+    plan_name: str | None = None
+    step_index: int = 0
+    total_steps: int = 0
+    current_step_label: str | None = None
+    slots_updated: list[int] = field(default_factory=list)
+    ces_updated: list[int] = field(default_factory=list)
+    mc_updated: bool = False
+    last_message: str = "空闲"
+    last_error: str | None = None
+    alert_title: str | None = None
+    alert_detail: str | None = None
+    alert_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class BoxMatch:
+    click_pos: tuple[int, int]
+    rect: Rect
+    score: float
+    variant_key: str
+    is_in_party: bool = False
+    is_mlb: bool = False
+
+
+@dataclass(slots=True)
+class BoxSearchOutcome:
+    match: BoxMatch | None = None
+    found_non_mlb: bool = False
+    best_raw_score: float = 0.0
+    boxes: list[DetectionBox] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class TeamSyncPrecheckError:
+    reason: str
+    title: str
+    detail: str
+
+
+@dataclass(slots=True)
+class TeamSyncPlan:
+    """Deterministic action plan produced by diffing current in-game team vs BattlePlan."""
+
+    locked_support_slot: int | None
+    slots_to_remove: list[int] = field(default_factory=list)
+    party_swaps: list[tuple[int, int]] = field(default_factory=list)
+    servants_to_pick: list[tuple[int, TeamMember]] = field(default_factory=list)
+    ces_to_pick: list[tuple[int, TeamMember]] = field(default_factory=list)
+    need_mc_sync: bool = False
+
+    @property
+    def total_operations(self) -> int:
+        return (
+            len(self.slots_to_remove)
+            + len(self.party_swaps)
+            + len(self.servants_to_pick)
+            + len(self.ces_to_pick)
+            + (1 if self.need_mc_sync else 0)
+        )
+
+
+def resolve_target_own_members(
+    plan: BattlePlan, support_policy: SupportPolicy
+) -> tuple[int | None, dict[int, TeamMember]]:
+    """Return `(expected_support_slot, own_members_by_slot)` according to `support_policy`."""
+    plan_support_slot: int | None = None
+    for m in plan.team:
+        if m.is_support and 0 <= m.slot < 6:
+            plan_support_slot = m.slot
+            break
+    if plan_support_slot is None and plan.assist.slot is not None and 0 <= plan.assist.slot < 6:
+        plan_support_slot = plan.assist.slot
+
+    own_by_slot: dict[int, TeamMember] = {}
+    for m in plan.team:
+        if not (0 <= m.slot < 6):
+            continue
+        if support_policy == "keep" and m.slot == plan_support_slot:
+            continue
+        own_by_slot[m.slot] = m
+
+    expected_sup = plan_support_slot if support_policy == "keep" else None
+    return expected_sup, own_by_slot
+
+
+def validate_support_slot_precheck(
+    plan: BattlePlan,
+    cfg: TeamSyncConfig,
+    game_support_slot: int | None,
+) -> TeamSyncPrecheckError | None:
+    """Validate that the in-game SUPPORT slot on Team screen matches user configuration."""
+    expected_sup, own_by_slot = resolve_target_own_members(plan, cfg.support_policy)
+
+    if cfg.support_policy == "keep":
+        if expected_sup is None:
+            return TeamSyncPrecheckError(
+                reason="auto_team_no_plan_support",
+                title="剧本未指定助战位，无法按「保留助战」配队",
+                detail=(
+                    "当前设置为「保留助战」，但该剧本尚未指定任何槽位为助战。\n"
+                    "请先在编队卡片右上角点击「设助战」标记助战位，"
+                    "或将助战策略切换为「取消助战（全部自出）」。"
+                ),
+            )
+        if game_support_slot is None:
+            return TeamSyncPrecheckError(
+                reason="auto_team_support_slot_not_found",
+                title="未识别到游戏编队中的助战栏，已停机",
+                detail=(
+                    "未能从当前编队确认页识别出「SUPPORT / 助战」槽位。\n"
+                    "请确认已进入副本选完助战后的编队确认页（且界面加载完成），"
+                    "并将助战栏调整至目标位置后再重试。"
+                ),
+            )
+        if game_support_slot != expected_sup:
+            return TeamSyncPrecheckError(
+                reason="auto_team_support_slot_mismatch",
+                title="助战栏位置与剧本不一致，请先调整助战栏",
+                detail=(
+                    f"剧本要求助战位于【{expected_sup + 1} 号位】，"
+                    f"但当前游戏编队中的助战栏位于【{game_support_slot + 1} 号位】。\n"
+                    "为避免误覆盖队伍，请先在游戏内点击「配置变更 / 位置变更」将助战栏移至 "
+                    f"{expected_sup + 1} 号位，再重新点击「自动配队」。"
+                ),
+            )
+        return None
+
+    # cfg.support_policy == "self_replace"
+    if len(own_by_slot) >= 6:
+        return TeamSyncPrecheckError(
+            reason="auto_team_support_slot_conflict",
+            title="6 人满编剧本无法在出击确认页取消助战",
+            detail=(
+                "FGO 副本出击确认页强制保留 1 个助战栏（SUPPORT），无法同时自出 6 名从者。\n"
+                "若希望将原助战位改为自出，请使用含空位的 3~5 人剧本，"
+                "或将另一位非核心后排槽位改设为助战后使用「保留助战」模式。"
+            ),
+        )
+    if game_support_slot is None:
+        return TeamSyncPrecheckError(
+            reason="auto_team_support_slot_not_found",
+            title="未识别到游戏编队中的助战栏，已停机",
+            detail=(
+                "未能从当前编队确认页识别出「SUPPORT / 助战」槽位。\n"
+                "请确认已进入副本出击确认页，并将助战栏移至剧本空位后再重试。"
+            ),
+        )
+    if game_support_slot in own_by_slot:
+        empty_slots = [s + 1 for s in range(6) if s not in own_by_slot]
+        empty_hint = "、".join(f"{s} 号位" for s in empty_slots) or "空位"
+        target_member = own_by_slot[game_support_slot]
+        svt_name = target_member.name_cn or target_member.name or f"ID {target_member.svt_id}"
+        return TeamSyncPrecheckError(
+            reason="auto_team_support_slot_conflict",
+            title="助战栏占用了需要自出的目标槽位，请先调整位置",
+            detail=(
+                f"当前已设为「取消助战（改为自出）」，剧本要求在【{game_support_slot + 1} 号位】"
+                f"上阵自出从者「{svt_name}」，但游戏助战栏正占用该槽位。\n"
+                f"请先在游戏编队页通过「配置变更」把助战栏移至剧本空位（推荐：{empty_hint}），"
+                "再重新执行自动配队。"
+            ),
+        )
+    return None
+
+
+def build_team_sync_plan(
+    plan: BattlePlan,
+    cfg: TeamSyncConfig,
+    *,
+    game_support_slot: int | None,
+    current_slots_svt: dict[int, int | None],
+    current_slots_loaded: dict[int, bool],
+    current_ce_ok: dict[int, bool],
+    current_mc_ok: bool,
+) -> TeamSyncPlan | TeamSyncPrecheckError:
+    """Compute minimal, conflict-free operations to transform the live team into `plan`."""
+    precheck_err = validate_support_slot_precheck(plan, cfg, game_support_slot)
+    if precheck_err is not None:
+        return precheck_err
+
+    _, own_by_slot = resolve_target_own_members(plan, cfg.support_policy)
+    locked_sup = game_support_slot
+
+    # Simulated mutable view of in-game slot servant IDs while planning swaps & removals
+    sim_svt: dict[int, int | None] = {s: current_slots_svt.get(s) for s in range(6)}
+    sim_loaded: dict[int, bool] = {s: bool(current_slots_loaded.get(s, False)) for s in range(6)}
+
+    # 1) Plan swaps for target servants that are ALREADY present in another non-support slot
+    party_swaps: list[tuple[int, int]] = []
+    for target_slot in sorted(own_by_slot.keys()):
+        target_svt = own_by_slot[target_slot].svt_id
+        if sim_svt.get(target_slot) == target_svt:
+            continue
+        donor_slot: int | None = None
+        for cand_slot in range(6):
+            if cand_slot == target_slot or cand_slot == locked_sup:
+                continue
+            if sim_svt.get(cand_slot) == target_svt:
+                # Don't steal a servant that is already sitting in its own correct target slot
+                cand_req = own_by_slot.get(cand_slot)
+                if cand_req is not None and cand_req.svt_id == target_svt:
+                    continue
+                donor_slot = cand_slot
+                break
+        if donor_slot is not None:
+            party_swaps.append((donor_slot, target_slot))
+            sim_svt[donor_slot], sim_svt[target_slot] = sim_svt[target_slot], sim_svt[donor_slot]
+            sim_loaded[donor_slot], sim_loaded[target_slot] = (
+                sim_loaded[target_slot],
+                sim_loaded[donor_slot],
+            )
+
+    # 2) By default preserve servants occupying plan-empty slots (commonly used for bond farming);
+    # only remove them if the caller explicitly disables `keep_empty_slot_servants`.
+    slots_to_remove: list[int] = []
+    if not cfg.keep_empty_slot_servants:
+        for slot in range(6):
+            if slot == locked_sup:
+                continue
+            if slot not in own_by_slot and sim_loaded.get(slot, False):
+                slots_to_remove.append(slot)
+                sim_svt[slot] = None
+                sim_loaded[slot] = False
+
+    # 3) Pick missing servants from local Box
+    servants_to_pick: list[tuple[int, TeamMember]] = []
+    swapped_slots = {s for pair in party_swaps for s in pair}
+    for slot in sorted(own_by_slot.keys()):
+        member = own_by_slot[slot]
+        if sim_svt.get(slot) != member.svt_id:
+            servants_to_pick.append((slot, member))
+
+    # 4) Sync Craft Essences (if enabled)
+    ces_to_pick: list[tuple[int, TeamMember]] = []
+    if cfg.sync_ce:
+        picked_svt_slots = {s for s, _ in servants_to_pick}
+        for slot in sorted(own_by_slot.keys()):
+            member = own_by_slot[slot]
+            if member.ce_id is None:
+                continue
+            if cfg.respect_member_ce_toggle and not member.check_ce:
+                continue
+            # If slot was neither swapped nor newly replaced AND current CE already matches, skip
+            if (
+                slot not in swapped_slots
+                and slot not in picked_svt_slots
+                and current_ce_ok.get(slot, False)
+            ):
+                continue
+            ces_to_pick.append((slot, member))
+
+    need_mc_sync = bool(cfg.sync_mystic_code and plan.mystic_code is not None and not current_mc_ok)
+
+    return TeamSyncPlan(
+        locked_support_slot=locked_sup,
+        slots_to_remove=slots_to_remove,
+        party_swaps=party_swaps,
+        servants_to_pick=servants_to_pick,
+        ces_to_pick=ces_to_pick,
+        need_mc_sync=need_mc_sync,
+    )
+
+
+def _offset_rect(roi_rect: Rect, local_rect: Rect) -> Rect:
+    return (
+        roi_rect[0] + local_rect[0],
+        roi_rect[1] + local_rect[1],
+        roi_rect[0] + local_rect[2],
+        roi_rect[1] + local_rect[3],
+    )
+
+
+class TeamVision:
+    """Visual recognizers for the FGO Team Formation screen, Servant/CE Box, and MC selector."""
+
+    def __init__(
+        self,
+        mapper: CoordinateMapper,
+        atlas_cache: AtlasCacheStore,
+        *,
+        battle_vision: BattleVision | None = None,
+        ui_assets_dir: Path | None = None,
+    ) -> None:
+        self.mapper = mapper
+        self.server: ServerRegion = mapper.server
+        self.atlas_cache = atlas_cache
+        self.battle_vision = battle_vision or BattleVision(
+            mapper, atlas_cache=atlas_cache, ui_assets_dir=ui_assets_dir
+        )
+        base_ui = ui_assets_dir or (PROJECT_ROOT / "backend" / "assets" / "ui")
+        self.ui_dir = base_ui / self.server.lower()
+        self.shared_dir = base_ui / "shared"
+
+    def _ui_tpl(self, rel_path: str) -> np.ndarray | None:
+        return load_image(self.ui_dir / rel_path)
+
+    def resolve_entity_filter_meta(
+        self, entity_type: Literal["servant", "equip"], entity_id: int
+    ) -> tuple[str | None, int | None]:
+        """Read `(normalized_class_key, rarity)` from locally cached Atlas entity metadata."""
+        regions: tuple[ServerRegion, ServerRegion] = (
+            ("CN", "JP") if self.server == "CN" else ("JP", "CN")
+        )
+        for reg in regions:
+            ent = self.atlas_cache.get_entity(entity_type, entity_id, reg)
+            if ent is None:
+                continue
+            meta = ent.load_meta()
+            cls_key = (
+                normalize_filter_class(meta.get("className"))
+                if entity_type == "servant"
+                else None
+            )
+            rarity_raw = meta.get("rarity")
+            rarity = (
+                int(rarity_raw)
+                if isinstance(rarity_raw, int) and 1 <= rarity_raw <= 5
+                else None
+            )
+            return cls_key, rarity
+        return None, None
+
+    # ------------------------------------------------------------------
+    # 1. Team Screen: Support Slot & Slot Content Inspection
+    # ------------------------------------------------------------------
+
+    def detect_team_support_slot(
+        self, frame: np.ndarray
+    ) -> tuple[int | None, list[DetectionBox]]:
+        """Locate which slot `0..5` on the Team Formation screen is the SUPPORT slot."""
+        scale = self.mapper.metrics.scale
+        if scale <= 0:
+            return None, []
+
+        tpls = [
+            tpl
+            for name in ("team_support_badge.png", "assist.png", "assist1.png")
+            if (tpl := self._ui_tpl(name)) is not None
+        ]
+        best_slot: int | None = None
+        best_score = 0.0
+        best_rect: Rect | None = None
+
+        for slot in range(6):
+            roi_rect = self.mapper.get_roi("team_support_badges", slot)
+            roi = crop_roi(frame, roi_rect)
+            if roi.size == 0:
+                continue
+            for tpl in tpls:
+                for mul in (1.0, 0.88, 1.12):
+                    hit = match_template(roi, tpl, threshold=0.66, scale=scale * mul)
+                    if hit is not None and hit[0] > best_score:
+                        best_score = hit[0]
+                        best_slot = slot
+                        best_rect = _offset_rect(roi_rect, hit[1])
+
+        if best_slot is not None and best_rect is not None:
+            return best_slot, [
+                DetectionBox(
+                    label=f"SUPPORT S{best_slot + 1}",
+                    rect=best_rect,
+                    score=best_score,
+                    category="assist",
+                    color_bgr=COLOR_SUPPORT_BADGE,
+                )
+            ]
+
+        # Fallback: detect bright white-with-red '+SUPPORT' badge or orange stripe in slot header
+        badge_best_slot: int | None = None
+        badge_best_score = 0.0
+        for slot in range(6):
+            roi_rect = self.mapper.get_roi("team_support_badges", slot)
+            patch = crop_roi(frame, roi_rect)
+            if patch.size == 0:
+                continue
+            hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            white_ratio = float(((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 215)).mean())
+            red_ratio = float(
+                (((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 170)) & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 120)).mean()
+            )
+            if white_ratio >= 0.35 and red_ratio >= 0.03:
+                sc = min(1.0, white_ratio + red_ratio * 3.0)
+                if sc > badge_best_score:
+                    badge_best_score = sc
+                    badge_best_slot = slot
+
+        if badge_best_slot is not None:
+            rect = self.mapper.get_roi("team_support_badges", badge_best_slot)
+            return badge_best_slot, [
+                DetectionBox(
+                    label=f"SUPPORT S{badge_best_slot + 1}",
+                    rect=rect,
+                    score=badge_best_score,
+                    category="assist",
+                    color_bgr=COLOR_SUPPORT_BADGE,
+                )
+            ]
+
+        return None, []
+
+    def inspect_team_slots(
+        self,
+        frame: np.ndarray,
+        candidate_svt_ids: list[int],
+        expected_ce_by_slot: dict[int, int],
+    ) -> tuple[dict[int, int | None], dict[int, bool], dict[int, bool]]:
+        """Inspect all 6 Team slots against candidate plan servant IDs and expected CEs."""
+        unique_ids = list(dict.fromkeys(candidate_svt_ids))
+        slot_svt: dict[int, int | None] = {}
+        slot_loaded: dict[int, bool] = {}
+        slot_ce_ok: dict[int, bool] = {}
+
+        for slot in range(6):
+            loaded = self.battle_vision.is_team_slot_loaded(frame, slot)
+            slot_loaded[slot] = loaded
+            if not loaded:
+                slot_svt[slot] = None
+                slot_ce_ok[slot] = False
+                continue
+
+            best_sid: int | None = None
+            best_score = 0.0
+            for sid in unique_ids:
+                if not self.battle_vision.has_team_servant_templates(sid):
+                    continue
+                ok, sc = self.battle_vision.verify_team_servant(frame, slot, sid)
+                if ok and sc > best_score:
+                    best_score = sc
+                    best_sid = sid
+            slot_svt[slot] = best_sid
+
+            exp_ce = expected_ce_by_slot.get(slot)
+            if exp_ce is not None and self.battle_vision.has_team_ce_templates(exp_ce):
+                ce_ok, _ = self.battle_vision.verify_team_ce(frame, slot, exp_ce)
+                slot_ce_ok[slot] = ce_ok
+            else:
+                slot_ce_ok[slot] = False
+
+        return slot_svt, slot_loaded, slot_ce_ok
+
+    # ------------------------------------------------------------------
+    # 2. Box / Selector Screen Detection (Template + Bilingual OCR Fallback)
+    # ------------------------------------------------------------------
+
+    def detect_box_kind(self, frame: np.ndarray) -> BoxKind:
+        """Identify whether the current screen is Servant Box, CE Box, or Mystic Code selector."""
+        scale = self.mapper.metrics.scale
+        tpl_checks: tuple[tuple[BoxKind, str, str], ...] = (
+            ("servant", "box_header_title", "team_box_servant.png"),
+            ("ce", "box_header_title", "team_box_ce.png"),
+            ("mc", "box_header_title", "team_mc_select.png"),
+        )
+        for kind, roi_name, tpl_name in tpl_checks:
+            tpl = self._ui_tpl(tpl_name)
+            if tpl is None:
+                continue
+            roi = crop_roi(frame, self.mapper.get_roi(roi_name))
+            if match_template(roi, tpl, threshold=0.76, scale=scale) is not None:
+                return kind
+
+        # Bilingual offline RapidOCR on top-left screen header title
+        if LocalOcrEngine.is_available(self.server):
+            title_roi = crop_roi(frame, self.mapper.get_roi("box_header_title"))
+            text, _ = LocalOcrEngine.read_line(title_roi, server=self.server)
+            low = text.strip().lower()
+            if any(k in low for k in ("魔術礼装", "魔术礼装", "mystic")):
+                return "mc"
+            if any(k in low for k in ("概念礼装", "概念禮裝", "礼装選択", "礼装选择")):
+                return "ce"
+            if any(k in low for k in ("サーヴァント", "从者", "從者")):
+                return "servant"
+
+        return "unknown"
+
+    def is_filter_modal_open(self, frame: np.ndarray) -> bool:
+        """Detect whether the Box Filter modal ('フィルター / 筛选') is currently open."""
+        scale = self.mapper.metrics.scale
+        tpl = self._ui_tpl("box_filter_reset.png")
+        if tpl is not None:
+            roi = crop_roi(frame, self.mapper.get_roi("box_filter_reset_btn"))
+            if match_template(roi, tpl, threshold=0.76, scale=scale) is not None:
+                return True
+
+        if LocalOcrEngine.is_available(self.server):
+            reset_roi = crop_roi(frame, self.mapper.get_roi("box_filter_reset_btn"))
+            txt, _ = LocalOcrEngine.read_line(reset_roi, server=self.server)
+            if any(k in txt for k in ("初期", "重置", "全部解除", "解除", "リセット")):
+                return True
+        return False
+
+    def detect_button_point(
+        self,
+        frame: np.ndarray,
+        roi_name: str,
+        fallback_point_name: str,
+        *,
+        tpl_names: tuple[str, ...] = (),
+        ocr_keywords: tuple[str, ...] = (),
+    ) -> tuple[int, int]:
+        """Locate a UI button via optional template, OCR verify, or YAML fallback point."""
+        scale = self.mapper.metrics.scale
+        roi_rect = self.mapper.get_roi(roi_name)
+        roi = crop_roi(frame, roi_rect)
+        for tpl_name in tpl_names:
+            tpl = self._ui_tpl(tpl_name)
+            if tpl is None:
+                continue
+            hit = match_template(roi, tpl, threshold=0.74, scale=scale)
+            if hit is not None:
+                abs_rect = _offset_rect(roi_rect, hit[1])
+                return ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
+        if ocr_keywords and LocalOcrEngine.is_available(self.server):
+            txt, _ = LocalOcrEngine.read_line(roi, server=self.server)
+            if any(kw in txt for kw in ocr_keywords):
+                return ((roi_rect[0] + roi_rect[2]) // 2, (roi_rect[1] + roi_rect[3]) // 2)
+        return self.mapper.get_point(fallback_point_name)
+
+    # ------------------------------------------------------------------
+    # 3. Box Grid Matching (Adaptive Scale for Servant Faces & CE Icons)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_dimmed_in_party(card_patch: np.ndarray) -> bool:
+        """Detect darkened '編成中 / 编队中' servant icons in the Box grid."""
+        if card_patch.size == 0:
+            return False
+        hsv = cv2.cvtColor(card_patch, cv2.COLOR_BGR2HSV)
+        mean_v = float(hsv[:, :, 2].mean())
+        return mean_v < 92.0
+
+    def _check_ce_mlb_star(
+        self, frame: np.ndarray, ce_rect: Rect, *, matched_top_band: bool = False
+    ) -> bool:
+        """Check whether a Craft Essence icon in Box is Max Limit Broken (MLB).
+
+        Supports both:
+        1. FGO CE Box 4 bright yellow-green limit-break diamonds in the card's lower-right band
+           (all 4 lit spans >= 45% of card width, clearly distinguishing MLB from 0..3 LB);
+        2. Classic golden MLB star icon in the bottom-right corner (fallback & synthetic tests).
+        """
+        h, w = frame.shape[:2]
+        cw = max(1, ce_rect[2] - ce_rect[0])
+        ch = max(1, ce_rect[3] - ce_rect[1])
+
+        # 1) 4-diamond yellow-green MLB band in FGO CE Box card (sits below the art crop)
+        if matched_top_band:
+            dy1 = max(0, min(h - 1, ce_rect[3] + round(cw * 0.15)))
+            dy2 = max(dy1 + 1, min(h, ce_rect[3] + round(cw * 0.46)))
+            dx1 = max(0, min(w - 1, ce_rect[0] + round(cw * 0.22)))
+            dx2 = max(dx1 + 1, min(w, ce_rect[2] + round(cw * 0.04)))
+        else:
+            dy1 = max(0, min(h - 1, ce_rect[1] + round(ch * 0.72)))
+            dy2 = max(dy1 + 1, min(h, ce_rect[3] + round(ch * 0.60)))
+            dx1 = max(0, min(w - 1, ce_rect[0] + round(cw * 0.22)))
+            dx2 = max(dx1 + 1, min(w, ce_rect[2] + round(cw * 0.15)))
+
+        d_patch = frame[dy1:dy2, dx1:dx2]
+        if d_patch.size > 0:
+            hsv_d = cv2.cvtColor(d_patch, cv2.COLOR_BGR2HSV)
+            # Calibrated on live JP MLB (dens 0.076..0.088, span 0.72) vs non-MLB (0.0, 0.0)
+            green_mlb = (
+                (hsv_d[:, :, 0] >= 30)
+                & (hsv_d[:, :, 0] <= 75)
+                & (hsv_d[:, :, 1] >= 75)
+                & (hsv_d[:, :, 2] >= 180)
+            )
+            density = float(green_mlb.mean())
+            col_hits = np.where(green_mlb.any(axis=0))[0]
+            span_ratio = (
+                float(col_hits[-1] - col_hits[0]) / max(1, d_patch.shape[1])
+                if len(col_hits) >= 2
+                else 0.0
+            )
+            if density >= 0.035 and span_ratio >= 0.50:
+                return True
+
+        # 2) Fallback: golden MLB star badge in bottom-right corner
+        sx1 = max(0, min(w - 1, ce_rect[0] + round(cw * 0.55)))
+        sy1 = max(0, min(h - 1, ce_rect[1] + round(ch * 0.65)))
+        sx2 = max(sx1 + 1, min(w, ce_rect[2] + round(cw * 0.35)))
+        sy2 = max(sy1 + 1, min(h, ce_rect[3] + round(ch * 0.35)))
+        corner = frame[sy1:sy2, sx1:sx2]
+        if corner.size == 0:
+            return False
+
+        star_tpl = self._ui_tpl("full_equip_star.png")
+        if star_tpl is not None:
+            for mul in (0.75, 0.9, 1.05, 1.2):
+                if (
+                    match_template(
+                        corner,
+                        star_tpl,
+                        threshold=0.72,
+                        scale=self.mapper.metrics.scale * mul,
+                    )
+                    is not None
+                ):
+                    return True
+
+        hsv = cv2.cvtColor(corner, cv2.COLOR_BGR2HSV)
+        gold = (
+            (hsv[:, :, 0] >= 16)
+            & (hsv[:, :, 0] <= 34)
+            & (hsv[:, :, 1] >= 150)
+            & (hsv[:, :, 2] >= 200)
+        )
+        return float(gold.mean()) >= 0.045
+
+    def find_servant_in_box(
+        self,
+        frame: np.ndarray,
+        svt_id: int,
+        *,
+        exclude_in_party: bool = False,
+        threshold: float = 0.72,
+    ) -> BoxSearchOutcome:
+        """Search all cached ascension/costume faces of `svt_id` across the Box grid."""
+        outcome = BoxSearchOutcome()
+        face_paths = self.atlas_cache.list_entity_assets("servant", svt_id, "faces")
+        if not face_paths:
+            return outcome
+
+        grid_rect = self.mapper.get_roi("box_grid")
+        grid_roi = crop_roi(frame, grid_rect)
+        if grid_roi.size == 0 or self.mapper.metrics.scale <= 0:
+            return outcome
+
+        base_scale = self.mapper.metrics.scale
+        # 1.85 = 6-column JP/CN large grid (237px card on 1080p); 1.55/1.30 = 7/8-col; 1.0 = native
+        scale_candidates = (1.85, 1.55, 1.30, 1.0, 2.05)
+
+        best_match: BoxMatch | None = None
+        for variant_key, path in face_paths.items():
+            tpl = load_image(path)
+            if tpl is None:
+                continue
+            th, tw = tpl.shape[:2]
+            # Upper-middle face crop avoids top 'NEW! Lv.xx' and bottom 'COST / はずす' overlays
+            crop = tpl[int(th * 0.18) : int(th * 0.64), int(tw * 0.16) : int(tw * 0.84)]
+            for sc in scale_candidates:
+                hits = match_template_all(
+                    grid_roi,
+                    crop,
+                    threshold=max(0.45, threshold - 0.15),
+                    scale=base_scale * sc,
+                    max_hits=6,
+                )
+                for score, local_rect in hits:
+                    outcome.best_raw_score = max(outcome.best_raw_score, score)
+                    if score < threshold:
+                        continue
+                    abs_rect = _offset_rect(grid_rect, local_rect)
+                    dimmed = self._is_dimmed_in_party(crop_roi(frame, abs_rect))
+                    if exclude_in_party and dimmed:
+                        continue
+                    cx = (abs_rect[0] + abs_rect[2]) // 2
+                    cy = (abs_rect[1] + abs_rect[3]) // 2
+                    cand = BoxMatch(
+                        click_pos=(cx, cy),
+                        rect=abs_rect,
+                        score=score,
+                        variant_key=variant_key,
+                        is_in_party=dimmed,
+                    )
+                    if best_match is None or cand.score > best_match.score:
+                        best_match = cand
+            if best_match is not None and best_match.score >= 0.85:
+                break
+
+        if best_match is not None:
+            outcome.match = best_match
+            outcome.boxes.append(
+                DetectionBox(
+                    label=f"SVT #{svt_id} ({best_match.variant_key})",
+                    rect=best_match.rect,
+                    score=best_match.score,
+                    category="ui",
+                    color_bgr=COLOR_BOX_MATCH,
+                )
+            )
+        return outcome
+
+    def find_ce_in_box(
+        self,
+        frame: np.ndarray,
+        ce_id: int,
+        *,
+        require_mlb: bool = False,
+        threshold: float = 0.72,
+    ) -> BoxSearchOutcome:
+        """Search cached `equip_face` templates of `ce_id` across the CE Box grid."""
+        outcome = BoxSearchOutcome()
+        ce_paths = self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face")
+        if not ce_paths:
+            return outcome
+
+        rois_cfg = self.mapper.layout.get("rois", {})
+        grid_roi_name = "ce_box_grid" if "ce_box_grid" in rois_cfg else "box_grid"
+        grid_rect = self.mapper.get_roi(grid_roi_name)
+        grid_roi = crop_roi(frame, grid_rect)
+        if grid_roi.size == 0 or self.mapper.metrics.scale <= 0:
+            return outcome
+
+        base_scale = self.mapper.metrics.scale
+        scale_candidates = (1.85, 2.05, 1.65, 1.35, 1.0)
+
+        best_match: BoxMatch | None = None
+        for variant_key, path in ce_paths.items():
+            tpl = load_image(path)
+            if tpl is None:
+                continue
+            th, tw = tpl.shape[:2]
+            # For Atlas 150x68 wide equipFace banners, top-half crop dodges '装備中' & 'COST' text;
+            # keep center crop too for square/synthetic templates.
+            crops: list[tuple[np.ndarray, bool]] = [
+                (tpl[int(th * 0.14) : int(th * 0.80), int(tw * 0.12) : int(tw * 0.78)], False),
+            ]
+            if tw >= int(th * 1.4):
+                crops.insert(
+                    0,
+                    (tpl[int(th * 0.10) : int(th * 0.52), int(tw * 0.10) : int(tw * 0.88)], True),
+                )
+
+            for crop, is_top_band in crops:
+                scales = (1.85, 2.05, 1.65, 1.35) if is_top_band else scale_candidates
+                for sc in scales:
+                    hits = match_template_all(
+                        grid_roi,
+                        crop,
+                        threshold=max(0.45, threshold - 0.15),
+                        scale=base_scale * sc,
+                        max_hits=8,
+                    )
+                    for score, local_rect in hits:
+                        outcome.best_raw_score = max(outcome.best_raw_score, score)
+                        if score < threshold:
+                            continue
+                        abs_rect = _offset_rect(grid_rect, local_rect)
+                        is_mlb = self._check_ce_mlb_star(
+                            frame, abs_rect, matched_top_band=is_top_band
+                        )
+                        if require_mlb and not is_mlb:
+                            outcome.found_non_mlb = True
+                            continue
+                        cx = (abs_rect[0] + abs_rect[2]) // 2
+                        cy = (abs_rect[1] + abs_rect[3]) // 2
+                        cand = BoxMatch(
+                            click_pos=(cx, cy),
+                            rect=abs_rect,
+                            score=score,
+                            variant_key=variant_key,
+                            is_mlb=is_mlb,
+                        )
+                        if best_match is None or (cand.is_mlb, cand.score) > (
+                            best_match.is_mlb,
+                            best_match.score,
+                        ):
+                            best_match = cand
+                if best_match is not None and best_match.score >= 0.84:
+                    break
+            if best_match is not None and best_match.score >= 0.84:
+                break
+
+        if best_match is not None:
+            outcome.match = best_match
+            tag = " MLB" if best_match.is_mlb else ""
+            outcome.boxes.append(
+                DetectionBox(
+                    label=f"CE #{ce_id}{tag}",
+                    rect=best_match.rect,
+                    score=best_match.score,
+                    category="ui",
+                    color_bgr=COLOR_BOX_MATCH,
+                )
+            )
+        return outcome
+
+    def _match_mc_in_roi(
+        self,
+        frame: np.ndarray,
+        roi_name: str,
+        mc_id: int,
+        *,
+        scales: tuple[float, ...],
+        crop_bottom_ratio: float = 1.0,
+        threshold: float = 0.68,
+    ) -> BoxSearchOutcome:
+        outcome = BoxSearchOutcome()
+        item_paths = self.atlas_cache.list_entity_assets("mc", mc_id, "item")
+        if not item_paths or roi_name not in self.mapper.layout.get("rois", {}):
+            return outcome
+
+        roi_rect = self.mapper.get_roi(roi_name)
+        roi_raw = crop_roi(frame, roi_rect)
+        base_scale = self.mapper.metrics.scale
+        if roi_raw.size == 0 or base_scale <= 0:
+            return outcome
+
+        if abs(base_scale - 1.0) > 1e-3:
+            roi = cv2.resize(
+                roi_raw,
+                (
+                    max(8, round(roi_raw.shape[1] / base_scale)),
+                    max(8, round(roi_raw.shape[0] / base_scale)),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            roi = roi_raw
+
+        best_match: BoxMatch | None = None
+        for variant_key, path in item_paths.items():
+            raw_bytes = np.fromfile(str(path), dtype=np.uint8)
+            if raw_bytes.size == 0:
+                continue
+            rgba = cv2.imdecode(raw_bytes, cv2.IMREAD_UNCHANGED)
+            if rgba is None or rgba.ndim != 3:
+                continue
+            if rgba.shape[2] == 4:
+                alpha = rgba[:, :, 3]
+                ys, xs = np.where(alpha > 20)
+                if ys.size == 0:
+                    continue
+                bgr = rgba[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1, :3]
+                msk = (
+                    alpha[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+                    > 180
+                ).astype(np.uint8) * 255
+                msk = cv2.erode(msk, np.ones((5, 5), np.uint8), iterations=1)
+                if int((msk > 0).sum()) < 40:
+                    msk = None
+            else:
+                bgr = rgba[:, :, :3]
+                msk = None
+
+            if crop_bottom_ratio < 0.99:
+                cut_h = max(12, round(bgr.shape[0] * crop_bottom_ratio))
+                bgr = bgr[:cut_h, :]
+                if msk is not None:
+                    msk = msk[:cut_h, :]
+
+            for sc in scales:
+                hit = match_template(
+                    roi,
+                    bgr,
+                    mask=msk,
+                    threshold=max(0.45, threshold - 0.15),
+                    scale=sc,
+                )
+                if hit is None:
+                    continue
+                score, local_rect = hit
+                outcome.best_raw_score = max(outcome.best_raw_score, score)
+                if score < threshold:
+                    continue
+                lx1 = round(local_rect[0] * base_scale)
+                ly1 = round(local_rect[1] * base_scale)
+                lx2 = round(local_rect[2] * base_scale)
+                ly2 = round(local_rect[3] * base_scale)
+                abs_rect = _offset_rect(roi_rect, (lx1, ly1, lx2, ly2))
+                cand = BoxMatch(
+                    click_pos=(
+                        (abs_rect[0] + abs_rect[2]) // 2,
+                        (abs_rect[1] + abs_rect[3]) // 2,
+                    ),
+                    rect=abs_rect,
+                    score=score,
+                    variant_key=variant_key,
+                )
+                if best_match is None or cand.score > best_match.score:
+                    best_match = cand
+            if best_match is not None and best_match.score >= 0.90:
+                break
+
+        if best_match is not None:
+            outcome.match = best_match
+            outcome.boxes.append(
+                DetectionBox(
+                    label=f"MC #{mc_id}",
+                    rect=best_match.rect,
+                    score=best_match.score,
+                    category="ui",
+                    color_bgr=COLOR_BOX_MATCH,
+                )
+            )
+        return outcome
+
+    def is_mystic_code_preview_selected(self, frame: np.ndarray, mc_id: int) -> tuple[bool, float]:
+        """Check whether the large preview box on the Mystic Code screen already shows `mc_id`."""
+        outcome = self._match_mc_in_roi(
+            frame,
+            "mc_preview_icon",
+            mc_id,
+            scales=(1.35, 1.25, 1.45, 1.15),
+            crop_bottom_ratio=1.0,
+            threshold=0.76,
+        )
+        return outcome.match is not None, round(outcome.best_raw_score, 3)
+
+    def find_mystic_code_in_selector(
+        self, frame: np.ndarray, mc_id: int, *, threshold: float = 0.78
+    ) -> BoxSearchOutcome:
+        """Search cached Mystic Code `item` icons inside the bottom Mystic Code carousel strip."""
+        return self._match_mc_in_roi(
+            frame,
+            "mc_select_list",
+            mc_id,
+            scales=(0.72, 0.78, 0.65, 0.85),
+            crop_bottom_ratio=0.78,
+            threshold=threshold,
+        )
+
+    def is_total_cost_exceeded(self, frame: np.ndarray, *, on_box_screen: bool = False) -> bool:
+        """Detect red over-limit TOTAL COST digits on either Team screen or Box screen."""
+        vrect = (330, 150, 660, 230) if on_box_screen else (1360, 1000, 1620, 1075)
+        anchor = "left" if on_box_screen else "start"
+        patch = crop_roi(frame, self.mapper.map_rect(vrect, anchor))
+        if patch.size == 0:
+            return False
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        # FGO turns the TOTAL COST numerator bright red/crimson when over party cost limit
+        red = (
+            ((hsv[:, :, 0] <= 8) | (hsv[:, :, 0] >= 172))
+            & (hsv[:, :, 1] >= 150)
+            & (hsv[:, :, 2] >= 175)
+        )
+        return float(red.mean()) >= 0.015
+
+    def is_team_edit_pending_decide(self, frame: np.ndarray) -> bool:
+        """Return True if Team screen bottom-right shows '決定' (unsaved edits) vs 'クエスト開始'."""
+        return (
+            self.battle_vision._match_in_roi(
+                frame, "start_task_btn", "teamDecide.png", threshold=0.76
+            )
+            is not None
+        )
+
+    def detect_confirm_yes_button(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Detect the right-side 'はい / 是' confirmation button on FGO modal dialogs."""
+        yes_tpl = self._ui_tpl("listupdate.png")
+        if yes_tpl is None:
+            return None
+        roi_rect = self.mapper.map_rect((980, 740, 1540, 940), "center")
+        roi = crop_roi(frame, roi_rect)
+        hit = match_template(roi, yes_tpl, threshold=0.76, scale=self.mapper.metrics.scale)
+        if hit is None:
+            return None
+        abs_rect = _offset_rect(roi_rect, hit[1])
+        return ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
+
+    def grid_signature(self, frame: np.ndarray, *, roi_name: str = "box_grid") -> np.ndarray:
+        """Downsampled thumbnail of a Box grid ROI used to detect scroll-to-bottom reliably."""
+        rois_cfg = self.mapper.layout.get("rois", {})
+        target_roi = roi_name if roi_name in rois_cfg else "box_grid"
+        roi = crop_roi(frame, self.mapper.get_roi(target_roi))
+        if roi.size == 0:
+            return np.zeros((36, 64, 3), dtype=np.uint8)
+        return cv2.resize(roi, (64, 36), interpolation=cv2.INTER_AREA)
+
+    @staticmethod
+    def is_grid_unchanged(prev_sig: np.ndarray | None, cur_sig: np.ndarray) -> bool:
+        if prev_sig is None or prev_sig.shape != cur_sig.shape:
+            return False
+        diff = float(np.mean(np.abs(cur_sig.astype(np.float32) - prev_sig.astype(np.float32))))
+        return diff < 1.5
+
+
+class TeamFormationBuilder:
+    """Executes one-shot automatic party setup on the pre-battle Team Confirmation screen."""
+
+    def __init__(
+        self,
+        device: DeviceDriver,
+        atlas_cache: AtlasCacheStore,
+        *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.device = device
+        self.atlas_cache = atlas_cache
+        self._on_event = on_event
+
+        self.battle_vision = BattleVision(device.mapper, atlas_cache=atlas_cache)
+        self.team_vision = TeamVision(
+            device.mapper, atlas_cache, battle_vision=self.battle_vision
+        )
+
+        self._lock = threading.Lock()
+        self._preview_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._status = TeamSyncStatus()
+        self._last_preview_boxes: list[DetectionBox] = []
+
+    def status(self) -> TeamSyncStatus:
+        with self._lock:
+            return TeamSyncStatus(**asdict(self._status))
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def last_preview_boxes(self) -> list[DetectionBox]:
+        with self._preview_lock:
+            return list(self._last_preview_boxes)
+
+    def _set_preview_boxes(self, boxes: list[DetectionBox]) -> None:
+        with self._preview_lock:
+            self._last_preview_boxes = list(boxes)
+
+    def _update_status(self, **kwargs: Any) -> None:
+        with self._lock:
+            for k, v in kwargs.items():
+                setattr(self._status, k, v)
+
+    def _emit(
+        self, event_type: str, message: str, extra: dict[str, Any] | None = None
+    ) -> None:
+        payload: dict[str, Any] = {
+            "type": event_type,
+            "message": message,
+            "team_sync_status": self.status().to_dict(),
+        }
+        if extra:
+            payload.update(extra)
+        if self._on_event is not None:
+            try:
+                self._on_event(payload)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("TeamFormationBuilder event subscriber error: %s", exc)
+
+    def _trigger_alert(self, *, reason: str, title: str, detail: str) -> None:
+        self._stop_event.set()
+        self._update_status(
+            state="paused_alert",
+            last_message=title,
+            last_error=detail.splitlines()[0] if detail else title,
+            alert_title=title,
+            alert_detail=detail,
+            alert_reason=reason,
+        )
+        self._emit(
+            "alert",
+            title,
+            extra={
+                "title": title,
+                "detail": detail,
+                "reason": reason,
+                "source": "team_sync",
+            },
+        )
+
+    def _sleep(self, sec: float) -> None:
+        self._stop_event.wait(timeout=max(0.0, sec))
+
+    def start(self, plan: BattlePlan, config: TeamSyncConfig | None = None) -> TeamSyncStatus:
+        if self.is_running():
+            raise RuntimeError("自动配队任务已在运行中")
+
+        cfg = config or TeamSyncConfig()
+        self._stop_event.clear()
+        self._set_preview_boxes([])
+
+        with self._lock:
+            self._status = TeamSyncStatus(
+                state="running",
+                plan_id=plan.plan_id,
+                plan_name=plan.name,
+                step_index=0,
+                total_steps=0,
+                current_step_label="检查编队界面与助战栏",
+                last_message=f"开始自动配队：{plan.name}",
+            )
+        self._emit("team_sync_status", self._status.last_message)
+
+        self._thread = threading.Thread(
+            target=self._run_entry,
+            args=(plan, cfg),
+            name="LaplaceTeamFormationBuilder",
+            daemon=True,
+        )
+        self._thread.start()
+        return self.status()
+
+    def stop(self) -> TeamSyncStatus:
+        self._stop_event.set()
+        with self._lock:
+            if self._status.state == "running":
+                self._status.state = "stopping"
+                self._status.last_message = "正在停止自动配队..."
+        self._emit("team_sync_status", "收到停止指令，正在安全退出自动配队...")
+        return self.status()
+
+    # ------------------------------------------------------------------
+    # Main Orchestration Flow
+    # ------------------------------------------------------------------
+
+    def _run_entry(self, plan: BattlePlan, cfg: TeamSyncConfig) -> None:
+        try:
+            frame = self.device.capture()
+
+            # 1) Verify we are strictly on the pre-battle Team Confirmation screen
+            if not self.battle_vision.is_stage(frame, "team"):
+                stage, boxes = self.battle_vision.detect_stage(frame)
+                self._set_preview_boxes(boxes)
+                self._trigger_alert(
+                    reason="auto_team_wrong_screen",
+                    title="当前不在编队确认页，已自动停机",
+                    detail=(
+                        f"自动配队仅支持在进入副本后的「编队确认页」使用（当前识别阶段：{stage}）。\n"
+                        "请先在游戏内选好助战进入编队确认页，切换到希望被覆盖的队伍并调好助战栏位置后，再重新执行。"
+                    ),
+                )
+                return
+
+            # Dismiss stray centered modal (e.g. Grand Duel restriction popup) if present
+            modal_close = self.battle_vision.detect_team_modal_close(frame)
+            if modal_close is not None:
+                self._emit("log", "检测到编队界面提示弹窗，已自动关闭")
+                self.device.tap(*modal_close)
+                self._sleep(max(0.5, cfg.action_delay_sec))
+                frame = self.device.capture()
+
+            # 2) Detect game SUPPORT slot and run strict precheck
+            game_support_slot, sup_boxes = self.team_vision.detect_team_support_slot(frame)
+            self._set_preview_boxes(sup_boxes)
+
+            _, own_by_slot = resolve_target_own_members(plan, cfg.support_policy)
+            candidate_svt_ids = [m.svt_id for m in own_by_slot.values()]
+            expected_ce_by_slot = {
+                s: m.ce_id for s, m in own_by_slot.items() if m.ce_id is not None
+            }
+
+            current_slots_svt, current_slots_loaded, current_ce_ok = (
+                self.team_vision.inspect_team_slots(frame, candidate_svt_ids, expected_ce_by_slot)
+            )
+            current_mc_ok = True
+            if cfg.sync_mystic_code and plan.mystic_code is not None:
+                current_mc_ok, _ = self.battle_vision.verify_mystic_code(
+                    frame, plan.mystic_code.mc_id
+                )
+
+            plan_or_err = build_team_sync_plan(
+                plan,
+                cfg,
+                game_support_slot=game_support_slot,
+                current_slots_svt=current_slots_svt,
+                current_slots_loaded=current_slots_loaded,
+                current_ce_ok=current_ce_ok,
+                current_mc_ok=current_mc_ok,
+            )
+            if isinstance(plan_or_err, TeamSyncPrecheckError):
+                self._trigger_alert(
+                    reason=plan_or_err.reason,
+                    title=plan_or_err.title,
+                    detail=plan_or_err.detail,
+                )
+                return
+
+            sync_plan = plan_or_err
+            if sync_plan.total_operations == 0:
+                self._update_status(
+                    state="finished",
+                    step_index=1,
+                    total_steps=1,
+                    current_step_label="编队已完全匹配",
+                    last_message="当前编队已完全符合 Chaldea 配队，无需调整",
+                )
+                self._emit("team_sync_status", self._status.last_message)
+                return
+
+            total_steps = sync_plan.total_operations + 1  # +1 for final verification
+            step_idx = 0
+            self._update_status(total_steps=total_steps)
+            self._emit(
+                "log",
+                f"编队差异分析完成：换位 {len(sync_plan.party_swaps)} 次 / "
+                f"卸下 {len(sync_plan.slots_to_remove)} 槽 / "
+                f"选从者 {len(sync_plan.servants_to_pick)} 名 / "
+                f"选礼装 {len(sync_plan.ces_to_pick)} 张"
+                f"{' / 切御主礼装' if sync_plan.need_mc_sync else ''}",
+            )
+
+            # 3) Remove extra occupied non-support slots first (frees COST safely)
+            for slot in sync_plan.slots_to_remove:
+                if self._stop_event.is_set():
+                    break
+                step_idx += 1
+                self._advance_step(step_idx, total_steps, f"卸下 {slot + 1} 号位多余从者")
+                if not self._remove_slot_servant(slot, cfg):
+                    return
+
+            # 4) Execute in-party swaps via Party Swap mode
+            if sync_plan.party_swaps and not self._stop_event.is_set():
+                step_idx = self._execute_party_swaps(
+                    sync_plan.party_swaps, step_idx, total_steps, cfg
+                )
+                if step_idx < 0:
+                    return
+
+            # 5) Pick missing servants from local Servant Box
+            for slot, member in sync_plan.servants_to_pick:
+                if self._stop_event.is_set():
+                    break
+                step_idx += 1
+                svt_name = member.name_cn or member.name or f"ID {member.svt_id}"
+                self._advance_step(step_idx, total_steps, f"{slot + 1} 号位选择「{svt_name}」")
+                if not self._pick_servant_for_slot(slot, member, cfg):
+                    return
+                with self._lock:
+                    self._status.slots_updated.append(slot)
+
+            # 6) Sync Craft Essences from local CE Box (if enabled)
+            for slot, member in sync_plan.ces_to_pick:
+                if self._stop_event.is_set():
+                    break
+                step_idx += 1
+                ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
+                self._advance_step(step_idx, total_steps, f"{slot + 1} 号位装备「{ce_name}」")
+                if not self._pick_ce_for_slot(slot, member, cfg):
+                    return
+                with self._lock:
+                    self._status.ces_updated.append(slot)
+
+            # 6.5) Commit pending party edits ('決定' -> 'クエスト開始') before Mystic Code / final verify
+            if not self._stop_event.is_set() and not self._commit_team_edits_if_needed(cfg):
+                return
+
+            # 7) Sync Mystic Code (if enabled)
+            if (
+                sync_plan.need_mc_sync
+                and plan.mystic_code is not None
+                and not self._stop_event.is_set()
+            ):
+                step_idx += 1
+                mc_name = (
+                    plan.mystic_code.name_cn
+                    or plan.mystic_code.name
+                    or f"ID {plan.mystic_code.mc_id}"
+                )
+                self._advance_step(step_idx, total_steps, f"切换御主礼装「{mc_name}」")
+                if not self._select_mystic_code(plan.mystic_code.mc_id, mc_name, cfg):
+                    return
+                self._update_status(mc_updated=True)
+
+            if self._stop_event.is_set():
+                self._update_status(state="idle", last_message="自动配队已手动停止")
+                self._emit("team_sync_status", "自动配队已停止")
+                return
+
+            # 8) Final read-only verification on Team Confirmation screen
+            step_idx += 1
+            self._advance_step(step_idx, total_steps, "终态编队复核")
+            if not self._final_verify(plan, cfg, own_by_slot):
+                return
+
+            self._update_status(
+                state="finished",
+                step_index=total_steps,
+                current_step_label="自动配队完成",
+                last_message="自动配队已完成并通过复核，请确认后点击开始刷本",
+            )
+            self._emit("team_sync_status", self._status.last_message)
+        except Exception as exc:
+            logger.exception("TeamFormationBuilder failed with unexpected error")
+            self._update_status(
+                state="error",
+                last_error=str(exc),
+                last_message=f"自动配队异常中止: {exc}",
+            )
+            self._emit("error", f"自动配队异常中止: {exc}")
+
+    def _advance_step(self, step_idx: int, total_steps: int, label: str) -> None:
+        self._update_status(
+            step_index=step_idx,
+            total_steps=total_steps,
+            current_step_label=label,
+            last_message=f"[{step_idx}/{total_steps}] {label}",
+        )
+        self._emit("team_sync_status", f"[{step_idx}/{total_steps}] {label}")
+
+    def _wait_for_team_screen(self, timeout_sec: float) -> np.ndarray | None:
+        deadline = time.monotonic() + timeout_sec
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            frame = self.device.capture()
+            if self.battle_vision.is_stage(frame, "team"):
+                return frame
+            self._sleep(0.25)
+        return None
+
+    def _wait_leave_team_screen(self, timeout_sec: float) -> np.ndarray | None:
+        deadline = time.monotonic() + timeout_sec
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            frame = self.device.capture()
+            if not self.battle_vision.is_stage(frame, "team"):
+                return frame
+            self._sleep(0.25)
+        return None
+
+    # ------------------------------------------------------------------
+    # Atomic Actions
+    # ------------------------------------------------------------------
+
+    def _remove_slot_servant(self, slot: int, cfg: TeamSyncConfig) -> bool:
+        sx, sy = self.device.mapper.get_point("team_servant_slots", slot)
+        self.device.tap(sx, sy)
+        frame = self._wait_leave_team_screen(cfg.screen_wait_timeout_sec)
+        if frame is None:
+            if not self._stop_event.is_set():
+                self._trigger_alert(
+                    reason="auto_team_box_entry_failed",
+                    title="未能进入从者选择界面，已停机",
+                    detail=f"点击 {slot + 1} 号位后未检测到画面切换到从者列表，请检查游戏画面后重试。",
+                )
+            return False
+
+        # In FGO Servant Box, the currently equipped servant card auto-scrolls into view
+        # with an overlaid 'はずす / 卸下' pill button directly on that card.
+        self._sleep(max(0.45, cfg.action_delay_sec))
+        frame = self.device.capture()
+        remove_tpl = self.team_vision._ui_tpl("box_remove.png")
+        remove_pt: tuple[int, int] | None = None
+        if remove_tpl is not None:
+            grid_rect = self.device.mapper.get_roi("box_grid")
+            grid_roi = crop_roi(frame, grid_rect)
+            scale = self.device.mapper.metrics.scale
+            for mul in (1.0, 0.85, 0.72, 1.15):
+                hit = match_template(grid_roi, remove_tpl, threshold=0.72, scale=scale * mul)
+                if hit is not None:
+                    abs_rect = _offset_rect(grid_rect, hit[1])
+                    remove_pt = (
+                        (abs_rect[0] + abs_rect[2]) // 2,
+                        (abs_rect[1] + abs_rect[3]) // 2,
+                    )
+                    self._set_preview_boxes(
+                        [
+                            DetectionBox(
+                                label="はずす",
+                                rect=abs_rect,
+                                score=hit[0],
+                                category="ui",
+                                color_bgr=COLOR_BOX_MATCH,
+                            )
+                        ]
+                    )
+                    break
+
+        if remove_pt is None:
+            # Fallback: tap back so we don't blindly pick a wrong servant
+            bx, by = self.device.mapper.get_point("box_back_btn")
+            self.device.tap(bx, by)
+            self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+            self._trigger_alert(
+                reason="auto_team_remove_failed",
+                title=f"未识别到 {slot + 1} 号位的卸下按钮，已停机",
+                detail=(
+                    f"进入 {slot + 1} 号位从者列表后未检测到「はずす / 卸下」按钮。\n"
+                    "请先手动卸下该槽位多余从者，或重置从者筛选后再试。"
+                ),
+            )
+            return False
+
+        self.device.tap(*remove_pt)
+        self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+        return True
+
+    def _execute_party_swaps(
+        self,
+        swaps: list[tuple[int, int]],
+        step_idx: int,
+        total_steps: int,
+        cfg: TeamSyncConfig,
+    ) -> int:
+        frame = self.device.capture()
+        btn_x, btn_y = self.team_vision.detect_button_point(
+            frame,
+            "team_party_swap_btn",
+            "team_party_swap_btn",
+            tpl_names=("team_party_swap.png",),
+            ocr_keywords=("配置変更", "位置变更", "配置"),
+        )
+        self.device.tap(btn_x, btn_y)
+        self._sleep(max(0.55, cfg.action_delay_sec))
+
+        for slot_a, slot_b in swaps:
+            if self._stop_event.is_set():
+                return -1
+            step_idx += 1
+            self._advance_step(
+                step_idx, total_steps, f"拖拽换位：{slot_a + 1} 号位 ↔ {slot_b + 1} 号位"
+            )
+            ax, ay = self.device.mapper.get_point("team_servant_slots", slot_a)
+            bx, by = self.device.mapper.get_point("team_servant_slots", slot_b)
+            # FGO Party Swap mode swaps servants via drag-and-drop
+            self.device.swipe(ax, ay, bx, by, duration_ms=550)
+            self._sleep(max(0.55, cfg.action_delay_sec))
+
+        cx, cy = self.device.mapper.get_point("team_party_swap_confirm")
+        self.device.tap(cx, cy)
+        self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+        return step_idx
+
+    def _apply_box_filter(
+        self,
+        *,
+        class_key: str | None,
+        rarity: int | None,
+        cfg: TeamSyncConfig,
+    ) -> None:
+        """Reset Box filter and apply class/rarity constraints to accelerate scanning."""
+        if not cfg.use_box_filter or (class_key is None and rarity is None):
+            return
+        frame = self.device.capture()
+        fx, fy = self.team_vision.detect_button_point(
+            frame,
+            "box_filter_btn",
+            "box_filter_btn",
+            tpl_names=("box_filter.png",),
+            ocr_keywords=("フィルター", "筛选"),
+        )
+        self.device.tap(fx, fy)
+        self._sleep(max(0.55, cfg.action_delay_sec))
+
+        modal_frame = self.device.capture()
+        # Reset any pre-existing user filters to avoid false "not found" stops
+        rx, ry = self.team_vision.detect_button_point(
+            modal_frame,
+            "box_filter_reset_btn",
+            "box_filter_reset_btn",
+            tpl_names=("box_filter_reset.png",),
+            ocr_keywords=("初期", "重置", "全部解除"),
+        )
+        self.device.tap(rx, ry)
+        self._sleep(cfg.action_delay_sec)
+
+        if class_key is not None:
+            cls_pt = self.device.mapper.get_group_point("box_filter_classes", class_key)
+            if cls_pt is not None:
+                self.device.tap(*cls_pt)
+                self._sleep(cfg.action_delay_sec * 0.7)
+
+        if rarity is not None:
+            rar_pt = self.device.mapper.get_group_point("box_filter_rarities", str(rarity))
+            if rar_pt is not None:
+                self.device.tap(*rar_pt)
+                self._sleep(cfg.action_delay_sec * 0.7)
+
+        cx, cy = self.team_vision.detect_button_point(
+            modal_frame,
+            "box_filter_confirm_btn",
+            "box_filter_confirm_btn",
+            tpl_names=("box_filter_confirm.png", "decide.png"),
+            ocr_keywords=("決定", "确定"),
+        )
+        self.device.tap(cx, cy)
+        self._sleep(max(0.65, cfg.action_delay_sec))
+
+    def _scroll_box_down(self, cfg: TeamSyncConfig, *, is_ce: bool = False) -> None:
+        sx, sy1 = self.device.mapper.map_point((960, 920 if is_ce else 880), "center")
+        _, sy2 = self.device.mapper.map_point((960, 580 if is_ce else 380), "center")
+        self.device.swipe(sx, sy1, sx, sy2, duration_ms=520)
+        self._sleep(max(0.50, cfg.action_delay_sec))
+
+    def _pick_servant_for_slot(
+        self, slot: int, member: TeamMember, cfg: TeamSyncConfig
+    ) -> bool:
+        svt_name = member.name_cn or member.name or f"ID {member.svt_id}"
+        if not self.atlas_cache.list_entity_assets("servant", member.svt_id, "faces"):
+            self._trigger_alert(
+                reason="auto_team_missing_template",
+                title="缺少目标从者头像缓存，已停机",
+                detail=(
+                    f"本地缓存中缺少「{svt_name}」（ID {member.svt_id}）的头像素材，无法在 Box 中识别。\n"
+                    "请重新导入 Chaldea 链接或在「资料缓存」刷新该从者素材后再试。"
+                ),
+            )
+            return False
+
+        sx, sy = self.device.mapper.get_point("team_servant_slots", slot)
+        self.device.tap(sx, sy)
+        frame = self._wait_leave_team_screen(cfg.screen_wait_timeout_sec)
+        if frame is None:
+            if not self._stop_event.is_set():
+                self._trigger_alert(
+                    reason="auto_team_box_entry_failed",
+                    title="未能进入从者选择界面，已停机",
+                    detail=f"点击 {slot + 1} 号位后未检测到画面离开编队确认页，请检查模拟器画面后重试。",
+                )
+            return False
+
+        cls_key, rarity = self.team_vision.resolve_entity_filter_meta("servant", member.svt_id)
+        if cls_key is None:
+            cls_key = normalize_filter_class(member.class_name)
+        self._apply_box_filter(class_key=cls_key, rarity=rarity, cfg=cfg)
+
+        prev_sig: np.ndarray | None = None
+        best_seen_score = 0.0
+        for scroll_idx in range(cfg.max_box_scrolls + 1):
+            if self._stop_event.is_set():
+                return False
+            cur_frame = self.device.capture()
+            outcome = self.team_vision.find_servant_in_box(
+                cur_frame, member.svt_id, exclude_in_party=True
+            )
+            best_seen_score = max(best_seen_score, outcome.best_raw_score)
+            self._set_preview_boxes(outcome.boxes)
+
+            if outcome.match is not None:
+                self._emit(
+                    "log",
+                    f"从者 Box 第 {scroll_idx + 1} 页命中「{svt_name}」"
+                    f"（匹配度 {outcome.match.score:.2f}），点击选中",
+                )
+                # In FGO Servant Box, tapping the target servant card directly assigns and returns
+                self.device.tap(*outcome.match.click_pos)
+                returned = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                if returned is None:
+                    post_frame = self.device.capture()
+                    if self.team_vision.is_total_cost_exceeded(post_frame, on_box_screen=True):
+                        self._trigger_alert(
+                            reason="auto_team_cost_exceeded",
+                            title="队伍总 COST 超出上限，已自动停机",
+                            detail=(
+                                f"为 {slot + 1} 号位上阵「{svt_name}」后队伍总 COST 超出上限。\n"
+                                "由于剧本空余槽位默认保留原有蹭羁绊从者，请先在游戏内手动卸下或替换部分后排从者/礼装后再试。"
+                            ),
+                        )
+                        return False
+                    self._trigger_alert(
+                        reason="auto_team_box_return_failed",
+                        title=f"选中「{svt_name}」后未能返回编队页，已停机",
+                        detail="请检查游戏是否弹出 COST 超限或编成限制提示窗口。",
+                    )
+                    return False
+                if self.team_vision.is_total_cost_exceeded(returned, on_box_screen=False):
+                    self._trigger_alert(
+                        reason="auto_team_cost_exceeded",
+                        title="队伍总 COST 超出上限，已自动停机",
+                        detail=(
+                            f"为 {slot + 1} 号位上阵「{svt_name}」后队伍总 COST 超出上限。\n"
+                            "由于剧本空余槽位默认保留原有蹭羁绊从者，请先在游戏内手动卸下或替换部分后排从者/礼装后再试。"
+                        ),
+                    )
+                    return False
+                return True
+
+            cur_sig = self.team_vision.grid_signature(cur_frame, roi_name="box_grid")
+            if scroll_idx > 0 and self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
+                break
+            prev_sig = cur_sig
+            if scroll_idx < cfg.max_box_scrolls:
+                self._scroll_box_down(cfg, is_ce=False)
+
+        cls_label = CLASS_FILTER_LABELS_CN.get(cls_key or "", member.class_name or "未知职阶")
+        rar_label = f"{rarity}★" if rarity else "未知星级"
+        self._trigger_alert(
+            reason="auto_team_servant_not_found",
+            title=f"未在本地 Box 中识别到「{svt_name}」，已自动停机",
+            detail=(
+                f"剧本要求 {slot + 1} 号位上阵「{svt_name}」（{cls_label} · {rar_label}，ID {member.svt_id}），\n"
+                f"已扫描本地从者 Box 到底仍未识别到匹配角色（最高相似度 {best_seen_score:.2f}）。\n"
+                "请确认该从者是否在本地保管室外、是否已被灵衣/特殊筛选隐藏，或手动编队后再继续。"
+            ),
+        )
+        return False
+
+    def _pick_ce_for_slot(
+        self, slot: int, member: TeamMember, cfg: TeamSyncConfig
+    ) -> bool:
+        assert member.ce_id is not None
+        ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
+        if not self.atlas_cache.list_entity_assets("equip", member.ce_id, "equip_face"):
+            self._trigger_alert(
+                reason="auto_team_missing_template",
+                title="缺少目标礼装素材缓存，已停机",
+                detail=(
+                    f"本地缓存中缺少礼装「{ce_name}」（ID {member.ce_id}）的图像素材。\n"
+                    "请重新导入 Chaldea 链接或在「资料缓存」刷新后重试。"
+                ),
+            )
+            return False
+
+        cx, cy = self.device.mapper.get_point("team_ce_slots", slot)
+        self.device.tap(cx, cy)
+        frame = self._wait_leave_team_screen(cfg.screen_wait_timeout_sec)
+        if frame is None:
+            if not self._stop_event.is_set():
+                self._trigger_alert(
+                    reason="auto_team_box_entry_failed",
+                    title="未能进入礼装选择界面，已停机",
+                    detail=f"点击 {slot + 1} 号位礼装槽后未检测到画面切换到礼装列表，请检查后重试。",
+                )
+            return False
+
+        _, rarity = self.team_vision.resolve_entity_filter_meta("equip", member.ce_id)
+        self._apply_box_filter(class_key=None, rarity=rarity, cfg=cfg)
+
+        need_mlb = bool(cfg.require_mlb_ce and member.ce_limit_break)
+        prev_sig: np.ndarray | None = None
+        best_seen_score = 0.0
+        saw_non_mlb = False
+        for scroll_idx in range(cfg.max_box_scrolls + 1):
+            if self._stop_event.is_set():
+                return False
+            cur_frame = self.device.capture()
+            outcome = self.team_vision.find_ce_in_box(
+                cur_frame, member.ce_id, require_mlb=need_mlb
+            )
+            best_seen_score = max(best_seen_score, outcome.best_raw_score)
+            saw_non_mlb = saw_non_mlb or outcome.found_non_mlb
+            self._set_preview_boxes(outcome.boxes)
+
+            if outcome.match is not None:
+                self._emit(
+                    "log",
+                    f"礼装 Box 第 {scroll_idx + 1} 页命中「{ce_name}」"
+                    f"（匹配度 {outcome.match.score:.2f}），点击装备",
+                )
+                self.device.tap(*outcome.match.click_pos)
+                self._sleep(max(0.55, cfg.action_delay_sec))
+                after_tap = self.device.capture()
+
+                # If the CE is currently equipped on another party member, FGO pops up a
+                # '概念礼装の装備変更' (はい / いいえ) confirmation dialog before returning to CE Box.
+                yes_pt = self.team_vision.detect_confirm_yes_button(after_tap)
+                if yes_pt is not None:
+                    self._emit("log", "检测到礼装转移确认弹窗，已自动点击确认（はい）")
+                    self.device.tap(*yes_pt)
+                    self._sleep(max(0.65, cfg.action_delay_sec))
+                    after_tap = self.device.capture()
+
+                if self.team_vision.is_total_cost_exceeded(after_tap, on_box_screen=True):
+                    self._trigger_alert(
+                        reason="auto_team_cost_exceeded",
+                        title="队伍总 COST 超出上限，已自动停机",
+                        detail=(
+                            f"为 {slot + 1} 号位装备礼装「{ce_name}」后队伍总 COST 超出上限。\n"
+                            "由于剧本空余槽位默认保留原有蹭羁绊从者，请先手动调整后排从者/礼装降低 COST 后再试。"
+                        ),
+                    )
+                    return False
+
+                if not self.battle_vision.is_stage(after_tap, "team"):
+                    dx, dy = self.team_vision.detect_button_point(
+                        after_tap,
+                        "box_decide_btn",
+                        "box_decide_btn",
+                        tpl_names=("box_ce_decide.png", "decide.png"),
+                        ocr_keywords=("決定", "确定"),
+                    )
+                    self.device.tap(dx, dy)
+                    self._sleep(max(0.55, cfg.action_delay_sec))
+                    post_decide = self.device.capture()
+                    yes_pt2 = self.team_vision.detect_confirm_yes_button(post_decide)
+                    if yes_pt2 is not None:
+                        self._emit("log", "检测到礼装装备二次确认弹窗，已自动点击确认")
+                        self.device.tap(*yes_pt2)
+                        self._sleep(max(0.55, cfg.action_delay_sec))
+                        post_decide = self.device.capture()
+                        if not self.battle_vision.is_stage(post_decide, "team"):
+                            self.device.tap(dx, dy)
+
+                    returned = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                    if returned is None:
+                        cur = self.device.capture()
+                        if self.team_vision.is_total_cost_exceeded(cur, on_box_screen=True):
+                            self._trigger_alert(
+                                reason="auto_team_cost_exceeded",
+                                title="队伍总 COST 超出上限，已自动停机",
+                                detail=(
+                                    f"为 {slot + 1} 号位装备礼装「{ce_name}」后总 COST 超出上限，无法确定保存。\n"
+                                    "请先手动调整后排空位上的蹭羁绊从者/礼装降低 COST 后再试。"
+                                ),
+                            )
+                            return False
+                        self._trigger_alert(
+                            reason="auto_team_box_return_failed",
+                            title=f"装备礼装「{ce_name}」后未能返回编队页，已停机",
+                            detail="请检查礼装界面是否存在未关闭弹窗或总 COST 超限。",
+                        )
+                        return False
+                    if self.team_vision.is_total_cost_exceeded(returned, on_box_screen=False):
+                        self._trigger_alert(
+                            reason="auto_team_cost_exceeded",
+                            title="队伍总 COST 超出上限，已自动停机",
+                            detail=(
+                                f"为 {slot + 1} 号位装备礼装「{ce_name}」后总 COST 超出上限。\n"
+                                "请先手动调整后排空位上的蹭羁绊从者/礼装降低 COST 后再试。"
+                            ),
+                        )
+                        return False
+                return True
+
+            cur_sig = self.team_vision.grid_signature(cur_frame, roi_name="ce_box_grid")
+            if scroll_idx > 0 and self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
+                break
+            prev_sig = cur_sig
+            if scroll_idx < cfg.max_box_scrolls:
+                self._scroll_box_down(cfg, is_ce=True)
+
+        mlb_hint = (
+            "（检测到未满破版本，但当前策略要求满破）"
+            if (need_mlb and saw_non_mlb)
+            else ""
+        )
+        self._trigger_alert(
+            reason="auto_team_ce_not_found",
+            title=f"未在本地 Box 中识别到礼装「{ce_name}」，已自动停机",
+            detail=(
+                f"剧本要求 {slot + 1} 号位佩戴礼装「{ce_name}」（ID {member.ce_id}）{mlb_hint}，\n"
+                f"已扫描本地礼装 Box 到底仍未找到匹配项（最高相似度 {best_seen_score:.2f}）。\n"
+                "请确认该礼装不在保管室、未超过队伍 COST 上限，或在自动配队设置中关闭礼装同步后重试。"
+            ),
+        )
+        return False
+
+    def _commit_team_edits_if_needed(self, cfg: TeamSyncConfig) -> bool:
+        """If Team screen is in unsaved-edit state ('決定'), commit edits so 'マスター装備' is visible."""
+        frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+        if frame is None:
+            return True
+        if self.team_vision.is_total_cost_exceeded(frame, on_box_screen=False):
+            self._trigger_alert(
+                reason="auto_team_cost_exceeded",
+                title="队伍总 COST 超出上限，无法保存编队，已自动停机",
+                detail=(
+                    "检测到编队确认页「TOTAL COST」超出上限。\n"
+                    "剧本空余位置默认保留原有蹭羁绊从者，请手动调整后排或礼装降低 COST 后再试。"
+                ),
+            )
+            return False
+        if not self.team_vision.is_team_edit_pending_decide(frame):
+            return True
+
+        self._emit("log", "提交编队修改（点击右下角「決定」保存，不触发出击）")
+        dx, dy = self.device.mapper.get_point("team_party_swap_confirm")
+        self.device.tap(dx, dy)
+        deadline = time.monotonic() + max(10.0, cfg.screen_wait_timeout_sec * 2.0)
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            self._sleep(0.35)
+            cur = self.device.capture()
+            if self.battle_vision.is_stage(cur, "connecting"):
+                deadline = max(deadline, time.monotonic() + 8.0)
+                continue
+            if self.battle_vision._match_in_roi(
+                cur, "data_update_dialog", "data_update.png", threshold=0.78
+            ):
+                self._trigger_alert(
+                    reason="data_update",
+                    title="检测到游戏数据更新，已自动停机",
+                    detail="游戏弹出数据更新提示，请完成更新并重新进入编队确认页后再试。",
+                )
+                return False
+            if self.team_vision.is_total_cost_exceeded(cur, on_box_screen=False):
+                self._trigger_alert(
+                    reason="auto_team_cost_exceeded",
+                    title="队伍总 COST 超出上限，无法保存编队，已自动停机",
+                    detail=(
+                        "点击保存后检测到队伍总 COST 超出上限。\n"
+                        "请手动卸下或替换后排空位上的蹭羁绊从者/礼装后重试。"
+                    ),
+                )
+                return False
+            if self.battle_vision.is_stage(cur, "team") and not self.team_vision.is_team_edit_pending_decide(cur):
+                return True
+        self._trigger_alert(
+            reason="auto_team_commit_timeout",
+            title="提交编队修改超时，已安全停机",
+            detail="点击右下角「決定」后未能恢复到出击确认页，请检查网络或游戏弹窗后重试。",
+        )
+        return False
+
+    def _select_mystic_code(
+        self, mc_id: int, mc_name: str, cfg: TeamSyncConfig
+    ) -> bool:
+        mx, my = self.device.mapper.get_point("team_mc_btn")
+        self.device.tap(mx, my)
+        frame = self._wait_leave_team_screen(cfg.screen_wait_timeout_sec)
+        if frame is None:
+            if not self._stop_event.is_set():
+                self._trigger_alert(
+                    reason="auto_team_box_entry_failed",
+                    title="未能进入御主礼装选择界面，已停机",
+                    detail="点击左下角御主礼装按钮后未能离开编队页，请检查后重试。",
+                )
+            return False
+
+        self._sleep(max(0.45, cfg.action_delay_sec))
+        best_seen_score = 0.0
+        # Scan current visible bar first, then step via right/left carousel arrows
+        sweep_directions = (
+            "stay",
+            "right",
+            "right",
+            "right",
+            "right",
+            "left",
+            "left",
+            "left",
+            "left",
+            "left",
+            "left",
+        )
+        for direction in sweep_directions:
+            if self._stop_event.is_set():
+                return False
+            if direction == "right":
+                nx, ny = self.device.mapper.get_point("mc_select_next_arrow")
+                for _ in range(4):
+                    self.device.tap(nx, ny)
+                    self._sleep(0.18)
+                self._sleep(max(0.40, cfg.action_delay_sec))
+            elif direction == "left":
+                px, py = self.device.mapper.get_point("mc_select_prev_arrow")
+                for _ in range(4):
+                    self.device.tap(px, py)
+                    self._sleep(0.18)
+                self._sleep(max(0.40, cfg.action_delay_sec))
+
+            cur_frame = self.device.capture()
+            already_ok, prev_sc = self.team_vision.is_mystic_code_preview_selected(cur_frame, mc_id)
+            best_seen_score = max(best_seen_score, prev_sc)
+            if already_ok:
+                bx, by = self.device.mapper.get_point("mc_select_back_btn")
+                self.device.tap(bx, by)
+                self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                return True
+
+            outcome = self.team_vision.find_mystic_code_in_selector(cur_frame, mc_id)
+            best_seen_score = max(best_seen_score, outcome.best_raw_score)
+            self._set_preview_boxes(outcome.boxes)
+            if outcome.match is not None:
+                self._emit(
+                    "log",
+                    f"御主礼装栏命中「{mc_name}」（匹配度 {outcome.match.score:.2f}），点击切换",
+                )
+                self.device.tap(*outcome.match.click_pos)
+                self._sleep(max(0.55, cfg.action_delay_sec))
+                bx, by = self.device.mapper.get_point("mc_select_back_btn")
+                self.device.tap(bx, by)
+                self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                return True
+
+        bx, by = self.device.mapper.get_point("mc_select_back_btn")
+        self.device.tap(bx, by)
+        self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+        self._trigger_alert(
+            reason="auto_team_mc_not_found",
+            title=f"未识别到御主礼装「{mc_name}」，已自动停机",
+            detail=(
+                f"翻页查找后未识别到御主礼装「{mc_name}」（ID {mc_id}，最高相似度 {best_seen_score:.2f}）。\n"
+                "请确认已获取该御主礼装，或手动切换后再开始刷本。"
+            ),
+        )
+        return False
+
+    def _final_verify(
+        self,
+        plan: BattlePlan,
+        cfg: TeamSyncConfig,
+        own_by_slot: dict[int, TeamMember],
+    ) -> bool:
+        frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+        if frame is None:
+            if not self._stop_event.is_set():
+                self._trigger_alert(
+                    reason="auto_team_verify_failed",
+                    title="配队结束后未能回到编队确认页，已停机",
+                    detail="请检查游戏画面是否停留在弹窗（如 COST 超限提示）或子界面。",
+                )
+            return False
+
+        for slot, member in sorted(own_by_slot.items()):
+            if self.battle_vision.has_team_servant_templates(member.svt_id):
+                ok, sc = self.battle_vision.verify_team_servant(frame, slot, member.svt_id)
+                if not ok:
+                    svt_name = member.name_cn or member.name or f"ID {member.svt_id}"
+                    self._trigger_alert(
+                        reason="auto_team_verify_failed",
+                        title="配队终态复核未通过，已自动停机",
+                        detail=(
+                            f"调整完成后复核 {slot + 1} 号位「{svt_name}」未通过（匹配度 {sc:.2f}）。\n"
+                            "请检查游戏内编队是否生效（例如是否触发队伍 COST 上限或编成限制）。"
+                        ),
+                    )
+                    return False
+            if (
+                cfg.sync_ce
+                and member.ce_id is not None
+                and (not cfg.respect_member_ce_toggle or member.check_ce)
+                and self.battle_vision.has_team_ce_templates(member.ce_id)
+            ):
+                ce_ok, ce_sc = self.battle_vision.verify_team_ce(frame, slot, member.ce_id)
+                if not ce_ok:
+                    ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
+                    self._trigger_alert(
+                        reason="auto_team_verify_failed",
+                        title="礼装终态复核未通过，已自动停机",
+                        detail=(
+                            f"调整完成后复核 {slot + 1} 号位礼装「{ce_name}」未通过（匹配度 {ce_sc:.2f}）。\n"
+                            "请检查是否因 COST 超限导致礼装未能装备。"
+                        ),
+                    )
+                    return False
+
+        if cfg.sync_mystic_code and plan.mystic_code is not None:
+            mc_ok, mc_sc = self.battle_vision.verify_mystic_code(frame, plan.mystic_code.mc_id)
+            if not mc_ok:
+                mc_name = (
+                    plan.mystic_code.name_cn
+                    or plan.mystic_code.name
+                    or f"ID {plan.mystic_code.mc_id}"
+                )
+                self._trigger_alert(
+                    reason="auto_team_verify_failed",
+                    title="御主礼装终态复核未通过，已自动停机",
+                    detail=(
+                        f"调整完成后复核御主礼装「{mc_name}」未通过（匹配度 {mc_sc:.2f}）。\n"
+                        "请检查游戏左下角御主礼装是否已正确切换。"
+                    ),
+                )
+                return False
+
+        return True

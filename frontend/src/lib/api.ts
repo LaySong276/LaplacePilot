@@ -13,6 +13,8 @@ import type {
   PersistedSettings,
   PlanSummary,
   ServerRegion,
+  SupportPolicy,
+  TeamSyncStatus,
   UpdateCheckResult,
   UpdateProgress,
   UpdateStatusResponse,
@@ -150,6 +152,24 @@ export const api = {
     }),
 
   stopEngine: () => request<EngineStatus>("/api/engine/stop", { method: "POST" }),
+
+  getTeamSyncStatus: () => request<TeamSyncStatus>("/api/engine/team-sync/status"),
+
+  startTeamSync: (payload: {
+    plan_id: string;
+    support_policy: SupportPolicy;
+    sync_ce: boolean;
+    respect_member_ce_toggle: boolean;
+    require_mlb_ce: boolean;
+    sync_mystic_code: boolean;
+    use_box_filter?: boolean;
+  }) =>
+    request<TeamSyncStatus>("/api/engine/team-sync/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  stopTeamSync: () => request<TeamSyncStatus>("/api/engine/team-sync/stop", { method: "POST" }),
 
   exportDebugLogs: (plan_id?: string | null) =>
     request<DebugLogExportResponse>("/api/logs/export", {
