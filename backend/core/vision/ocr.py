@@ -19,6 +19,50 @@ logger = logging.getLogger(__name__)
 
 _PREFIX_RE = re.compile(r"^(?:サーヴァント|从者|從者)\s*")
 _PUNCT_RE = re.compile(r"[\s・･·　〔〕\[\]()（）／/「」『』【】<>＜＞\-－—–~〜_.,、。:：!！?？&＆]+")
+_COST_FRAC_RE = re.compile(r"(\d{1,3})\s*[/／|lI]\s*(\d{2,3})")
+
+
+def parse_cost_fraction(text: str) -> tuple[int, int] | None:
+    """Parse an FGO `COST current/max` OCR string into `(current_cost, max_cost)`."""
+    if not text:
+        return None
+    norm = unicodedata.normalize("NFKC", text).strip()
+    for match in _COST_FRAC_RE.finditer(norm):
+        cur = int(match.group(1))
+        mx = int(match.group(2))
+        # Valid FGO party cost ceiling is typically 25..150 (allow generous 20..200)
+        if 20 <= mx <= 200 and 0 <= cur <= 260:
+            return cur, mx
+    return None
+
+
+def _preprocess_cost_roi(roi_bgr: np.ndarray) -> np.ndarray | None:
+    """Upscale and isolate bright white/crimson COST digits onto a clean high-contrast strip."""
+    if roi_bgr is None or roi_bgr.size == 0:
+        return None
+    h, w = roi_bgr.shape[:2]
+    up = cv2.resize(roi_bgr, (max(4, w * 2), max(4, h * 2)), interpolation=cv2.INTER_CUBIC)
+    hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
+    # Normal white/gold digits OR crimson over-limit digits
+    white_mask = (hsv[:, :, 1] < 85) & (hsv[:, :, 2] > 165)
+    red_mask = (
+        ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 168))
+        & (hsv[:, :, 1] >= 110)
+        & (hsv[:, :, 2] >= 140)
+    )
+    fg = (white_mask | red_mask).astype(np.uint8) * 255
+    ys, xs = np.where(fg > 0)
+    if len(xs) < 10:
+        return up
+    pad = 8
+    x1 = max(0, int(xs.min()) - pad)
+    x2 = min(up.shape[1], int(xs.max()) + pad)
+    y1 = max(0, int(ys.min()) - pad)
+    y2 = min(up.shape[0], int(ys.max()) + pad)
+    crop = fg[y1:y2, x1:x2]
+    # Dark text on white background works best for PP-OCR recognition
+    inv = 255 - crop
+    return cv2.cvtColor(inv, cv2.COLOR_GRAY2BGR)
 
 
 def normalize_servant_name(text: str) -> str:
@@ -148,8 +192,8 @@ class LocalOcrEngine:
     _unavailable: ClassVar[bool] = False
 
     @classmethod
-    def _get_engine(cls, server: ServerRegion) -> Any | None:
-        key = server.upper()
+    def _get_engine(cls, server: ServerRegion, *, with_det: bool = False) -> Any | None:
+        key = f"{server.upper()}{'_DET' if with_det else ''}"
         if cls._unavailable:
             return None
         with cls._lock:
@@ -163,11 +207,11 @@ class LocalOcrEngine:
                 return None
 
             kwargs: dict[str, Any] = {
-                "use_det": False,
+                "use_det": with_det,
                 "use_cls": False,
                 "use_rec": True,
             }
-            if key == "JP":
+            if server.upper() == "JP":
                 jp_model = PROJECT_ROOT / "backend" / "assets" / "ocr" / "japan_PP-OCRv3_rec_infer.onnx"
                 if jp_model.exists():
                     kwargs["rec_model_path"] = str(jp_model)
@@ -212,6 +256,83 @@ class LocalOcrEngine:
                 conf = 0.0
             return text, conf
         return "", 0.0
+
+    @classmethod
+    def read_boxes(
+        cls, image_bgr: np.ndarray, server: ServerRegion = "JP"
+    ) -> list[tuple[str, Rect, float]]:
+        """Detect and recognize all text boxes inside `image_bgr`, returning `(text, rect, score)`."""
+        if image_bgr is None or image_bgr.size == 0:
+            return []
+        engine = cls._get_engine(server, with_det=True)
+        if engine is None:
+            return []
+        try:
+            res, _ = engine(image_bgr)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("RapidOCR det+rec inference error: %s", exc)
+            return []
+        if not res:
+            return []
+        out: list[tuple[str, Rect, float]] = []
+        for item in res:
+            if not isinstance(item, (list, tuple)) or len(item) < 3:
+                continue
+            poly, text_raw, score_raw = item[0], item[1], item[2]
+            text = str(text_raw or "").strip()
+            if not text:
+                continue
+            try:
+                score = float(score_raw)
+            except (TypeError, ValueError):
+                score = 0.0
+            try:
+                xs = [round(pt[0]) for pt in poly]
+                ys = [round(pt[1]) for pt in poly]
+                rect: Rect = (min(xs), min(ys), max(xs), max(ys))
+            except (TypeError, ValueError, IndexError):
+                continue
+            if rect[2] > rect[0] and rect[3] > rect[1]:
+                out.append((text, rect, score))
+        return out
+
+    @classmethod
+    def read_cost_fraction(
+        cls, roi_bgr: np.ndarray, server: ServerRegion = "JP"
+    ) -> tuple[int, int] | None:
+        """Read `current/max` party COST digits from a cropped Team or CE-Box COST ROI."""
+        if roi_bgr is None or roi_bgr.size == 0:
+            return None
+        # 1) Fast det+rec scan handles 2-line layouts ('TOTAL COST' stacked above '98/114')
+        boxes = cls.read_boxes(roi_bgr, server=server)
+        for text, _rect, _score in boxes:
+            parsed = parse_cost_fraction(text)
+            if parsed is not None:
+                return parsed
+        if boxes:
+            joined = " ".join(t for t, _, _ in boxes)
+            parsed = parse_cost_fraction(joined)
+            if parsed is not None:
+                return parsed
+
+        # 2) Direct rec-only line pass
+        txt, _ = cls.read_line(roi_bgr, server=server)
+        parsed = parse_cost_fraction(txt)
+        if parsed is not None:
+            return parsed
+
+        # 3) High-contrast upscaled digit preprocessing fallback
+        prep = _preprocess_cost_roi(roi_bgr)
+        if prep is not None:
+            txt2, _ = cls.read_line(prep, server=server)
+            parsed2 = parse_cost_fraction(txt2)
+            if parsed2 is not None:
+                return parsed2
+            for text, _rect, _score in cls.read_boxes(prep, server=server):
+                parsed3 = parse_cost_fraction(text)
+                if parsed3 is not None:
+                    return parsed3
+        return None
 
     @classmethod
     def read_assist_servant_name(

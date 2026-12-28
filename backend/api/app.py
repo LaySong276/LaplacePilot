@@ -21,6 +21,14 @@ from backend.core.atlas import import_laplace_share
 from backend.core.chaldea_browser import ChaldeaSite, detect_default_chaldea_site
 from backend.core.device import AdbClient, AdbDeviceDriver, AdbError, resolve_adb_path
 from backend.core.engine import RunConfig, SupportPolicy, TeamSyncConfig
+from backend.core.engine.bond_ce import (
+    DEFAULT_BASE_BOND,
+    build_preview_owned_pool,
+    build_servant_profiles,
+    estimate_plan_fixed_cost,
+    load_bond_ce_catalog,
+    optimize_bond_ces,
+)
 from backend.core.laplace import LaplaceDecodeError, recompute_assist_and_team_check
 from backend.core.laplace.models import BattlePlan, CardMissPolicy
 from backend.core.plan_store import PersistedSettings, PlanSummary
@@ -85,6 +93,24 @@ class StartTeamSyncRequest(BaseModel):
     sync_mystic_code: bool | None = None
     keep_empty_slot_servants: bool | None = None
     use_box_filter: bool = True
+    auto_bond_ce: bool | None = None
+    bond_ce_slots: list[int] | None = None
+    bond_full_slots: list[int] | None = None
+    bond_atk_priority_slots: list[int] | None = None
+    bond_prefer_frontline_atk: bool | None = None
+    bond_include_4star: bool | None = None
+    bond_base_points: int | None = None
+
+
+class BondCePreviewRequest(BaseModel):
+    plan_id: str = Field(min_length=1)
+    bond_ce_slots: list[int] = Field(default_factory=list)
+    bond_full_slots: list[int] = Field(default_factory=list)
+    bond_atk_priority_slots: list[int] = Field(default_factory=list)
+    bond_prefer_frontline_atk: bool = True
+    bond_include_4star: bool = True
+    bond_base_points: int | None = Field(default=None, ge=0, le=50000)
+    max_cost: int | None = Field(default=None, ge=20, le=200)
 
 
 class ApplyUpdateRequest(BaseModel):
@@ -528,6 +554,55 @@ def create_app(
             if req.keep_empty_slot_servants is not None
             else stored_cfg.keep_empty_slot_servants
         )
+        eff_auto_bond_ce = (
+            req.auto_bond_ce if req.auto_bond_ce is not None else stored_cfg.auto_bond_ce
+        )
+        eff_bond_slots = sorted(
+            {
+                s
+                for s in (
+                    req.bond_ce_slots if req.bond_ce_slots is not None else stored_cfg.bond_ce_slots
+                )
+                if 0 <= s < 6
+            }
+        )
+        eff_bond_full = sorted(
+            {
+                s
+                for s in (
+                    req.bond_full_slots
+                    if req.bond_full_slots is not None
+                    else stored_cfg.bond_full_slots
+                )
+                if 0 <= s < 6
+            }
+        )
+        eff_bond_atk_prio = sorted(
+            {
+                s
+                for s in (
+                    req.bond_atk_priority_slots
+                    if req.bond_atk_priority_slots is not None
+                    else stored_cfg.bond_atk_priority_slots
+                )
+                if 0 <= s < 6
+            }
+        )
+        eff_bond_frontline_atk = (
+            req.bond_prefer_frontline_atk
+            if req.bond_prefer_frontline_atk is not None
+            else stored_cfg.bond_prefer_frontline_atk
+        )
+        eff_bond_include_4star = (
+            req.bond_include_4star
+            if req.bond_include_4star is not None
+            else stored_cfg.bond_include_4star
+        )
+        eff_bond_base = (
+            req.bond_base_points
+            if req.bond_base_points is not None
+            else stored_cfg.bond_base_points
+        )
 
         # If user switched this plan to self_replace ("取消助战"), clear is_support on the plan so
         # subsequent farming pre-battle checks stay consistent with the synced self-party formation.
@@ -541,6 +616,13 @@ def create_app(
                 preserve_policies=True,
             )
 
+        # Keep pre-battle CE check consistent for slots explicitly slated for bond CE replacement
+        if eff_auto_bond_ce and eff_bond_slots:
+            bond_slot_set = set(eff_bond_slots)
+            for m in plan.team:
+                if not m.is_support and m.slot in bond_slot_set and m.check_ce:
+                    m.check_ce = False
+
         plan.auto_team = plan.auto_team.model_copy(
             update={
                 "support_policy": eff_support_policy,
@@ -549,9 +631,31 @@ def create_app(
                 "require_mlb_ce": eff_require_mlb,
                 "sync_mystic_code": eff_sync_mc,
                 "keep_empty_slot_servants": eff_keep_empty,
+                "auto_bond_ce": eff_auto_bond_ce,
+                "bond_ce_slots": eff_bond_slots,
+                "bond_full_slots": eff_bond_full,
+                "bond_atk_priority_slots": eff_bond_atk_prio,
+                "bond_prefer_frontline_atk": eff_bond_frontline_atk,
+                "bond_include_4star": eff_bond_include_4star,
+                "bond_base_points": eff_bond_base,
             }
         )
         plan = ctx.plan_store.save(plan)
+
+        # Ensure permanent bond CE catalog & equip_face templates are cached before live Box scan
+        if eff_auto_bond_ce and eff_bond_slots:
+            try:
+                await ctx.atlas_service().sync_bond_ce_catalog(
+                    server=plan.server,
+                    include_4star=eff_bond_include_4star,
+                    download_assets=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                ctx.debug_logs.record(
+                    "WARNING",
+                    "api.team_sync",
+                    f"同步羁绊礼装目录失败，将使用本地缓存/内置目录：{exc}",
+                )
 
         ctx.monitor_hub.bind_loop(asyncio.get_running_loop())
         sync_cfg = TeamSyncConfig(
@@ -562,12 +666,79 @@ def create_app(
             sync_mystic_code=eff_sync_mc,
             keep_empty_slot_servants=eff_keep_empty,
             use_box_filter=req.use_box_filter,
+            auto_bond_ce=eff_auto_bond_ce,
+            bond_ce_slots=eff_bond_slots,
+            bond_full_slots=eff_bond_full,
+            bond_atk_priority_slots=eff_bond_atk_prio,
+            bond_prefer_frontline_atk=eff_bond_frontline_atk,
+            bond_include_4star=eff_bond_include_4star,
+            bond_base_points=eff_bond_base,
         )
         try:
             status = ctx.start_team_sync(plan, sync_cfg)
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return status.to_dict()
+
+    @app.post("/api/engine/bond-ce/preview")
+    async def preview_bond_ce_optimization(req: BondCePreviewRequest) -> dict[str, Any]:
+        plan = ctx.plan_store.get(req.plan_id)
+        if plan is None:
+            raise HTTPException(status_code=404, detail=f"未找到剧本 '{req.plan_id}'")
+
+        atlas = ctx.atlas_service()
+        cache_root = atlas.settings.cache_db_path.parent
+        catalog = load_bond_ce_catalog(cache_root, plan.server)
+        servants = build_servant_profiles(
+            plan,
+            atlas.cache,
+            full_bond_slots=set(req.bond_full_slots),
+        )
+        support_slot = next((m.slot for m in plan.team if m.is_support), None)
+        replaced_set = {s for s in req.bond_ce_slots if 0 <= s < 6 and s != support_slot}
+        excluded_ce_ids = [
+            m.ce_id
+            for m in plan.team
+            if not m.is_support and m.slot not in replaced_set and m.ce_id is not None
+        ]
+
+        base_bond = (
+            req.bond_base_points
+            if req.bond_base_points is not None and req.bond_base_points > 0
+            else (plan.quest.bond if plan.quest and plan.quest.bond else DEFAULT_BASE_BOND)
+        )
+
+        available_budget: int | None = None
+        if req.max_cost is not None:
+            fixed_cost = estimate_plan_fixed_cost(
+                plan,
+                atlas.cache,
+                replaced_slots=replaced_set,
+                support_slot=support_slot,
+            )
+            available_budget = req.max_cost - fixed_cost
+
+        owned_pool = build_preview_owned_pool(catalog, include_4star=req.bond_include_4star)
+        result = optimize_bond_ces(
+            servants,
+            sorted(replaced_set),
+            owned_pool,
+            catalog,
+            excluded_ce_ids=excluded_ce_ids,
+            available_cost_budget=available_budget,
+            base_bond=base_bond,
+            atk_priority_slots=req.bond_atk_priority_slots,
+            prefer_frontline_atk=req.bond_prefer_frontline_atk,
+            include_4star=req.bond_include_4star,
+        )
+        payload = result.to_dict()
+        # Attach cached equipFace URLs where already present on disk
+        for item in payload["assignments"]:
+            faces = atlas.cache.list_entity_assets("equip", int(item["ce_id"]), "equip_face")
+            face_path = next(iter(faces.values()), None)
+            item["ce_asset"] = ctx.to_asset_url(str(face_path)) if face_path else None
+        payload["quest_bond"] = plan.quest.bond if plan.quest else None
+        return payload
 
     @app.post("/api/engine/team-sync/stop")
     async def stop_team_sync() -> dict[str, Any]:

@@ -1,23 +1,28 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Crown,
+  Flame,
+  Heart,
   HelpCircle,
   Loader2,
   ShieldAlert,
   Sparkles,
   Square,
+  Swords,
   Users,
   Wand2,
   X,
 } from "lucide-react";
+import { api } from "../lib/api";
 import { ToggleSwitch } from "./GameIcons";
 import type {
   AutoTeamConfig,
   BattlePlan,
+  BondOptimizationResult,
   PersistedSettings,
   SupportPolicy,
   TeamSyncStatus,
@@ -42,7 +47,7 @@ export function AutoTeamTutorialModal({ open, onClose }: AutoTeamTutorialModalPr
             <div>
               <h3 className="text-sm font-bold text-slate-100">自动配队使用须知</h3>
               <p className="text-[11px] text-slate-400">
-                开始前请确认以下 3 项准备，避免误覆盖队伍或中途拦截
+                开始前请确认以下准备，避免误覆盖队伍或中途拦截
               </p>
             </div>
           </div>
@@ -80,13 +85,11 @@ export function AutoTeamTutorialModal({ open, onClose }: AutoTeamTutorialModalPr
 
           <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/8 p-3">
             <div className="font-semibold text-emerald-200">
-              3. 空位保留蹭羁绊从者；缺角色 / 缺礼装 / 超 COST 均自动停机
+              3. 自动筛选最优羁绊礼装（免手动维护 Box）
             </div>
             <p className="mt-1 text-slate-300">
-              • 剧本中<strong>空余槽位</strong>上原本放置的从者（通常用于蹭羁绊）默认<strong>不作调整</strong>；
-              若导致总 COST 超出上限，脚本会立即弹窗提示并停机；
-              <br />• 若本地 Box 未识别到匹配角色或礼装（含满破要求），也会立即<strong>弹窗并停机</strong>；
-              全部完成并通过复核后会停留在编队页，绝不自动点出击。
+              • 开启后勾选需要替换为羁绊礼装的槽位，可单独标记<strong>已满绊</strong>（不计收益）与<strong>优先 ATK</strong>；
+              <br />• 配队时自动通过游戏内筛选器勾选<strong>五星（可选含四星）+ 絆アップ</strong>扫描你实际拥有的羁绊礼装，并 OCR 读取当前队伍 <strong>TOTAL COST</strong>，自动求解羁绊最大化且优先给前排/指定打手配高 ATK 礼装的编队。
             </p>
           </div>
         </div>
@@ -122,6 +125,13 @@ interface AutoTeamPanelProps {
     require_mlb_ce: boolean;
     sync_mystic_code: boolean;
     use_box_filter: boolean;
+    auto_bond_ce: boolean;
+    bond_ce_slots: number[];
+    bond_full_slots: number[];
+    bond_atk_priority_slots: number[];
+    bond_prefer_frontline_atk: boolean;
+    bond_include_4star: boolean;
+    bond_base_points: number | null;
   }) => Promise<void> | void;
   onStopTeamSync: () => Promise<void> | void;
 }
@@ -140,18 +150,29 @@ export function AutoTeamPanel({
 }: AutoTeamPanelProps) {
   const [expanded, setExpanded] = useState(false);
   const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [bondPreview, setBondPreview] = useState<BondOptimizationResult | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
 
   const supportMember = plan.team.find((m) => m.is_support) ?? null;
+  const supportSlot = supportMember?.slot ?? plan.assist.slot ?? null;
   const occupiedSlots = plan.team.filter((m) => m.slot >= 0 && m.slot < 6).length;
   const defaultPolicy: SupportPolicy =
     supportMember != null || occupiedSlots >= 6 ? "keep" : "self_replace";
-  const planAutoTeam: AutoTeamConfig = {
+
+  const planAutoTeam: Required<AutoTeamConfig> = {
     support_policy: plan.auto_team?.support_policy ?? defaultPolicy,
     sync_ce: plan.auto_team?.sync_ce ?? true,
     respect_member_ce_toggle: plan.auto_team?.respect_member_ce_toggle ?? true,
     require_mlb_ce: plan.auto_team?.require_mlb_ce ?? true,
     sync_mystic_code: plan.auto_team?.sync_mystic_code ?? (plan.mystic_code != null),
     keep_empty_slot_servants: plan.auto_team?.keep_empty_slot_servants ?? true,
+    auto_bond_ce: plan.auto_team?.auto_bond_ce ?? false,
+    bond_ce_slots: plan.auto_team?.bond_ce_slots ?? [],
+    bond_full_slots: plan.auto_team?.bond_full_slots ?? [],
+    bond_atk_priority_slots: plan.auto_team?.bond_atk_priority_slots ?? [],
+    bond_prefer_frontline_atk: plan.auto_team?.bond_prefer_frontline_atk ?? true,
+    bond_include_4star: plan.auto_team?.bond_include_4star ?? true,
+    bond_base_points: plan.auto_team?.bond_base_points ?? null,
   };
 
   const supportPolicy: SupportPolicy = planAutoTeam.support_policy;
@@ -159,18 +180,123 @@ export function AutoTeamPanel({
   const respectMemberCeToggle = planAutoTeam.respect_member_ce_toggle;
   const requireMlbCe = planAutoTeam.require_mlb_ce;
   const syncMc = planAutoTeam.sync_mystic_code;
+  const autoBondCe = planAutoTeam.auto_bond_ce;
+  const bondCeSlots = planAutoTeam.bond_ce_slots;
+  const bondFullSlots = planAutoTeam.bond_full_slots;
+  const bondAtkPrioritySlots = planAutoTeam.bond_atk_priority_slots;
+  const bondPreferFrontlineAtk = planAutoTeam.bond_prefer_frontline_atk;
+  const bondInclude4Star = planAutoTeam.bond_include_4star;
+  const bondBasePoints = planAutoTeam.bond_base_points;
+
+  const effectiveSupportSlot = supportPolicy === "keep" ? supportSlot : null;
+  const memberBySlot = useMemo(() => {
+    const map = new Map<number, (typeof plan.team)[number]>();
+    for (const m of plan.team) map.set(m.slot, m);
+    return map;
+  }, [plan.team]);
+
+  const unreviewedSlots = useMemo(() => {
+    const out: number[] = [];
+    for (let s = 0; s < 6; s += 1) {
+      if (s === effectiveSupportSlot) continue;
+      const m = memberBySlot.get(s);
+      if (!m || m.ce_id == null || m.check_ce === false) {
+        out.push(s);
+      }
+    }
+    return out;
+  }, [effectiveSupportSlot, memberBySlot]);
+
+  const cleanBondSlots = useMemo(
+    () => bondCeSlots.filter((s) => s >= 0 && s < 6 && s !== effectiveSupportSlot),
+    [bondCeSlots, effectiveSupportSlot],
+  );
+
+  // Fetch live theoretical preview when expanded & bond CE mode is enabled
+  const previewKey = `${plan.plan_id ?? ""}|${cleanBondSlots.join(",")}|${bondFullSlots.join(",")}|${bondAtkPrioritySlots.join(",")}|${bondPreferFrontlineAtk}|${bondInclude4Star}|${bondBasePoints ?? ""}`;
+
+  useEffect(() => {
+    const planId = plan.plan_id;
+    if (!expanded || !autoBondCe || !planId || cleanBondSlots.length === 0) {
+      setBondPreview(null);
+      return;
+    }
+    let cancelled = false;
+    setPreviewLoading(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .previewBondCe({
+          plan_id: planId,
+          bond_ce_slots: cleanBondSlots,
+          bond_full_slots: bondFullSlots,
+          bond_atk_priority_slots: bondAtkPrioritySlots,
+          bond_prefer_frontline_atk: bondPreferFrontlineAtk,
+          bond_include_4star: bondInclude4Star,
+          bond_base_points: bondBasePoints,
+        })
+        .then((res) => {
+          if (!cancelled) setBondPreview(res);
+        })
+        .catch(() => {
+          if (!cancelled) setBondPreview(null);
+        })
+        .finally(() => {
+          if (!cancelled) setPreviewLoading(false);
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [expanded, autoBondCe, previewKey]);
 
   const isRunning = teamSyncStatus.state === "running" || teamSyncStatus.state === "stopping";
   const fullTeamCancelConflict = supportPolicy === "self_replace" && occupiedSlots >= 6;
   const keepMissingSupport = supportPolicy === "keep" && !supportMember && plan.assist.slot == null;
+  const bondNoSlotsSelected = autoBondCe && cleanBondSlots.length === 0;
+
+  const liveBondResult =
+    teamSyncStatus.plan_id === plan.plan_id && teamSyncStatus.bond_optimization
+      ? teamSyncStatus.bond_optimization
+      : null;
 
   const handleSelectSupportPolicy = async (nextPolicy: SupportPolicy) => {
     if (nextPolicy === "self_replace" && (supportMember != null || plan.assist.slot != null)) {
-      // Clearing support slot also persists support_policy="self_replace" & keeps pre-battle check aligned
       await onCancelPlanSupport();
       return;
     }
     await onUpdatePlanAutoTeam({ support_policy: nextPolicy });
+  };
+
+  const handleToggleAutoBondCe = (checked: boolean) => {
+    if (checked && cleanBondSlots.length === 0) {
+      // Smart default: pre-select non-support slots with unreviewed/empty CEs in the plan
+      const planOnlyUnreviewed = plan.team
+        .filter(
+          (m) =>
+            m.slot !== effectiveSupportSlot && (m.ce_id == null || m.check_ce === false),
+        )
+        .map((m) => m.slot)
+        .sort((a, b) => a - b);
+      const initial = planOnlyUnreviewed.length > 0 ? planOnlyUnreviewed : unreviewedSlots;
+      void onUpdatePlanAutoTeam({ auto_bond_ce: true, bond_ce_slots: initial });
+      return;
+    }
+    void onUpdatePlanAutoTeam({ auto_bond_ce: checked });
+  };
+
+  const toggleSlotInList = (
+    field: "bond_ce_slots" | "bond_full_slots" | "bond_atk_priority_slots",
+    list: number[],
+    slot: number,
+  ) => {
+    const exists = list.includes(slot);
+    const next = exists ? list.filter((s) => s !== slot) : [...list, slot].sort((a, b) => a - b);
+    const patch: Partial<AutoTeamConfig> = { [field]: next };
+    if (field === "bond_ce_slots" && exists && bondAtkPrioritySlots.includes(slot)) {
+      patch.bond_atk_priority_slots = bondAtkPrioritySlots.filter((s) => s !== slot);
+    }
+    void onUpdatePlanAutoTeam(patch);
   };
 
   const handleToggleExpand = () => {
@@ -198,6 +324,13 @@ export function AutoTeamPanel({
       require_mlb_ce: requireMlbCe,
       sync_mystic_code: syncMc,
       use_box_filter: true,
+      auto_bond_ce: autoBondCe,
+      bond_ce_slots: cleanBondSlots,
+      bond_full_slots: bondFullSlots,
+      bond_atk_priority_slots: bondAtkPrioritySlots,
+      bond_prefer_frontline_atk: bondPreferFrontlineAtk,
+      bond_include_4star: bondInclude4Star,
+      bond_base_points: bondBasePoints,
     });
   };
 
@@ -208,10 +341,12 @@ export function AutoTeamPanel({
         ? Math.min(100, Math.round((teamSyncStatus.step_index / teamSyncStatus.total_steps) * 100))
         : 0;
 
+  const displayedBondOpt = liveBondResult ?? bondPreview;
+
   return (
     <>
       <section className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-3.5">
-        {/* Header Bar — clicking expands section & triggers first-time tutorial */}
+        {/* Header Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
@@ -222,25 +357,34 @@ export function AutoTeamPanel({
               <Wand2 className="h-3.5 w-3.5" />
             </span>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-semibold text-slate-100">自动配队（按剧本同步游戏编队）</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-sm font-semibold text-slate-100">
+                  自动配队（按剧本同步游戏编队）
+                </span>
                 <span className="rounded-md border border-slate-700/80 bg-slate-950/80 px-1.5 py-0.5 text-[10px] text-slate-400">
                   仅编队确认页
                 </span>
+                {autoBondCe && cleanBondSlots.length > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-rose-400/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-200">
+                    <Heart className="h-2.5 w-2.5" /> 自动羁绊礼装 {cleanBondSlots.length} 槽
+                  </span>
+                )}
                 {isRunning && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-200">
                     <Loader2 className="h-2.5 w-2.5 animate-spin" />
                     执行中 {teamSyncStatus.step_index}/{teamSyncStatus.total_steps || "?"}
                   </span>
                 )}
-                {!isRunning && teamSyncStatus.state === "finished" && teamSyncStatus.plan_id === plan.plan_id && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
-                    <CheckCircle2 className="h-2.5 w-2.5" /> 已同步
-                  </span>
-                )}
+                {!isRunning &&
+                  teamSyncStatus.state === "finished" &&
+                  teamSyncStatus.plan_id === plan.plan_id && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                      <CheckCircle2 className="h-2.5 w-2.5" /> 已同步
+                    </span>
+                  )}
               </div>
               <p className="truncate text-[11px] text-slate-400">
-                按设定自动调整从者、礼装与御主礼装；缺角色/礼装或助战栏位置不符时自动弹窗停机
+                按设定同步从者、固定礼装、最优羁绊礼装与御主礼装；缺角色或助战栏位置不符时自动弹窗停机
               </p>
             </div>
           </button>
@@ -324,11 +468,11 @@ export function AutoTeamPanel({
                 </div>
               </div>
 
-              {/* CE & Mystic Code Toggles */}
+              {/* Fixed CE & Mystic Code Toggles */}
               <div className="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/60 p-3 text-xs">
                 <div className="flex items-center justify-between">
                   <div>
-                    <div className="font-semibold text-slate-200">审查并同步礼装</div>
+                    <div className="font-semibold text-slate-200">审查并同步固定礼装</div>
                     <div className="text-[10px] text-slate-400">
                       开启后在本地礼装 Box 搜索装备，缺失同样弹窗停机
                     </div>
@@ -395,14 +539,296 @@ export function AutoTeamPanel({
               </div>
             </div>
 
+            {/* Optimal Bond CE Auto-Selection & Slot Picker Card */}
+            <div className="rounded-xl border border-rose-500/25 bg-slate-950/65 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-rose-500/15 text-rose-300 ring-1 ring-rose-400/30">
+                    <Heart className="h-3.5 w-3.5" />
+                  </span>
+                  <div>
+                    <div className="font-semibold text-slate-100">
+                      自动筛选最优羁绊礼装（实时扫 Box + OCR COST）
+                    </div>
+                    <div className="text-[10px] text-slate-400">
+                      执行时自动在游戏礼装筛选器勾选 5★{bondInclude4Star ? "/4★" : ""} + 絆アップ 获取已有礼装并按 COST 上限求最大羁绊收益
+                    </div>
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={autoBondCe}
+                  disabled={isRunning}
+                  onChange={handleToggleAutoBondCe}
+                />
+              </div>
+
+              {autoBondCe && (
+                <div className="mt-3 space-y-2.5 border-t border-slate-800/80 pt-2.5">
+                  {/* Slot Picker Header */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-slate-300">
+                      点选要替换为羁绊礼装的位置（可同时标记「满绊」与「优先 ATK」）：
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() =>
+                        void onUpdatePlanAutoTeam({ bond_ce_slots: unreviewedSlots })
+                      }
+                      className="rounded-lg border border-slate-700/80 bg-slate-900 px-2 py-0.5 text-[10px] font-medium text-sky-300 transition hover:border-sky-500/50 hover:bg-sky-500/10"
+                    >
+                      一键选全部不审查/空位 ({unreviewedSlots.length})
+                    </button>
+                  </div>
+
+                  {/* 6-Slot Interactive Grid */}
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 xl:grid-cols-6">
+                    {[0, 1, 2, 3, 4, 5].map((slot) => {
+                      const member = memberBySlot.get(slot) ?? null;
+                      const isSup = slot === effectiveSupportSlot;
+                      const selected = !isSup && cleanBondSlots.includes(slot);
+                      const isFullBond = !isSup && bondFullSlots.includes(slot);
+                      const isAtkPrio = selected && bondAtkPrioritySlots.includes(slot);
+                      const slotLabel = slot < 3 ? `前排 ${slot + 1}` : `后排 ${slot + 1}`;
+                      const svtName = member
+                        ? member.name_cn || member.name || `#${member.svt_id}`
+                        : "空位";
+
+                      return (
+                        <div
+                          key={slot}
+                          className={`rounded-xl border p-2 transition ${
+                            isSup
+                              ? "border-amber-500/25 bg-amber-950/15 opacity-60"
+                              : selected
+                                ? "border-rose-400/60 bg-rose-500/12"
+                                : "border-slate-800 bg-slate-900/60 hover:border-slate-700"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            disabled={isRunning || isSup}
+                            onClick={() => toggleSlotInList("bond_ce_slots", cleanBondSlots, slot)}
+                            className="flex w-full items-center gap-1.5 text-left disabled:cursor-not-allowed"
+                          >
+                            {member?.face_asset ? (
+                              <img
+                                src={member.face_asset}
+                                alt={svtName}
+                                className="h-7 w-7 shrink-0 rounded-md object-cover ring-1 ring-slate-700"
+                              />
+                            ) : (
+                              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-slate-800 font-mono text-[10px] text-slate-500">
+                                {slot + 1}
+                              </div>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="font-mono text-[10px] text-slate-400">
+                                  {slotLabel}
+                                </span>
+                                {isSup ? (
+                                  <span className="rounded bg-amber-500/20 px-1 text-[9px] text-amber-300">
+                                    助战
+                                  </span>
+                                ) : selected ? (
+                                  <span className="rounded bg-rose-500/25 px-1 text-[9px] font-semibold text-rose-200">
+                                    替换
+                                  </span>
+                                ) : (
+                                  <span className="text-[9px] text-slate-500">保留</span>
+                                )}
+                              </div>
+                              <div className="truncate text-[11px] font-medium text-slate-200">
+                                {svtName}
+                              </div>
+                            </div>
+                          </button>
+
+                          {!isSup && (
+                            <div className="mt-1.5 flex items-center gap-1 border-t border-slate-800/70 pt-1.5">
+                              {member && (
+                                <button
+                                  type="button"
+                                  disabled={isRunning}
+                                  onClick={() =>
+                                    toggleSlotInList("bond_full_slots", bondFullSlots, slot)
+                                  }
+                                  title="标记该从者已满绊：计算羁绊收益时不计入该角色"
+                                  className={`flex-1 rounded-md border px-1 py-0.5 text-[10px] font-medium transition ${
+                                    isFullBond
+                                      ? "border-amber-400/60 bg-amber-500/20 text-amber-200"
+                                      : "border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200"
+                                  }`}
+                                >
+                                  <Flame className="mr-0.5 inline h-2.5 w-2.5" />
+                                  满绊
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isRunning || !selected}
+                                onClick={() =>
+                                  toggleSlotInList(
+                                    "bond_atk_priority_slots",
+                                    bondAtkPrioritySlots,
+                                    slot,
+                                  )
+                                }
+                                title="优先为该位置分配纯 ATK / 高 ATK 羁绊礼装"
+                                className={`flex-1 rounded-md border px-1 py-0.5 text-[10px] font-medium transition disabled:cursor-not-allowed disabled:opacity-35 ${
+                                  isAtkPrio
+                                    ? "border-sky-400/60 bg-sky-500/20 text-sky-200"
+                                    : "border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200"
+                                }`}
+                              >
+                                <Swords className="mr-0.5 inline h-2.5 w-2.5" />
+                                ATK
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Strategy Chips & Base Bond Points */}
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() =>
+                        void onUpdatePlanAutoTeam({
+                          bond_prefer_frontline_atk: !bondPreferFrontlineAtk,
+                        })
+                      }
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                        bondPreferFrontlineAtk
+                          ? "border-sky-400/50 bg-sky-500/15 text-sky-200"
+                          : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      <Swords className="h-3 w-3" /> 前排优先高 ATK 礼装
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() =>
+                        void onUpdatePlanAutoTeam({
+                          bond_include_4star: !bondInclude4Star,
+                        })
+                      }
+                      title="开启后筛选 5★+4★+絆アップ，可在低基础羁绊或 COST 吃紧时自动选用 +50 肖像礼装（5 COST）"
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                        bondInclude4Star
+                          ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+                          : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      <Sparkles className="h-3 w-3" /> 含 4★ (+50 肖像 / 5 COST)
+                    </button>
+
+                    <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/90 px-2 py-1 text-[11px] text-slate-300">
+                      <span>基础羁绊</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={50000}
+                        disabled={isRunning}
+                        value={bondBasePoints ?? ""}
+                        placeholder={String(plan.quest?.bond ?? 1318)}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          const val = raw === "" ? null : Math.max(1, Number(raw) || 0);
+                          void onUpdatePlanAutoTeam({ bond_base_points: val });
+                        }}
+                        className="w-16 rounded border border-slate-700/80 bg-slate-950 px-1.5 py-0.5 text-right font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Optimization Preview / Live Result Strip */}
+                  {cleanBondSlots.length > 0 && (
+                    <div className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold text-slate-200">
+                          {liveBondResult
+                            ? "本次实测最优羁绊配装"
+                            : "理论最优预览（执行时按 Box 实有礼装与 OCR COST 动态重算）"}
+                        </span>
+                        {previewLoading ? (
+                          <span className="inline-flex items-center gap-1 text-slate-400">
+                            <Loader2 className="h-3 w-3 animate-spin" /> 计算中...
+                          </span>
+                        ) : (
+                          displayedBondOpt && (
+                            <span className="font-mono text-[10px] text-emerald-300">
+                              总羁绊增益 +{displayedBondOpt.total_bond_gain.toFixed(0)} · 礼装 COST{" "}
+                              {displayedBondOpt.total_ce_cost}
+                              {displayedBondOpt.available_cost_budget != null
+                                ? `/${displayedBondOpt.available_cost_budget}`
+                                : ""}
+                            </span>
+                          )
+                        )}
+                      </div>
+
+                      {displayedBondOpt && displayedBondOpt.assignments.length > 0 && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {displayedBondOpt.assignments.map((a) => (
+                            <div
+                              key={a.slot}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[10px]"
+                            >
+                              <span className="rounded bg-slate-800 px-1 py-0.5 font-mono font-semibold text-slate-200">
+                                {a.slot + 1}号位
+                              </span>
+                              {a.ce_asset && (
+                                <img
+                                  src={a.ce_asset}
+                                  alt={a.ce_name}
+                                  className="h-5 w-5 rounded object-cover"
+                                />
+                              )}
+                              <span className="font-semibold text-rose-200">{a.ce_name}</span>
+                              <span className="text-slate-400">
+                                {a.trait_label_cn}
+                                {a.rate_percent > 0 ? ` +${a.rate_percent}%` : ""}
+                                {a.add_flat > 0 ? ` +${a.add_flat}` : ""}
+                              </span>
+                              <span className="rounded bg-sky-500/15 px-1 text-sky-300">
+                                {a.atk_tier_label}
+                              </span>
+                              <span className="font-mono text-emerald-300">
+                                +{a.marginal_gain.toFixed(0)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {displayedBondOpt && displayedBondOpt.warnings.length > 0 && (
+                        <div className="mt-1.5 text-[10px] text-amber-300">
+                          {displayedBondOpt.warnings.join("；")}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             {/* Inline Precheck Guard Hints */}
-            {(fullTeamCancelConflict || keepMissingSupport) && (
+            {(fullTeamCancelConflict || keepMissingSupport || bondNoSlotsSelected) && (
               <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                 <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                 <div>
                   {fullTeamCancelConflict
                     ? "当前剧本已占满 6 个槽位，而副本出击确认页强制保留 1 个助战栏，无法取消助战。请改用「保留助战」或使用含空位的 3~5 人剧本。"
-                    : "当前设为「保留助战」，但剧本尚未指定助战槽位。请先在上方编队卡片点击「设助战」，或切为「取消助战（改为自出）」。"}
+                    : keepMissingSupport
+                      ? "当前设为「保留助战」，但剧本尚未指定助战槽位。请先在上方编队卡片点击「设助战」，或切为「取消助战（改为自出）」。"
+                      : "已开启「自动筛选最优羁绊礼装」，请在上方至少点选 1 个需要替换礼装的槽位。"}
                 </div>
               </div>
             )}
@@ -434,7 +860,8 @@ export function AutoTeamPanel({
                     !deviceConnected ||
                     !plan.plan_id ||
                     fullTeamCancelConflict ||
-                    keepMissingSupport
+                    keepMissingSupport ||
+                    bondNoSlotsSelected
                   }
                   onClick={handleStartClick}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 shadow-md shadow-sky-950/50 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"

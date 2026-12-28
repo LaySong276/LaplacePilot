@@ -1,0 +1,427 @@
+"""Unit & integration tests for Bond CE catalog, COST-constrained DP optimizer, OCR, and API."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+from fastapi.testclient import TestClient
+
+from backend.api.app import create_app
+from backend.config import AppSettings
+from backend.core.atlas.cache import AtlasCacheStore
+from backend.core.device.mapper import CoordinateMapper
+from backend.core.engine.bond_ce import (
+    BUILTIN_BOND_CE_MAP,
+    BondServantProfile,
+    ScannedOwnedCe,
+    build_preview_owned_pool,
+    optimize_bond_ces,
+    parse_bond_ce_from_atlas,
+)
+from backend.core.engine.team_builder import (
+    TeamSyncConfig,
+    TeamSyncPlan,
+    TeamVision,
+    build_team_sync_plan,
+)
+from backend.core.laplace.models import BattlePlan, QuestInfo, TeamMember
+from backend.core.vision.ocr import parse_cost_fraction
+from tests.test_team_builder import _write_synthetic_patch
+
+# ---------------------------------------------------------------------------
+# 1. Atlas Bond CE JSON Parser Tests
+# ---------------------------------------------------------------------------
+
+
+def test_parse_bond_ce_from_atlas_compound_or_and_event_exclusion() -> None:
+    # 1) AND compound trait: Lawful (300) AND Good (303)
+    lawful_good_json = {
+        "id": 9407850,
+        "name": "レポートチェック",
+        "rarity": 5,
+        "cost": 12,
+        "atkBase": 0,
+        "atkMax": 0,
+        "hpBase": 750,
+        "hpMax": 3000,
+        "skills": [
+            {
+                "condLimitCount": 0,
+                "functions": [
+                    {
+                        "funcType": "servantFriendshipUp",
+                        "funcTargetType": "ptFull",
+                        "functvals": [],
+                        "overWriteTvalsList": [[{"id": 300}, {"id": 303}]],
+                        "svals": [{"RateCount": 40}],
+                    }
+                ],
+            },
+            {
+                "condLimitCount": 4,
+                "functions": [
+                    {
+                        "funcType": "servantFriendshipUp",
+                        "funcTargetType": "ptFull",
+                        "functvals": [],
+                        "overWriteTvalsList": [[{"id": 300}, {"id": 303}]],
+                        "svals": [{"RateCount": 200}],
+                    }
+                ],
+            },
+        ],
+    }
+    spec = parse_bond_ce_from_atlas(lawful_good_json)
+    assert spec is not None
+    assert spec.mlb_effect.rate_permille == 200
+    assert spec.non_mlb_effect.rate_permille == 40
+    assert spec.mlb_effect.trait_groups == ((300, 303),)
+    assert spec.atk_tier == 0
+
+    # 2) OR trait: Evil (304) OR Star (203)
+    or_json = {
+        "id": 9408800,
+        "name": "異星の神",
+        "rarity": 5,
+        "cost": 12,
+        "atkBase": 500,
+        "atkMax": 2000,
+        "hpBase": 0,
+        "hpMax": 0,
+        "skills": [
+            {
+                "condLimitCount": 4,
+                "functions": [
+                    {
+                        "funcType": "servantFriendshipUp",
+                        "funcTargetType": "ptFull",
+                        "functvals": [{"id": 304}, {"id": 203}],
+                        "overWriteTvalsList": [],
+                        "svals": [{"RateCount": 200}],
+                    }
+                ],
+            }
+        ],
+    }
+    or_spec = parse_bond_ce_from_atlas(or_json)
+    assert or_spec is not None
+    assert or_spec.mlb_effect.trait_groups == ((304,), (203,))
+    assert or_spec.atk_tier == 2
+
+    # 3) Event-restricted bond CE must be excluded
+    event_json = {
+        "id": 9405710,
+        "name": "エンプティ・ガーデン",
+        "rarity": 5,
+        "cost": 12,
+        "skills": [
+            {
+                "condLimitCount": 4,
+                "functions": [
+                    {
+                        "funcType": "servantFriendshipUp",
+                        "funcTargetType": "ptFull",
+                        "functvals": [],
+                        "overWriteTvalsList": [],
+                        "svals": [{"EventId": 80349, "RateCount": 350}],
+                    }
+                ],
+            }
+        ],
+    }
+    assert parse_bond_ce_from_atlas(event_json) is None
+
+
+# ---------------------------------------------------------------------------
+# 2. Optimizer Tests: Traits, Full Bond, Remaining Pool, COST & +50, ATK Priority
+# ---------------------------------------------------------------------------
+
+
+def test_optimizer_maximizes_trait_bond_and_respects_full_bond_exclusion() -> None:
+    # Party:
+    # Slot 0 (front): Caster + Star + Neutral + Good (traits 104, 203, 302, 303)
+    # Slot 1 (support): excluded from bond gain
+    # Slot 2 (front): Caster + Lawful + Good (traits 104, 300, 303)
+    # Slot 3 (back): Beast trait (2821)
+    servants = [
+        BondServantProfile(0, 504500, "Castoria", 16, frozenset({104, 203, 302, 303})),
+        BondServantProfile(1, 504500, "Support", 16, frozenset({104, 203}), is_support=True),
+        BondServantProfile(2, 501900, "Waver", 16, frozenset({104, 300, 303})),
+        BondServantProfile(3, 604200, "Koyanskaya", 16, frozenset({2821})),
+    ]
+    owned = [
+        ScannedOwnedCe(9401970, is_mlb=True),  # Lunchtime: +10% x 3 = 30%
+        ScannedOwnedCe(9408060, is_mlb=True),  # Caster +20% x 2 = 40%
+        ScannedOwnedCe(9407480, is_mlb=True),  # Beast +20% x 1 = 20%
+        ScannedOwnedCe(9403520, is_mlb=True),  # Teatime +5% x 3 = 15%
+    ]
+
+    # Pick 2 slots (0, 3): Caster 20% (40%) + Lunchtime 10% (30%) = 70% beats Beast (20%)
+    res = optimize_bond_ces(
+        servants,
+        target_slots=[0, 3],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        base_bond=1000,
+    )
+    chosen_ids = {a.ce.ce_id for a in res.assignments}
+    assert chosen_ids == {9408060, 9401970}
+    assert round(res.total_bond_gain) == 700
+
+    # Now mark BOTH Casters (slot 0 & slot 2) as full bond -> only slot 3 (Beast) gains bond!
+    # Beast +20% (200) + Lunchtime +10% (100) = 300 beats Caster +20% (0)!
+    servants_full = [
+        BondServantProfile(
+            0, 504500, "Castoria", 16, frozenset({104, 203, 302, 303}), is_full_bond=True
+        ),
+        BondServantProfile(1, 504500, "Support", 16, frozenset({104, 203}), is_support=True),
+        BondServantProfile(
+            2, 501900, "Waver", 16, frozenset({104, 300, 303}), is_full_bond=True
+        ),
+        BondServantProfile(3, 604200, "Koyanskaya", 16, frozenset({2821})),
+    ]
+    res_full = optimize_bond_ces(
+        servants_full,
+        target_slots=[0, 3],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        base_bond=1000,
+    )
+    assert {a.ce.ce_id for a in res_full.assignments} == {9407480, 9401970}
+    assert round(res_full.total_bond_gain) == 300
+
+
+def test_optimizer_excludes_fixed_ces_and_balances_cost_vs_flat_50_portrait() -> None:
+    servants = [
+        BondServantProfile(0, 100100, "S1", 16, frozenset()),
+        BondServantProfile(2, 100200, "S2", 16, frozenset()),
+        BondServantProfile(3, 100300, "S3", 16, frozenset()),
+    ]
+    owned = [
+        ScannedOwnedCe(9401970, is_mlb=True),  # Lunchtime +10% (COST 12)
+        ScannedOwnedCe(9403990, is_mlb=True),  # Holmes +5% Pure ATK (COST 12)
+        ScannedOwnedCe(9403520, is_mlb=True),  # Teatime +5% Pure HP (COST 12)
+        ScannedOwnedCe(9400970, is_mlb=True),  # Portrait +50 flat (COST 5)
+    ]
+
+    # 1) Tight COST budget = 17 for 2 slots at base_bond=1318:
+    # Cannot fit two 12-COST CEs (24 > 17), so must pick Lunchtime (12) + Portrait (5) = 17 COST!
+    res_tight = optimize_bond_ces(
+        servants,
+        target_slots=[0, 3],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        available_cost_budget=17,
+        base_bond=1318,
+    )
+    assert {a.ce.ce_id for a in res_tight.assignments} == {9401970, 9400970}
+    assert res_tight.total_ce_cost == 17
+
+    # 2) Low base_bond=600 (5% = 30 < 50): Portrait (+50) beats +5% Holmes (+30) even without COST cap!
+    res_low = optimize_bond_ces(
+        servants,
+        target_slots=[0, 3],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        excluded_ce_ids=[9401970],  # Lunchtime already fixed on another slot!
+        base_bond=600,
+    )
+    assert 9401970 not in {a.ce.ce_id for a in res_low.assignments}
+    assert {a.ce.ce_id for a in res_low.assignments} == {9400970, 9403990}
+
+
+def test_optimizer_atk_tiebreak_and_frontline_or_explicit_atk_slot_assignment() -> None:
+    servants = [
+        BondServantProfile(0, 100100, "Front1", 16, frozenset()),
+        BondServantProfile(2, 100200, "Front3", 16, frozenset()),
+        BondServantProfile(4, 100300, "Back5", 16, frozenset()),
+    ]
+    # All three give identical +5% bond:
+    # - 9403990 Holmes: Pure ATK (500/2000, tier=2)
+    # - 9404360 Gran Cavallo: Balanced (250/1000, tier=1)
+    # - 9403520 Teatime: Pure HP (0/0, tier=0)
+    owned = [
+        ScannedOwnedCe(9403520, is_mlb=True),
+        ScannedOwnedCe(9404360, is_mlb=True),
+        ScannedOwnedCe(9403990, is_mlb=True),
+    ]
+
+    # Pick 2 slots (frontline 0 + backline 4): must prefer Holmes (tier 2) + Cavallo (tier 1) over Teatime!
+    # And assign Pure ATK Holmes to frontline slot 0, Balanced Cavallo to backline slot 4.
+    res_front = optimize_bond_ces(
+        servants,
+        target_slots=[0, 4],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        prefer_frontline_atk=True,
+        base_bond=1318,
+    )
+    by_slot = {a.slot: a.ce.ce_id for a in res_front.assignments}
+    assert by_slot == {0: 9403990, 4: 9404360}
+
+    # Explicit ATK priority on backline slot 4 overrides default frontline preference!
+    res_explicit = optimize_bond_ces(
+        servants,
+        target_slots=[0, 4],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        atk_priority_slots=[4],
+        prefer_frontline_atk=True,
+        base_bond=1318,
+    )
+    by_slot_exp = {a.slot: a.ce.ce_id for a in res_explicit.assignments}
+    assert by_slot_exp == {4: 9403990, 0: 9404360}
+
+
+# ---------------------------------------------------------------------------
+# 3. OCR COST Parsing, Filter Label Matching & Box Scan Vision Tests
+# ---------------------------------------------------------------------------
+
+
+def test_parse_cost_fraction_and_bond_filter_label_matching() -> None:
+    assert parse_cost_fraction("TOTAL COST 98/114") == (98, 114)
+    assert parse_cost_fraction("９８／１１４") == (98, 114)
+    assert parse_cost_fraction("118 / 114") == (118, 114)
+    assert parse_cost_fraction("COST 84 | 112") == (84, 112)
+    assert parse_cost_fraction("Lv.90") is None
+    assert parse_cost_fraction("3/5") is None
+
+    # Bond-up effect filter labels MUST match while Lv10 servant bond CE label MUST NOT match
+    assert TeamVision._is_bond_up_filter_label("絆アップ") is True
+    assert TeamVision._is_bond_up_filter_label("絆ポイント獲得量アップ") is True
+    assert TeamVision._is_bond_up_filter_label("牵绊提升") is True
+    assert TeamVision._is_bond_up_filter_label("羁绊加成") is True
+    assert TeamVision._is_bond_up_filter_label("絆") is True
+    assert TeamVision._is_bond_up_filter_label("絆礼装") is False
+    assert TeamVision._is_bond_up_filter_label("羁绊礼装") is False
+    assert TeamVision._is_bond_up_filter_label("牵绊礼装") is False
+    assert TeamVision._is_bond_up_filter_label("NPチャージ") is False
+
+
+def test_build_team_sync_plan_skips_bond_replaced_slots_and_scans_box_page(tmp_path: Path) -> None:
+    plan = BattlePlan(
+        plan_id="p-bond",
+        name="Bond Sync Test",
+        server="JP",
+        team=[
+            TeamMember(slot=0, svt_id=100100, ce_id=900100, check_ce=True),
+            TeamMember(slot=1, svt_id=100101, ce_id=900101, is_support=True),
+            TeamMember(slot=2, svt_id=100102, ce_id=900102, check_ce=True),
+        ],
+    )
+    # Slot 2 is chosen for automatic bond CE replacement -> fixed CE sync should skip slot 2
+    sync = build_team_sync_plan(
+        plan,
+        TeamSyncConfig(
+            support_policy="keep",
+            sync_ce=True,
+            auto_bond_ce=True,
+            bond_ce_slots=[2],
+        ),
+        game_support_slot=1,
+        current_slots_svt={0: 100100, 1: None, 2: 100102, 3: None, 4: None, 5: None},
+        current_slots_loaded={0: True, 1: True, 2: True, 3: False, 4: False, 5: False},
+        current_ce_ok={0: False, 1: True, 2: False, 3: False, 4: False, 5: False},
+        current_mc_ok=True,
+    )
+    assert isinstance(sync, TeamSyncPlan)
+    assert [s for s, _ in sync.ces_to_pick] == [0]
+
+    # Synthetic filtered CE Box page scan with 2 bond CEs (1 MLB, 1 non-MLB)
+    cache = AtlasCacheStore(tmp_path / "idx.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+
+    p1 = _write_synthetic_patch(tmp_path / "ce1.png", seed=11, size=(128, 128), cool_palette=True)
+    p2 = _write_synthetic_patch(tmp_path / "ce2.png", seed=22, size=(128, 128), cool_palette=True)
+    cache.upsert_asset("equip", 9401970, "equip_face", "equip_9401970", "http://x/1", p1)
+    cache.upsert_asset("equip", 9403990, "equip_face", "equip_9403990", "http://x/2", p2)
+
+    box_frame = np.full((1080, 1920, 3), 25, dtype=np.uint8)
+    img1 = cv2.imread(str(p1))
+    img2 = cv2.imread(str(p2))
+    assert img1 is not None and img2 is not None
+    # Place Lunchtime (MLB: draw bright golden MLB star in bottom-right corner) at (220, 620)
+    box_frame[620 : 620 + 128, 220 : 220 + 128] = img1
+    cv2.circle(box_frame, (220 + 114, 620 + 114), 12, (20, 220, 250), -1)
+    # Place Holmes (non-MLB) at (500, 620)
+    box_frame[620 : 620 + 128, 500 : 500 + 128] = img2
+
+    found, boxes = vision.scan_bond_ces_on_page(box_frame, [9401970, 9403990])
+    assert len(boxes) == 2
+    by_id = {f.ce_id: f for f in found}
+    assert set(by_id.keys()) == {9401970, 9403990}
+    assert by_id[9401970].is_mlb is True
+    assert by_id[9403990].is_mlb is False
+
+
+# ---------------------------------------------------------------------------
+# 4. FastAPI Bond CE Preview Endpoint & Plan Persistence Tests
+# ---------------------------------------------------------------------------
+
+
+def test_bond_ce_preview_api_and_default_pool(tmp_path: Path) -> None:
+    app = create_app(AppSettings(data_dir=tmp_path / "data"))
+    ctx = app.state.ctx
+    # Seed Castoria meta (Caster + Star + Neutral + Good) in local Atlas cache
+    ctx.atlas_service().cache.upsert_entity(
+        "servant",
+        504500,
+        "JP",
+        {
+            "id": 504500,
+            "name": "アルトリア・キャスター",
+            "cost": 16,
+            "traits": [
+                {"id": 104, "name": "classCaster"},
+                {"id": 203, "name": "attributeStar"},
+                {"id": 302, "name": "alignmentNeutral"},
+                {"id": 303, "name": "alignmentGood"},
+            ],
+        },
+        name="アルトリア・キャスター",
+        name_cn="阿尔托莉雅·卡斯特",
+    )
+    plan = BattlePlan(
+        plan_id="plan-bond-api",
+        name="API 羁绊测试",
+        server="JP",
+        quest=QuestInfo(quest_id=94000001, name_cn="90++测试", bond=1318),
+        team=[
+            TeamMember(slot=0, svt_id=504500, name_cn="C呆", ce_id=None, check_ce=False),
+            TeamMember(slot=1, svt_id=504500, name_cn="助战C呆", is_support=True),
+            TeamMember(slot=2, svt_id=504500, name_cn="副C呆", ce_id=None, check_ce=False),
+        ],
+    )
+    ctx.plan_store.save(plan)
+
+    # Preview pool collapses 10 portraits to 1 representative
+    pool = build_preview_owned_pool(BUILTIN_BOND_CE_MAP, include_4star=True)
+    portrait_count = sum(1 for p in pool if 9400970 <= p.ce_id <= 9401060)
+    assert portrait_count == 1
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/engine/bond-ce/preview",
+        json={
+            "plan_id": "plan-bond-api",
+            "bond_ce_slots": [0, 2],
+            "bond_full_slots": [],
+            "bond_atk_priority_slots": [2],
+            "bond_prefer_frontline_atk": True,
+            "bond_include_4star": True,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["base_bond"] == 1318
+    assert len(body["assignments"]) == 2
+    # Two Castoria copies match Caster(104), Star(203), Neutral(302) -> 20% CEs;
+    # Pure ATK 9408800 (Star/Evil +20%, ATK 2000) must go to ATK-priority slot 2!
+    by_slot = {a["slot"]: a for a in body["assignments"]}
+    assert by_slot[2]["ce_id"] == 9408800
+    assert by_slot[2]["atk_priority_slot"] is True
+    assert by_slot[2]["atk_tier"] == 2
+    assert body["total_bond_gain"] > 1000

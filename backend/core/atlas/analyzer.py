@@ -181,11 +181,14 @@ def extract_quest_summary(quest_json: dict[str, Any]) -> dict[str, Any]:
                 ]
                 default_target = (min(on_field_deck_ids) - 1) if on_field_deck_ids else 0
                 stage_default_enemy_targets.append(default_target)
+    raw_bond = quest_json.get("bond")
+    bond_val = int(raw_bond) if isinstance(raw_bond, (int, float)) and raw_bond > 0 else None
     return {
         "name": quest_json.get("name"),
         "spot_name": quest_json.get("spotName"),
         "war_name": quest_json.get("warLongName"),
         "waves": len(stages) if stages else None,
+        "bond": bond_val,
         "stage_enemy_counts": stage_enemy_counts,
         "stage_default_enemy_targets": stage_default_enemy_targets,
     }

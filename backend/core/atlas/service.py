@@ -146,6 +146,7 @@ class AtlasMetadataProvider:
             spot_name=summary["spot_name"],
             war_name=summary["war_name"],
             waves=summary["waves"],
+            bond=summary["bond"],
             stage_enemy_counts=list(summary.get("stage_enemy_counts") or []),
             stage_default_enemy_targets=list(summary.get("stage_default_enemy_targets") or []),
         )
@@ -338,6 +339,136 @@ class AtlasService:
                 )
 
         return result
+
+    async def sync_bond_ce_catalog(
+        self,
+        *,
+        server: ServerRegion | None = None,
+        include_4star: bool = True,
+        download_assets: bool = True,
+        force_refresh: bool = False,
+        catalog_ttl_seconds: float = 7 * 24 * 3600,
+    ) -> dict[int, Any]:
+        """Ensure the permanent bond-CE catalog & `equip_face` templates are cached locally.
+
+        Fetches `export/{region}/nice_equip.json` at most once per `catalog_ttl_seconds` (7d),
+        enriches CN names when running on JP, downloads missing `equip_face` thumbnails so
+        `TeamVision` can match every bond CE in the live CE Box, and falls back gracefully to
+        `BUILTIN_BOND_CE_SPECS` when offline.
+        """
+        from backend.core.engine.bond_ce import (
+            BondCeSpec,
+            load_bond_ce_catalog,
+            parse_bond_ce_from_atlas,
+            save_bond_ce_catalog,
+        )
+
+        region: ServerRegion = server or self.settings.server
+        cache_root = self.settings.cache_db_path.parent
+        specs: dict[int, BondCeSpec] = {}
+        need_export_fetch = force_refresh
+
+        if not force_refresh:
+            cached = load_bond_ce_catalog(
+                cache_root, region, max_age_seconds=catalog_ttl_seconds
+            )
+            # Only treat as fresh if disk cache file itself exists and was valid
+            from backend.core.engine.bond_ce import catalog_cache_path
+
+            if catalog_cache_path(cache_root, region).is_file() and cached:
+                specs = cached
+            else:
+                need_export_fetch = True
+
+        if need_export_fetch:
+            try:
+                async with self.build_client() as client:
+                    raw_equips = await client.fetch_nice_equip_export(region)
+                    cn_names: dict[int, str] = {}
+                    if region == "JP":
+                        try:
+                            cn_equips = await client.fetch_nice_equip_export("CN")
+                            cn_names = {
+                                int(e["id"]): str(e["name"])
+                                for e in cn_equips
+                                if isinstance(e, dict)
+                                and isinstance(e.get("id"), int)
+                                and e.get("name")
+                            }
+                        except AtlasAPIError:
+                            pass
+                    parsed: dict[int, BondCeSpec] = {}
+                    for eq in raw_equips:
+                        if not isinstance(eq, dict):
+                            continue
+                        cid = eq.get("id")
+                        spec = parse_bond_ce_from_atlas(
+                            eq,
+                            cn_name=(
+                                str(eq.get("name"))
+                                if region == "CN" and eq.get("name")
+                                else cn_names.get(int(cid)) if isinstance(cid, int) else None
+                            ),
+                        )
+                        if spec is not None:
+                            parsed[spec.ce_id] = spec
+                    if parsed:
+                        specs = parsed
+                        save_bond_ce_catalog(cache_root, region, specs)
+            except AtlasAPIError:
+                specs = load_bond_ce_catalog(cache_root, region)
+
+        if not specs:
+            specs = load_bond_ce_catalog(cache_root, region)
+
+        if download_assets:
+            target_specs = [
+                s for s in specs.values() if include_4star or s.rarity >= 5
+            ]
+            missing_url_ids = [
+                s.ce_id
+                for s in target_specs
+                if not self.cache.list_entity_assets("equip", s.ce_id, "equip_face")
+            ]
+            if missing_url_ids:
+                sem = asyncio.Semaphore(self.settings.asset_concurrency)
+                dummy_result = AtlasSyncResult(server=region)
+                async with self.build_client() as client:
+
+                    async def _ensure_bond_face(cid: int) -> None:
+                        spec = specs[cid]
+                        url = spec.equip_face_url
+                        if not url:
+                            try:
+                                _, meta = await self._ensure_entity(
+                                    client,
+                                    "equip",
+                                    cid,
+                                    region,
+                                    fetch_cn_name=False,
+                                )
+                                asset_specs = extract_equip_assets(meta)
+                                if asset_specs:
+                                    url = asset_specs[0].url
+                            except AtlasAPIError:
+                                return
+                        if url:
+                            await self._ensure_asset(
+                                client,
+                                sem,
+                                "equip",
+                                cid,
+                                AssetDownloadSpec(
+                                    category="equip_face",
+                                    variant_key=f"equip_{cid}",
+                                    url=url,
+                                ),
+                                dummy_result,
+                            )
+
+                    await asyncio.gather(*(_ensure_bond_face(cid) for cid in missing_url_ids))
+
+        return specs
 
     async def _ensure_entity(
         self,

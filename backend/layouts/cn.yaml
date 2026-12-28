@@ -237,5 +237,7 @@ rois:
   box_filter_modal:        { rect: [140, 35, 1780, 1035], anchor: center }
   box_filter_reset_btn:    { rect: [155, 895, 520, 1005], anchor: center }
   box_filter_confirm_btn:  { rect: [1400, 895, 1765, 1005], anchor: center }
+  team_total_cost:         { rect: [1300, 990, 1625, 1078], anchor: start }
+  box_total_cost:          { rect: [290, 145, 680, 235], anchor: left }
   mc_preview_icon:         { rect: [880, 225, 1140, 485], anchor: center }
   mc_select_list:          { rect: [820, 910, 1830, 1055], anchor: center }

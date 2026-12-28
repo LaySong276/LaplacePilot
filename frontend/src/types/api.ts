@@ -22,6 +22,44 @@ export interface AutoTeamConfig {
   require_mlb_ce: boolean;
   sync_mystic_code: boolean;
   keep_empty_slot_servants: boolean;
+  auto_bond_ce?: boolean;
+  bond_ce_slots?: number[];
+  bond_full_slots?: number[];
+  bond_atk_priority_slots?: number[];
+  bond_prefer_frontline_atk?: boolean;
+  bond_include_4star?: boolean;
+  bond_base_points?: number | null;
+}
+
+export interface BondSlotAssignment {
+  slot: number;
+  ce_id: number;
+  ce_name: string;
+  rarity: number;
+  cost: number;
+  is_mlb: boolean;
+  rate_percent: number;
+  add_flat: number;
+  trait_label_cn: string;
+  atk_tier: number;
+  atk_max: number;
+  atk_tier_label: string;
+  marginal_gain: number;
+  matched_slots: number[];
+  atk_priority_slot: boolean;
+  ce_asset?: string | null;
+}
+
+export interface BondOptimizationResult {
+  assignments: BondSlotAssignment[];
+  total_bond_gain: number;
+  total_ce_cost: number;
+  available_cost_budget: number | null;
+  base_bond: number;
+  eligible_servant_slots: number[];
+  unallocated_slots: number[];
+  warnings: string[];
+  quest_bond?: number | null;
 }
 
 export interface QuestInfo {
@@ -33,6 +71,7 @@ export interface QuestInfo {
   spot_name: string | null;
   war_name: string | null;
   waves: number | null;
+  bond?: number | null;
 }
 
 export interface TeamMember {
@@ -339,6 +378,7 @@ export interface TeamSyncStatus {
   alert_title?: string | null;
   alert_detail?: string | null;
   alert_reason?: string | null;
+  bond_optimization?: BondOptimizationResult | null;
 }
 
 export interface UpdateCheckResult {

@@ -58,6 +58,7 @@ class EntityDisplayHint:
     spot_name: str | None = None
     war_name: str | None = None
     waves: int | None = None
+    bond: int | None = None
     stage_enemy_counts: list[int] = field(default_factory=list)
     stage_default_enemy_targets: list[int] = field(default_factory=list)
 
@@ -137,6 +138,7 @@ class LaplaceCompiler:
                 spot_name=q_hint.spot_name if q_hint else None,
                 war_name=q_hint.war_name if q_hint else None,
                 waves=q_hint.waves if q_hint else None,
+                bond=q_hint.bond if q_hint else None,
             )
 
         # 2. Mystic Code

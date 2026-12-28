@@ -1,0 +1,956 @@
+"""Bond Craft Essence catalog, Atlas trait matching, COST-constrained DP optimizer, and ATK assignment."""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from backend.config import ServerRegion
+from backend.core.atlas.cache import AtlasCacheStore
+from backend.core.laplace.models import BattlePlan, TeamMember
+
+# Default fallback base bond (typical FGO 90++ / high-efficiency free quest)
+DEFAULT_BASE_BOND = 1318
+
+# Known Atlas trait ID -> concise Chinese label for UI display
+TRAIT_ID_LABELS_CN: dict[int, str] = {
+    2: "女性",
+    100: "剑阶",
+    101: "弓阶",
+    102: "枪阶",
+    103: "骑阶",
+    104: "术阶",
+    105: "杀阶",
+    106: "狂阶",
+    200: "天属性",
+    201: "地属性",
+    202: "人属性",
+    203: "星之力",
+    204: "兽属性",
+    300: "秩序",
+    301: "混沌",
+    302: "中立",
+    303: "善",
+    304: "恶",
+    2654: "活在当下",
+    2780: "持有灵衣",
+    2821: "兽科",
+    2858: "七骑",
+}
+
+# Heroic Spirit Portrait & Extreme series IDs (players only obtain 1 representative copy in practice
+# when previewing before live Box scan)
+PORTRAIT_SERIES_IDS = frozenset(range(9400970, 9401070, 10))
+EXTREME_SERIES_PREFIX = "英霊極点"
+
+
+@dataclass(frozen=True, slots=True)
+class BondCeEffect:
+    """Bond gain effect for one limit-break state (non-MLB or MLB).
+
+    `trait_groups` is in Disjunctive Normal Form (OR of ANDs):
+    - Empty tuple `()`: applies to ALL party servants.
+    - `((300, 303),)`: servant must have BOTH 300 (Lawful) AND 303 (Good).
+    - `((304,), (203,))`: servant must have 304 (Evil) OR 203 (Star).
+    """
+
+    rate_permille: int = 0  # 200 -> +20%, 100 -> +10%, 50 -> +5%, 25 -> +2.5%
+    add_flat: int = 0  # 50 -> +50 flat bond points
+    trait_groups: tuple[tuple[int, ...], ...] = ()
+    target_self_only: bool = False
+
+    def is_nonzero(self) -> bool:
+        return self.rate_permille > 0 or self.add_flat > 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rate_permille": self.rate_permille,
+            "add_flat": self.add_flat,
+            "trait_groups": [list(g) for g in self.trait_groups],
+            "target_self_only": self.target_self_only,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> BondCeEffect:
+        groups = tuple(
+            tuple(int(tid) for tid in g)
+            for g in (raw.get("trait_groups") or [])
+            if isinstance(g, (list, tuple)) and g
+        )
+        return cls(
+            rate_permille=int(raw.get("rate_permille") or 0),
+            add_flat=int(raw.get("add_flat") or 0),
+            trait_groups=groups,
+            target_self_only=bool(raw.get("target_self_only", False)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BondCeSpec:
+    """Metadata and bond effects for a permanent bond-gain Craft Essence."""
+
+    ce_id: int
+    name: str
+    name_cn: str | None
+    rarity: int
+    cost: int
+    atk_base: int
+    atk_max: int
+    hp_base: int
+    hp_max: int
+    mlb_effect: BondCeEffect
+    non_mlb_effect: BondCeEffect
+    trait_label_cn: str = ""
+    equip_face_url: str | None = None
+    cn_available: bool = True
+
+    @property
+    def display_name(self) -> str:
+        return self.name_cn or self.name
+
+    @property
+    def atk_tier(self) -> int:
+        """2 = Pure ATK (HP=0, ATK>0), 1 = Balanced (ATK>0, HP>0), 0 = Pure HP (ATK=0)."""
+        if self.atk_max > 0 and self.hp_max == 0:
+            return 2
+        if self.atk_max > 0:
+            return 1
+        return 0
+
+    @property
+    def atk_tier_label(self) -> str:
+        if self.atk_tier == 2:
+            return f"纯ATK({self.atk_max})"
+        if self.atk_tier == 1:
+            return f"双维ATK({self.atk_max})"
+        return "纯HP"
+
+    def effect_for(self, is_mlb: bool) -> BondCeEffect:
+        if is_mlb and self.mlb_effect.is_nonzero():
+            return self.mlb_effect
+        if self.non_mlb_effect.is_nonzero():
+            return self.non_mlb_effect
+        return self.mlb_effect
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ce_id": self.ce_id,
+            "name": self.name,
+            "name_cn": self.name_cn,
+            "rarity": self.rarity,
+            "cost": self.cost,
+            "atk_base": self.atk_base,
+            "atk_max": self.atk_max,
+            "hp_base": self.hp_base,
+            "hp_max": self.hp_max,
+            "mlb_effect": self.mlb_effect.to_dict(),
+            "non_mlb_effect": self.non_mlb_effect.to_dict(),
+            "trait_label_cn": self.trait_label_cn,
+            "equip_face_url": self.equip_face_url,
+            "cn_available": self.cn_available,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> BondCeSpec:
+        return cls(
+            ce_id=int(raw["ce_id"]),
+            name=str(raw.get("name") or f"CE #{raw['ce_id']}"),
+            name_cn=raw.get("name_cn"),
+            rarity=int(raw.get("rarity") or 5),
+            cost=int(raw.get("cost") or 12),
+            atk_base=int(raw.get("atk_base") or 0),
+            atk_max=int(raw.get("atk_max") or 0),
+            hp_base=int(raw.get("hp_base") or 0),
+            hp_max=int(raw.get("hp_max") or 0),
+            mlb_effect=BondCeEffect.from_dict(raw.get("mlb_effect") or {}),
+            non_mlb_effect=BondCeEffect.from_dict(raw.get("non_mlb_effect") or {}),
+            trait_label_cn=str(raw.get("trait_label_cn") or ""),
+            equip_face_url=raw.get("equip_face_url"),
+            cn_available=bool(raw.get("cn_available", True)),
+        )
+
+
+@dataclass(slots=True)
+class ScannedOwnedCe:
+    """A single bond CE copy discovered in the player's live CE Box (or assumed in preview)."""
+
+    ce_id: int
+    is_mlb: bool = True
+    is_equipped: bool = False
+    score: float = 1.0
+    page_index: int = 0
+
+
+@dataclass(slots=True)
+class BondServantProfile:
+    """Party servant metadata used for bond-gain & COST calculation."""
+
+    slot: int
+    svt_id: int
+    name: str
+    cost: int
+    trait_ids: frozenset[int]
+    is_support: bool = False
+    is_full_bond: bool = False
+    limit_count: int = 4
+
+
+@dataclass(slots=True)
+class BondSlotAssignment:
+    """One slot's recommended/chosen bond CE with breakdown."""
+
+    slot: int
+    ce: BondCeSpec
+    is_mlb: bool
+    marginal_gain: float
+    matched_slots: list[int]
+    atk_priority_slot: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        eff = self.ce.effect_for(self.is_mlb)
+        return {
+            "slot": self.slot,
+            "ce_id": self.ce.ce_id,
+            "ce_name": self.ce.display_name,
+            "rarity": self.ce.rarity,
+            "cost": self.ce.cost,
+            "is_mlb": self.is_mlb,
+            "rate_percent": round(eff.rate_permille / 10.0, 2),
+            "add_flat": eff.add_flat,
+            "trait_label_cn": self.ce.trait_label_cn,
+            "atk_tier": self.ce.atk_tier,
+            "atk_max": self.ce.atk_max,
+            "atk_tier_label": self.ce.atk_tier_label,
+            "marginal_gain": round(self.marginal_gain, 1),
+            "matched_slots": list(self.matched_slots),
+            "atk_priority_slot": self.atk_priority_slot,
+        }
+
+
+@dataclass(slots=True)
+class BondOptimizationResult:
+    """Complete optimal bond CE assignment plan."""
+
+    assignments: list[BondSlotAssignment] = field(default_factory=list)
+    total_bond_gain: float = 0.0
+    total_ce_cost: int = 0
+    available_cost_budget: int | None = None
+    base_bond: int = DEFAULT_BASE_BOND
+    eligible_servant_slots: list[int] = field(default_factory=list)
+    unallocated_slots: list[int] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "assignments": [a.to_dict() for a in self.assignments],
+            "total_bond_gain": round(self.total_bond_gain, 1),
+            "total_ce_cost": self.total_ce_cost,
+            "available_cost_budget": self.available_cost_budget,
+            "base_bond": self.base_bond,
+            "eligible_servant_slots": list(self.eligible_servant_slots),
+            "unallocated_slots": list(self.unallocated_slots),
+            "warnings": list(self.warnings),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Built-in Permanent Bond CE Catalog (Offline Fallback + CN Localization)
+# ---------------------------------------------------------------------------
+
+
+def _mk_spec(
+    ce_id: int,
+    name: str,
+    name_cn: str | None,
+    rarity: int,
+    cost: int,
+    atk_base: int,
+    atk_max: int,
+    hp_base: int,
+    hp_max: int,
+    mlb_rate: int,
+    non_mlb_rate: int,
+    *,
+    mlb_flat: int = 0,
+    non_mlb_flat: int = 0,
+    trait_groups: tuple[tuple[int, ...], ...] = (),
+    trait_label_cn: str = "全队通用",
+    cn_available: bool = True,
+) -> BondCeSpec:
+    return BondCeSpec(
+        ce_id=ce_id,
+        name=name,
+        name_cn=name_cn,
+        rarity=rarity,
+        cost=cost,
+        atk_base=atk_base,
+        atk_max=atk_max,
+        hp_base=hp_base,
+        hp_max=hp_max,
+        mlb_effect=BondCeEffect(
+            rate_permille=mlb_rate,
+            add_flat=mlb_flat,
+            trait_groups=trait_groups,
+        ),
+        non_mlb_effect=BondCeEffect(
+            rate_permille=non_mlb_rate,
+            add_flat=non_mlb_flat,
+            trait_groups=trait_groups,
+        ),
+        trait_label_cn=trait_label_cn,
+        cn_available=cn_available,
+    )
+
+
+BUILTIN_BOND_CE_SPECS: tuple[BondCeSpec, ...] = (
+    # --- 5★ Universal Bond CEs ---
+    _mk_spec(9401970, "カルデア・ランチタイム", "迦勒底午餐时光", 5, 12, 250, 1000, 400, 1600, 100, 20),
+    _mk_spec(9403520, "カルデア・ティータイム", "迦勒底午茶时光", 5, 12, 0, 0, 750, 3000, 50, 10),
+    _mk_spec(9403990, "名探偵フォウムズ", "名侦探芙尔摩斯", 5, 12, 500, 2000, 0, 0, 50, 10),
+    _mk_spec(9404180, "カルデア・ディナータイム", "迦勒底晚餐时光", 5, 12, 0, 0, 750, 3000, 50, 10),
+    _mk_spec(9404360, "グラン・カヴァッロ", "格兰·卡瓦洛", 5, 12, 250, 1000, 400, 1600, 50, 10),
+    _mk_spec(9405170, "雪花なき夜の先へ", "无雪之夜过后", 5, 12, 0, 0, 750, 3000, 50, 10),
+    _mk_spec(9406010, "狼のはなし", "狼的故事", 5, 12, 500, 2000, 0, 0, 25, 5),
+    _mk_spec(9406200, "碧空に立つ", "迎向碧空", 5, 12, 250, 1000, 400, 1600, 25, 5),
+    _mk_spec(9406740, "ドリーム・クローゼット", "梦想衣橱", 5, 12, 0, 0, 750, 3000, 25, 5),
+    # --- 5★ 20% Trait / Class Bond CEs (Mana Prism Shop Series) ---
+    _mk_spec(
+        9407480, "ＮＦＦから愛をこめて", "来自NFF的爱", 5, 12, 500, 2000, 0, 0, 200, 40,
+        trait_groups=((2821,),), trait_label_cn="兽科",
+    ),
+    _mk_spec(
+        9407740, "カルデア・モーニング", "迦勒底之晨", 5, 12, 250, 1000, 400, 1600, 200, 40,
+        trait_groups=((2654,),), trait_label_cn="活在当下",
+    ),
+    _mk_spec(
+        9407850, "レポートチェック", "检查报告", 5, 12, 0, 0, 750, 3000, 200, 40,
+        trait_groups=((300, 303),), trait_label_cn="秩序·善",
+    ),
+    _mk_spec(
+        9408060, "手稿の翼", "手稿之翼", 5, 12, 250, 1000, 400, 1600, 200, 40,
+        trait_groups=((104,),), trait_label_cn="术阶",
+    ),
+    _mk_spec(
+        9408220, "シークレット・ミッション", "秘密任务", 5, 12, 500, 2000, 0, 0, 200, 40,
+        trait_groups=((103,),), trait_label_cn="骑阶",
+    ),
+    _mk_spec(
+        9408390, "至誠の一針", "至诚的一针", 5, 12, 250, 1000, 400, 1600, 200, 40,
+        trait_groups=((2780,),), trait_label_cn="持有灵衣",
+    ),
+    _mk_spec(
+        9408590, "幸せな花嫁へ", "献给幸福的新娘", 5, 12, 250, 1000, 400, 1600, 200, 40,
+        trait_groups=((300, 2),), trait_label_cn="秩序·女性",
+    ),
+    _mk_spec(
+        9408800, "異星の神", "异星之神", 5, 12, 500, 2000, 0, 0, 200, 40,
+        trait_groups=((304,), (203,)), trait_label_cn="星之力/恶",
+    ),
+    _mk_spec(
+        9408990, "カルデアの者", "迦勒底之人", 5, 12, 250, 1000, 400, 1600, 200, 40,
+        trait_groups=((301, 2858), (2801200,)), trait_label_cn="混沌·七骑",
+    ),
+    _mk_spec(
+        9409210, "記憶の大図書館", "记忆的大图书馆", 5, 12, 250, 1000, 400, 1600, 200, 40,
+        trait_groups=((302,),), trait_label_cn="中立", cn_available=False,
+    ),
+    _mk_spec(
+        9409320, "流転の剣聖", "流转的剑圣", 5, 12, 500, 2000, 0, 0, 200, 40,
+        trait_groups=((100,),), trait_label_cn="剑阶", cn_available=False,
+    ),
+    _mk_spec(
+        9409490, "ガン・ディーラー", "枪械交易商", 5, 12, 500, 2000, 0, 0, 200, 40,
+        trait_groups=((105,),), trait_label_cn="杀阶", cn_available=False,
+    ),
+    _mk_spec(
+        9409790, "容赦なく完全に", "毫不留情地彻底", 5, 12, 500, 2000, 0, 0, 200, 40,
+        trait_groups=((106,),), trait_label_cn="狂阶", cn_available=False,
+    ),
+    # --- 4★ Fixed +50 Heroic Spirit Portraits (COST 5) ---
+    _mk_spec(9400970, "英霊肖像:マシュ・キリエライト", "英灵肖像：玛修", 4, 5, 500, 500, 500, 500, 0, 0, mlb_flat=50, non_mlb_flat=50),
+    _mk_spec(9400980, "英霊肖像:アルトリア・ペンドラゴン", "英灵肖像：阿尔托莉雅", 4, 5, 500, 500, 500, 500, 0, 0, mlb_flat=50, non_mlb_flat=50),
+    _mk_spec(9400990, "英霊肖像:ジャンヌ・ダルク", "英灵肖像：贞德", 4, 5, 500, 500, 500, 500, 0, 0, mlb_flat=50, non_mlb_flat=50),
+    _mk_spec(9401000, "英霊肖像:アルテラ", "英灵肖像：阿蒂拉", 4, 5, 500, 500, 500, 500, 0, 0, mlb_flat=50, non_mlb_flat=50),
+    _mk_spec(9401010, "英霊肖像:アルジュナ", "英灵肖像：阿周那", 4, 5, 500, 500, 500, 500, 0, 0, mlb_flat=50, non_mlb_flat=50),
+    _mk_spec(9401020, "英霊肖像:スカサハ", "英灵肖像：斯卡哈", 4, 5, 500, 500, 500, 500, 0, 0, mlb_flat=50, non_mlb_flat=50),
+    _mk_spec(9401030, "英霊肖像:牛若丸", "英灵肖像：牛若丸", 4, 5, 500, 500, 500, 500, 0, 0, mlb_flat=50, non_mlb_flat=50),
+    _mk_spec(9401040, "英霊肖像:ヘンリー・ジキル＆ハイド", "英灵肖像：杰基尔＆海德", 4, 5, 500, 500, 500, 500, 0, 0, mlb_flat=50, non_mlb_flat=50),
+    _mk_spec(9401050, "英霊肖像:メフィストフェレス", "英灵肖像：梅菲斯托", 4, 5, 500, 500, 500, 500, 0, 0, mlb_flat=50, non_mlb_flat=50),
+    _mk_spec(9401060, "英霊肖像:ダレイオス三世", "英灵肖像：大流士三世", 4, 5, 500, 500, 500, 500, 0, 0, mlb_flat=50, non_mlb_flat=50),
+    # --- 4★ +2% Heroic Spirit Extreme Representative (COST 9) ---
+    _mk_spec(9311350, "英霊極点：カーマ", "英灵极点：迦摩", 4, 9, 500, 500, 500, 500, 20, 20),
+)
+
+BUILTIN_BOND_CE_MAP: dict[int, BondCeSpec] = {s.ce_id: s for s in BUILTIN_BOND_CE_SPECS}
+
+
+# ---------------------------------------------------------------------------
+# Atlas Academy Dynamic Bond CE Parser & Local Catalog Cache
+# ---------------------------------------------------------------------------
+
+
+def _format_trait_groups_cn(trait_groups: tuple[tuple[int, ...], ...]) -> str:
+    if not trait_groups:
+        return "全队通用"
+    parts: list[str] = []
+    for grp in trait_groups:
+        labels = [TRAIT_ID_LABELS_CN[tid] for tid in grp if tid in TRAIT_ID_LABELS_CN]
+        if labels:
+            parts.append("·".join(labels))
+    if not parts:
+        return "特定特性"
+    return "/".join(dict.fromkeys(parts))
+
+
+def parse_bond_ce_from_atlas(
+    equip_json: dict[str, Any],
+    *,
+    cn_name: str | None = None,
+) -> BondCeSpec | None:
+    """Parse an Atlas `NiceEquip` JSON object into a permanent `BondCeSpec`, or None if ineligible."""
+    ce_id = equip_json.get("id")
+    if not isinstance(ce_id, int):
+        return None
+    rarity = int(equip_json.get("rarity") or 0)
+    if rarity not in (4, 5):
+        return None
+
+    mlb_effect: BondCeEffect | None = None
+    non_mlb_effect: BondCeEffect | None = None
+
+    for skill in equip_json.get("skills") or []:
+        if not isinstance(skill, dict):
+            continue
+        cond_lb = int(skill.get("condLimitCount") or 0)
+        for fn in skill.get("functions") or []:
+            if not isinstance(fn, dict) or fn.get("funcType") != "servantFriendshipUp":
+                continue
+            svals = fn.get("svals") or []
+            if not svals or not isinstance(svals[0], dict):
+                continue
+            sv0 = svals[0]
+            # Skip event-only temporary bond bonuses
+            if sv0.get("EventId"):
+                continue
+            rate_permille = int(sv0.get("RateCount") or 0)
+            add_flat = int(sv0.get("AddCount") or 0)
+            if rate_permille <= 0 and add_flat <= 0:
+                continue
+
+            ow = fn.get("overWriteTvalsList") or []
+            ft = fn.get("functvals") or []
+            if ow:
+                groups = tuple(
+                    tuple(int(t["id"]) for t in grp if isinstance(t, dict) and "id" in t)
+                    for grp in ow
+                    if isinstance(grp, list) and grp
+                )
+                groups = tuple(g for g in groups if g)
+            elif ft:
+                groups = tuple(
+                    (int(t["id"]),) for t in ft if isinstance(t, dict) and "id" in t
+                )
+            else:
+                groups = ()
+
+            target_self = str(fn.get("funcTargetType") or "ptFull") == "self"
+            # Known Atlas data quirk: Heroic Spirit Portrait Darius (9401060) works for full party
+            if ce_id in PORTRAIT_SERIES_IDS:
+                target_self = False
+
+            eff = BondCeEffect(
+                rate_permille=rate_permille,
+                add_flat=add_flat,
+                trait_groups=groups,
+                target_self_only=target_self,
+            )
+            if cond_lb >= 4:
+                mlb_effect = eff
+            else:
+                non_mlb_effect = eff
+
+    if mlb_effect is None and non_mlb_effect is None:
+        return None
+    if mlb_effect is None:
+        mlb_effect = non_mlb_effect
+    if non_mlb_effect is None:
+        non_mlb_effect = mlb_effect
+    assert mlb_effect is not None and non_mlb_effect is not None
+
+    extra = equip_json.get("extraAssets") or {}
+    equip_face_map = (extra.get("equipFace") or {}).get("equip") or {}
+    face_url = next(
+        (u for u in equip_face_map.values() if isinstance(u, str) and u.startswith("http")),
+        None,
+    )
+    if face_url is None:
+        faces_map = (extra.get("faces") or {}).get("equip") or {}
+        face_url = next(
+            (u for u in faces_map.values() if isinstance(u, str) and u.startswith("http")),
+            None,
+        )
+
+    builtin = BUILTIN_BOND_CE_MAP.get(ce_id)
+    resolved_cn = cn_name or (builtin.name_cn if builtin else None)
+    trait_label = (
+        builtin.trait_label_cn
+        if builtin is not None and builtin.trait_label_cn
+        else _format_trait_groups_cn(mlb_effect.trait_groups)
+    )
+
+    return BondCeSpec(
+        ce_id=ce_id,
+        name=str(equip_json.get("name") or f"CE #{ce_id}"),
+        name_cn=resolved_cn,
+        rarity=rarity,
+        cost=int(equip_json.get("cost") or (12 if rarity == 5 else 5)),
+        atk_base=int(equip_json.get("atkBase") or 0),
+        atk_max=int(equip_json.get("atkMax") or 0),
+        hp_base=int(equip_json.get("hpBase") or 0),
+        hp_max=int(equip_json.get("hpMax") or 0),
+        mlb_effect=mlb_effect,
+        non_mlb_effect=non_mlb_effect,
+        trait_label_cn=trait_label,
+        equip_face_url=face_url,
+    )
+
+
+def catalog_cache_path(cache_dir: Path, server: ServerRegion) -> Path:
+    return cache_dir / f"bond_ce_catalog_{server.lower()}.json"
+
+
+def load_bond_ce_catalog(
+    cache_dir: Path | None,
+    server: ServerRegion = "JP",
+    *,
+    max_age_seconds: float | None = None,
+) -> dict[int, BondCeSpec]:
+    """Load cached Atlas bond CE catalog for `server`, falling back to built-in specs."""
+    if cache_dir is not None:
+        path = catalog_cache_path(cache_dir, server)
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                fetched_at = float(raw.get("fetched_at") or 0.0)
+                if max_age_seconds is None or (time.time() - fetched_at) <= max_age_seconds:
+                    items = raw.get("items") or []
+                    parsed = {
+                        int(item["ce_id"]): BondCeSpec.from_dict(item)
+                        for item in items
+                        if isinstance(item, dict) and "ce_id" in item
+                    }
+                    if parsed:
+                        return parsed
+            except (OSError, ValueError, KeyError):
+                pass
+
+    return {
+        spec.ce_id: spec
+        for spec in BUILTIN_BOND_CE_SPECS
+        if server == "JP" or spec.cn_available
+    }
+
+
+def save_bond_ce_catalog(
+    cache_dir: Path,
+    server: ServerRegion,
+    specs: dict[int, BondCeSpec],
+) -> Path:
+    path = catalog_cache_path(cache_dir, server)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "server": server,
+        "fetched_at": time.time(),
+        "items": [spec.to_dict() for spec in sorted(specs.values(), key=lambda s: s.ce_id)],
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Servant Trait & Profile Extraction from Cached Atlas Metadata
+# ---------------------------------------------------------------------------
+
+
+def extract_servant_trait_ids(
+    servant_meta: dict[str, Any],
+    *,
+    limit_count: int = 4,
+) -> frozenset[int]:
+    """Extract all active Atlas trait IDs for a servant at `limit_count` (including ascension overrides)."""
+    ids: set[int] = set()
+    for t in servant_meta.get("traits") or []:
+        if isinstance(t, dict) and isinstance(t.get("id"), int):
+            ids.add(int(t["id"]))
+
+    # Handle ascension-specific trait overrides/additions (e.g. Melusine / Kama / Beast-trait stages)
+    asc_add = (servant_meta.get("ascensionAdd") or {}).get("individuality") or {}
+    asc_map = asc_add.get("ascension") if isinstance(asc_add, dict) else None
+    if isinstance(asc_map, dict):
+        stage_traits = asc_map.get(str(limit_count))
+        if isinstance(stage_traits, list) and stage_traits:
+            for t in stage_traits:
+                if isinstance(t, dict) and isinstance(t.get("id"), int):
+                    ids.add(int(t["id"]))
+
+    return frozenset(ids)
+
+
+def build_servant_profiles(
+    plan: BattlePlan,
+    atlas_cache: AtlasCacheStore | None,
+    *,
+    full_bond_slots: set[int] | None = None,
+) -> list[BondServantProfile]:
+    """Build `BondServantProfile` list for all members in `plan.team` using cached Atlas metadata."""
+    full_set = full_bond_slots or set()
+    regions: tuple[ServerRegion, ServerRegion] = (
+        ("CN", "JP") if plan.server == "CN" else ("JP", "CN")
+    )
+    profiles: list[BondServantProfile] = []
+    for member in sorted(plan.team, key=lambda m: m.slot):
+        meta: dict[str, Any] = {}
+        if atlas_cache is not None:
+            for reg in regions:
+                ent = atlas_cache.get_entity("servant", member.svt_id, reg)
+                if ent is not None:
+                    meta = ent.load_meta()
+                    break
+        trait_ids = extract_servant_trait_ids(meta, limit_count=member.limit_count)
+        raw_cost = meta.get("cost")
+        cost = int(raw_cost) if isinstance(raw_cost, int) and raw_cost >= 0 else 16
+        profiles.append(
+            BondServantProfile(
+                slot=member.slot,
+                svt_id=member.svt_id,
+                name=member.name_cn or member.name or f"#{member.svt_id}",
+                cost=cost,
+                trait_ids=trait_ids,
+                is_support=member.is_support,
+                is_full_bond=(member.slot in full_set),
+                limit_count=member.limit_count,
+            )
+        )
+    return profiles
+
+
+# ---------------------------------------------------------------------------
+# Trait Matching, Marginal Gain, and Exact 2D 0/1 Knapsack Optimizer
+# ---------------------------------------------------------------------------
+
+
+def effect_matches_servant(effect: BondCeEffect, servant: BondServantProfile) -> bool:
+    """Return True if `servant` receives `effect`'s bond bonus."""
+    if not effect.trait_groups:
+        return True
+    return any(
+        all(tid in servant.trait_ids for tid in group) for group in effect.trait_groups
+    )
+
+
+def compute_ce_marginal_gain(
+    spec: BondCeSpec,
+    is_mlb: bool,
+    servants: list[BondServantProfile],
+    base_bond: int,
+) -> tuple[float, list[int]]:
+    """Compute total marginal bond points added across all eligible non-support non-full servants."""
+    eff = spec.effect_for(is_mlb)
+    if not eff.is_nonzero():
+        return 0.0, []
+
+    eligible = [s for s in servants if not s.is_support and not s.is_full_bond]
+    if not eligible:
+        return 0.0, []
+
+    per_svt_gain = base_bond * (eff.rate_permille / 1000.0) + eff.add_flat
+    matched_slots = [s.slot for s in eligible if effect_matches_servant(eff, s)]
+    if not matched_slots:
+        return 0.0, []
+
+    if eff.target_self_only:
+        return per_svt_gain, matched_slots[:1]
+    return per_svt_gain * len(matched_slots), matched_slots
+
+
+def build_preview_owned_pool(
+    catalog: dict[int, BondCeSpec],
+    *,
+    include_4star: bool = True,
+) -> list[ScannedOwnedCe]:
+    """Build an idealized owned pool from `catalog` for offline preview (1 copy per unique series)."""
+    pool: list[ScannedOwnedCe] = []
+    seen_portrait = False
+    seen_extreme = False
+    for spec in sorted(catalog.values(), key=lambda s: s.ce_id):
+        if spec.rarity == 4 and not include_4star:
+            continue
+        if spec.ce_id in PORTRAIT_SERIES_IDS:
+            if seen_portrait:
+                continue
+            seen_portrait = True
+        elif spec.name.startswith(EXTREME_SERIES_PREFIX):
+            if seen_extreme:
+                continue
+            seen_extreme = True
+        pool.append(ScannedOwnedCe(ce_id=spec.ce_id, is_mlb=True))
+    return pool
+
+
+def optimize_bond_ces(
+    servants: list[BondServantProfile],
+    target_slots: list[int],
+    owned_ces: list[ScannedOwnedCe],
+    catalog: dict[int, BondCeSpec],
+    *,
+    excluded_ce_ids: list[int] | set[int] = (),
+    available_cost_budget: int | None = None,
+    base_bond: int = DEFAULT_BASE_BOND,
+    atk_priority_slots: list[int] | set[int] = (),
+    prefer_frontline_atk: bool = True,
+    include_4star: bool = True,
+) -> BondOptimizationResult:
+    """Solve for the globally optimal set of bond CEs and assign high-ATK CEs to priority slots.
+
+    Guarantees:
+    1. Never picks a CE copy already consumed by `excluded_ce_ids` (remaining unselected pool).
+    2. Strictly obeys `available_cost_budget` when known (e.g. from live TOTAL COST OCR).
+    3. Maximizes total marginal bond gain across non-support, non-full-bond servants,
+       accurately trading off percentage CEs (+20%/+10%/+5%) vs fixed +50 CEs (COST 5)
+       using `base_bond`.
+    4. Breaks equal-bond ties in favor of higher ATK tier (Pure ATK > Balanced > Pure HP),
+       higher `atk_max`, and lower COST.
+    5. Assigns chosen CEs with highest ATK stats to `atk_priority_slots` first, then frontline
+       slots (`0..2`) when `prefer_frontline_atk=True`, then remaining slots.
+    """
+    support_slots = {s.slot for s in servants if s.is_support}
+    clean_slots = sorted({s for s in target_slots if 0 <= s < 6 and s not in support_slots})
+    eligible_slots = [s.slot for s in servants if not s.is_support and not s.is_full_bond]
+    warnings: list[str] = []
+
+    if not clean_slots:
+        return BondOptimizationResult(
+            base_bond=base_bond,
+            available_cost_budget=available_cost_budget,
+            eligible_servant_slots=eligible_slots,
+        )
+
+    if available_cost_budget is not None and available_cost_budget < 0:
+        warnings.append(f"当前剩余可用 COST 不足（{available_cost_budget}），无法额外装备羁绊礼装")
+        return BondOptimizationResult(
+            base_bond=base_bond,
+            available_cost_budget=available_cost_budget,
+            eligible_servant_slots=eligible_slots,
+            unallocated_slots=list(clean_slots),
+            warnings=warnings,
+        )
+
+    # Subtract already-fixed CEs on non-replaced slots from the available owned copies
+    excluded_counts: dict[int, int] = {}
+    for cid in excluded_ce_ids:
+        excluded_counts[cid] = excluded_counts.get(cid, 0) + 1
+
+    # Prefer keeping MLB copies when removing one copy consumed by another fixed slot
+    ordered_owned = sorted(
+        owned_ces,
+        key=lambda o: (o.ce_id, not o.is_mlb, not o.is_equipped),
+    )
+    candidates: list[tuple[BondCeSpec, bool, float, list[int]]] = []
+    # Keep track of portrait series uniqueness (in FGO only 1 Heroic Spirit Portrait can be owned)
+    for item in ordered_owned:
+        spec = catalog.get(item.ce_id)
+        if spec is None:
+            continue
+        if spec.rarity == 4 and not include_4star:
+            continue
+        if excluded_counts.get(item.ce_id, 0) > 0:
+            excluded_counts[item.ce_id] -= 1
+            continue
+        gain, matched = compute_ce_marginal_gain(spec, item.is_mlb, servants, base_bond)
+        if gain <= 0.0 and not eligible_slots:
+            # If no servants are eligible (e.g., all plan servants marked full bond or only empty
+            # slots targeted), fall back to ranking universal CEs by raw base_bond value so we
+            # still pick the best general bond CEs (Lunchtime > Teatime/Holmes > +50) instead of 0.
+            eff = spec.effect_for(item.is_mlb)
+            if not eff.trait_groups and eff.is_nonzero():
+                gain = base_bond * (eff.rate_permille / 1000.0) + eff.add_flat
+                matched = []
+        if gain > 0.0:
+            candidates.append((spec, item.is_mlb, gain, matched))
+
+    if not eligible_slots and candidates:
+        warnings.append("剧本内所有参战从者均已标记满绊或为空，将按全队通用羁绊加成优先推荐")
+
+    if not candidates:
+        warnings.append("未找到可提供正羁绊收益的剩余候选礼装")
+        return BondOptimizationResult(
+            base_bond=base_bond,
+            available_cost_budget=available_cost_budget,
+            eligible_servant_slots=eligible_slots,
+            unallocated_slots=list(clean_slots),
+            warnings=warnings,
+        )
+
+    max_k = min(len(clean_slots), len(candidates))
+    # Budget cap: if None, unbounded (use sum of top-k costs)
+    max_cost = (
+        available_cost_budget
+        if available_cost_budget is not None
+        else sum(sorted((c[0].cost for c in candidates), reverse=True)[:max_k])
+    )
+
+    # Exact 2D 0/1 Knapsack DP:
+    # dp[k][c] = (score_tuple, chosen_candidate_indices)
+    # score_tuple = (gain_milli, atk_tier_sum, atk_max_sum, -cost_sum)
+    ScoreTuple = tuple[int, int, int, int]
+    dp: list[dict[int, tuple[ScoreTuple, tuple[int, ...]]]] = [{} for _ in range(max_k + 1)]
+    dp[0][0] = ((0, 0, 0, 0), ())
+
+    for idx, (spec, _is_mlb, gain, _matched) in enumerate(candidates):
+        ce_cost = max(0, spec.cost)
+        if ce_cost > max_cost:
+            continue
+        gain_milli = round(gain * 1000)
+        atk_tier = spec.atk_tier
+        atk_max = spec.atk_max
+
+        for k in range(max_k - 1, -1, -1):
+            cur_states = list(dp[k].items())
+            nxt_layer = dp[k + 1]
+            for used_cost, (sc, chosen) in cur_states:
+                new_cost = used_cost + ce_cost
+                if new_cost > max_cost:
+                    continue
+                new_sc: ScoreTuple = (
+                    sc[0] + gain_milli,
+                    sc[1] + atk_tier,
+                    sc[2] + atk_max,
+                    sc[3] - ce_cost,
+                )
+                prev = nxt_layer.get(new_cost)
+                if prev is None or new_sc > prev[0]:
+                    nxt_layer[new_cost] = (new_sc, (*chosen, idx))
+
+    best_score: ScoreTuple = (-1, -1, -1, -999999)
+    best_indices: tuple[int, ...] = ()
+    for k in range(1, max_k + 1):
+        for sc, chosen in dp[k].values():
+            if sc > best_score:
+                best_score = sc
+                best_indices = chosen
+
+    if not best_indices:
+        warnings.append(
+            f"在剩余 COST 上限（{available_cost_budget}）内无法装备任何候选羁绊礼装"
+        )
+        return BondOptimizationResult(
+            base_bond=base_bond,
+            available_cost_budget=available_cost_budget,
+            eligible_servant_slots=eligible_slots,
+            unallocated_slots=list(clean_slots),
+            warnings=warnings,
+        )
+
+    chosen_items = [candidates[i] for i in best_indices]
+    # Step B: Assign highest-ATK CEs to user-marked ATK priority slots, then frontline (0..2)
+    chosen_items.sort(
+        key=lambda item: (item[0].atk_tier, item[0].atk_max, item[0].atk_base, item[2]),
+        reverse=True,
+    )
+
+    atk_prio_set = {s for s in atk_priority_slots if 0 <= s < 6}
+
+    def _slot_atk_rank(slot: int) -> tuple[int, int, int]:
+        is_explicit_prio = 0 if slot in atk_prio_set else 1
+        is_frontline = 0 if (prefer_frontline_atk and slot < 3) else 1
+        return (is_explicit_prio, is_frontline, slot)
+
+    ordered_slots = sorted(clean_slots, key=_slot_atk_rank)
+
+    assignments: list[BondSlotAssignment] = []
+    for slot, (spec, is_mlb, gain, matched) in zip(ordered_slots, chosen_items, strict=False):
+        assignments.append(
+            BondSlotAssignment(
+                slot=slot,
+                ce=spec,
+                is_mlb=is_mlb,
+                marginal_gain=gain,
+                matched_slots=matched,
+                atk_priority_slot=(slot in atk_prio_set),
+            )
+        )
+
+    # Sort returned assignments by slot index for clean UI display & deterministic execution order
+    assignments.sort(key=lambda a: a.slot)
+    allocated_slot_set = {a.slot for a in assignments}
+    unallocated = [s for s in clean_slots if s not in allocated_slot_set]
+    if unallocated and available_cost_budget is not None:
+        warnings.append(
+            f"受剩余 COST 上限（{available_cost_budget}）限制，以下槽位暂未分配羁绊礼装："
+            + "、".join(f"{s + 1} 号位" for s in unallocated)
+        )
+
+    return BondOptimizationResult(
+        assignments=assignments,
+        total_bond_gain=sum(a.marginal_gain for a in assignments),
+        total_ce_cost=sum(a.ce.cost for a in assignments),
+        available_cost_budget=available_cost_budget,
+        base_bond=base_bond,
+        eligible_servant_slots=eligible_slots,
+        unallocated_slots=unallocated,
+        warnings=warnings,
+    )
+
+
+def estimate_plan_fixed_cost(
+    plan: BattlePlan,
+    atlas_cache: AtlasCacheStore | None,
+    *,
+    replaced_slots: set[int],
+    support_slot: int | None,
+) -> int:
+    """Estimate COST consumed by plan's own servants + non-replaced fixed CEs (for preview only)."""
+    profiles = build_servant_profiles(plan, atlas_cache)
+    total = 0
+    regions: tuple[ServerRegion, ServerRegion] = (
+        ("CN", "JP") if plan.server == "CN" else ("JP", "CN")
+    )
+    member_by_slot: dict[int, TeamMember] = {m.slot: m for m in plan.team}
+    for prof in profiles:
+        if prof.slot == support_slot or prof.is_support:
+            continue
+        total += prof.cost
+        if prof.slot in replaced_slots:
+            continue
+        member = member_by_slot.get(prof.slot)
+        if member is None or member.ce_id is None:
+            continue
+        ce_cost = 12
+        if atlas_cache is not None:
+            for reg in regions:
+                ent = atlas_cache.get_entity("equip", member.ce_id, reg)
+                if ent is not None:
+                    raw_c = ent.load_meta().get("cost")
+                    if isinstance(raw_c, int) and raw_c >= 0:
+                        ce_cost = raw_c
+                    break
+        total += ce_cost
+    return total
+
+
+def build_default_bond_slots(plan: BattlePlan) -> list[int]:
+    """Suggest default non-support slots with unreviewed/empty CEs for bond CE replacement."""
+    slots: list[int] = []
+    for m in sorted(plan.team, key=lambda x: x.slot):
+        if m.is_support or not (0 <= m.slot < 6):
+            continue
+        if m.ce_id is None or not m.check_ce:
+            slots.append(m.slot)
+    return slots
+
+
+def summary_dict(result: BondOptimizationResult) -> dict[str, Any]:
+    return asdict(result)

@@ -18,6 +18,14 @@ from backend.core.atlas.cache import AtlasCacheStore
 from backend.core.device.driver import DeviceDriver
 from backend.core.device.mapper import CoordinateMapper, Rect
 from backend.core.engine.assist import EXTRA_CLASSES
+from backend.core.engine.bond_ce import (
+    DEFAULT_BASE_BOND,
+    BondCeSpec,
+    ScannedOwnedCe,
+    build_servant_profiles,
+    load_bond_ce_catalog,
+    optimize_bond_ces,
+)
 from backend.core.laplace.models import BattlePlan, TeamMember
 from backend.core.vision.matcher import (
     DetectionBox,
@@ -86,6 +94,14 @@ class TeamSyncConfig:
     max_box_scrolls: int = 18
     action_delay_sec: float = 0.35
     screen_wait_timeout_sec: float = 5.0
+    # Automatic optimal bond CE replacement settings
+    auto_bond_ce: bool = False
+    bond_ce_slots: list[int] = field(default_factory=list)
+    bond_full_slots: list[int] = field(default_factory=list)
+    bond_atk_priority_slots: list[int] = field(default_factory=list)
+    bond_prefer_frontline_atk: bool = True
+    bond_include_4star: bool = True
+    bond_base_points: int | None = None
 
 
 @dataclass(slots=True)
@@ -104,6 +120,7 @@ class TeamSyncStatus:
     alert_title: str | None = None
     alert_detail: str | None = None
     alert_reason: str | None = None
+    bond_optimization: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -327,11 +344,18 @@ def build_team_sync_plan(
         if sim_svt.get(slot) != member.svt_id:
             servants_to_pick.append((slot, member))
 
-    # 4) Sync Craft Essences (if enabled)
+    # 4) Sync Craft Essences (if enabled); skip slots slated for automatic bond CE optimization
+    bond_target_set: set[int] = (
+        {s for s in cfg.bond_ce_slots if 0 <= s < 6 and s != locked_sup}
+        if cfg.auto_bond_ce
+        else set()
+    )
     ces_to_pick: list[tuple[int, TeamMember]] = []
     if cfg.sync_ce:
         picked_svt_slots = {s for s, _ in servants_to_pick}
         for slot in sorted(own_by_slot.keys()):
+            if slot in bond_target_set:
+                continue
             member = own_by_slot[slot]
             if member.ce_id is None:
                 continue
@@ -1023,6 +1047,204 @@ class TeamVision:
         )
         return float(red.mean()) >= 0.015
 
+    def read_total_cost(
+        self, frame: np.ndarray, *, on_box_screen: bool = False
+    ) -> tuple[int, int] | None:
+        """OCR `(current_cost, max_cost)` from Team Confirmation screen or CE Box screen."""
+        roi_name = "box_total_cost" if on_box_screen else "team_total_cost"
+        rois_cfg = self.mapper.layout.get("rois", {})
+        if roi_name in rois_cfg:
+            roi_rect = self.mapper.get_roi(roi_name)
+        else:
+            vrect = (290, 145, 680, 235) if on_box_screen else (1300, 990, 1625, 1078)
+            anchor = "left" if on_box_screen else "start"
+            roi_rect = self.mapper.map_rect(vrect, anchor)
+        patch = crop_roi(frame, roi_rect)
+        if patch.size == 0:
+            return None
+        return LocalOcrEngine.read_cost_fraction(patch, server=self.server)
+
+    @staticmethod
+    def _is_bond_up_filter_label(text: str) -> bool:
+        """Return True for FGO CE filter '絆アップ / 牵绊提升' (excluding servant '絆礼装')."""
+        cleaned = (text or "").strip().replace(" ", "").replace("\u3000", "").lower()
+        if not cleaned:
+            return False
+        # Explicitly reject '絆礼装 / 羁绊礼装 / 牵绊礼装' (Lv10 servant-exclusive CEs)
+        if any(bad in cleaned for bad in ("礼装", "禮裝", "礼裝", "装備")):
+            return False
+        has_bond = any(k in cleaned for k in ("絆", "羁绊", "牵绊", "羈絆", "牽絆"))
+        if not has_bond:
+            return False
+        # Accept '絆アップ', '絆up', '絆ポイント', '絆獲得', '牵绊提升', '羁绊加成', or standalone '絆'/'牵绊'/'羁绊'
+        if cleaned in ("絆", "羁绊", "牵绊", "羈絆", "牽絆"):
+            return True
+        return any(
+            k in cleaned
+            for k in ("アップ", "up", "ポイント", "獲得", "提升", "加成", "获得", "点数", "增加", "量")
+        )
+
+    def find_ce_filter_bond_button(
+        self, frame: np.ndarray
+    ) -> tuple[tuple[int, int], str] | None:
+        """Locate the '絆アップ / 牵绊提升' toggle button inside the open CE Filter modal."""
+        modal_rect = self.mapper.get_roi("box_filter_modal")
+        modal_roi = crop_roi(frame, modal_rect)
+        if modal_roi.size == 0:
+            return None
+
+        # 1) Optional UI template if provided
+        tpl = self._ui_tpl("ce_filter_bond.png")
+        if tpl is not None:
+            hit = match_template(
+                modal_roi, tpl, threshold=0.76, scale=self.mapper.metrics.scale
+            )
+            if hit is not None:
+                abs_rect = _offset_rect(modal_rect, hit[1])
+                return (
+                    ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2),
+                    "template:ce_filter_bond",
+                )
+
+        # 2) Bilingual offline RapidOCR text box detection inside the filter modal body
+        # Exclude the top title bar and bottom Reset/Cancel/Confirm button bar
+        mh = modal_roi.shape[0]
+        body_y1 = int(mh * 0.14)
+        body_y2 = int(mh * 0.84)
+        body_roi = modal_roi[body_y1:body_y2, :]
+        if body_roi.size > 0:
+            for text, rect, _score in LocalOcrEngine.read_boxes(body_roi, server=self.server):
+                if self._is_bond_up_filter_label(text):
+                    cx = modal_rect[0] + (rect[0] + rect[2]) // 2
+                    cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
+                    return (cx, cy), text
+
+        # 3) Optional explicit YAML fallback point if configured
+        if "ce_filter_bond_btn" in self.mapper.layout.get("points", {}):
+            return self.mapper.get_point("ce_filter_bond_btn"), "yaml:ce_filter_bond_btn"
+        return None
+
+    def detect_team_slot_ce_id(
+        self, frame: np.ndarray, slot: int, candidate_ce_ids: list[int]
+    ) -> int | None:
+        """Identify which CE from `candidate_ce_ids` is currently equipped on Team `slot`."""
+        best_cid: int | None = None
+        best_score = 0.0
+        for cid in dict.fromkeys(candidate_ce_ids):
+            if not self.battle_vision.has_team_ce_templates(cid):
+                continue
+            ok, sc = self.battle_vision.verify_team_ce(frame, slot, cid)
+            if ok and sc > best_score:
+                best_score = sc
+                best_cid = cid
+        return best_cid
+
+    def scan_bond_ces_on_page(
+        self,
+        frame: np.ndarray,
+        candidate_ce_ids: list[int],
+        *,
+        threshold: float = 0.72,
+    ) -> tuple[list[ScannedOwnedCe], list[DetectionBox]]:
+        """Scan one filtered CE Box grid page and return all visible bond CE copies."""
+        rois_cfg = self.mapper.layout.get("rois", {})
+        grid_roi_name = "ce_box_grid" if "ce_box_grid" in rois_cfg else "box_grid"
+        grid_rect = self.mapper.get_roi(grid_roi_name)
+        grid_roi = crop_roi(frame, grid_rect)
+        base_scale = self.mapper.metrics.scale
+        if grid_roi.size == 0 or base_scale <= 0:
+            return [], []
+
+        found: list[ScannedOwnedCe] = []
+        boxes: list[DetectionBox] = []
+        scale_candidates = (1.85, 2.05, 1.65, 1.35, 1.0)
+
+        for ce_id in candidate_ce_ids:
+            ce_paths = self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face")
+            if not ce_paths:
+                continue
+
+            # Collect non-overlapping hits across scales for this CE ID on this page
+            ce_hits: list[tuple[float, Rect, bool, bool]] = []
+            for path in ce_paths.values():
+                tpl = load_image(path)
+                if tpl is None:
+                    continue
+                th, tw = tpl.shape[:2]
+                crops: list[tuple[np.ndarray, bool]] = [
+                    (tpl[int(th * 0.14) : int(th * 0.80), int(tw * 0.12) : int(tw * 0.78)], False),
+                ]
+                if tw >= int(th * 1.4):
+                    crops.insert(
+                        0,
+                        (
+                            tpl[int(th * 0.10) : int(th * 0.52), int(tw * 0.10) : int(tw * 0.88)],
+                            True,
+                        ),
+                    )
+                for crop, is_top_band in crops:
+                    scales = (1.85, 2.05, 1.65, 1.35) if is_top_band else scale_candidates
+                    for sc in scales:
+                        hits = match_template_all(
+                            grid_roi,
+                            crop,
+                            threshold=threshold,
+                            scale=base_scale * sc,
+                            max_hits=6,
+                        )
+                        for score, local_rect in hits:
+                            abs_rect = _offset_rect(grid_rect, local_rect)
+                            # Deduplicate overlapping boxes from multiple scales/crops
+                            cx = (abs_rect[0] + abs_rect[2]) // 2
+                            cy = (abs_rect[1] + abs_rect[3]) // 2
+                            dup_idx: int | None = None
+                            for hi, (h_sc, h_rect, _, _) in enumerate(ce_hits):
+                                hcx = (h_rect[0] + h_rect[2]) // 2
+                                hcy = (h_rect[1] + h_rect[3]) // 2
+                                if abs(cx - hcx) < max(36, (abs_rect[2] - abs_rect[0]) // 2) and abs(
+                                    cy - hcy
+                                ) < max(36, (abs_rect[3] - abs_rect[1]) // 2):
+                                    dup_idx = hi
+                                    if score > h_sc:
+                                        is_mlb = self._check_ce_mlb_star(
+                                            frame, abs_rect, matched_top_band=is_top_band
+                                        )
+                                        is_eq = self._is_dimmed_in_party(crop_roi(frame, abs_rect))
+                                        ce_hits[hi] = (score, abs_rect, is_mlb, is_eq)
+                                    break
+                            if dup_idx is None:
+                                is_mlb = self._check_ce_mlb_star(
+                                    frame, abs_rect, matched_top_band=is_top_band
+                                )
+                                is_eq = self._is_dimmed_in_party(crop_roi(frame, abs_rect))
+                                ce_hits.append((score, abs_rect, is_mlb, is_eq))
+                    if ce_hits and max(h[0] for h in ce_hits) >= 0.84:
+                        break
+                if ce_hits and max(h[0] for h in ce_hits) >= 0.84:
+                    break
+
+            for score, abs_rect, is_mlb, is_eq in ce_hits:
+                found.append(
+                    ScannedOwnedCe(
+                        ce_id=ce_id,
+                        is_mlb=is_mlb,
+                        is_equipped=is_eq,
+                        score=score,
+                    )
+                )
+                tag = " MLB" if is_mlb else ""
+                boxes.append(
+                    DetectionBox(
+                        label=f"Bond CE #{ce_id}{tag}",
+                        rect=abs_rect,
+                        score=score,
+                        category="ui",
+                        color_bgr=COLOR_BOX_MATCH,
+                    )
+                )
+
+        return found, boxes
+
     def is_team_edit_pending_decide(self, frame: np.ndarray) -> bool:
         """Return True if Team screen bottom-right shows '決定' (unsaved edits) vs 'クエスト開始'."""
         return (
@@ -1253,7 +1475,20 @@ class TeamFormationBuilder:
                 return
 
             sync_plan = plan_or_err
-            if sync_plan.total_operations == 0:
+            effective_bond_slots = (
+                sorted(
+                    {
+                        s
+                        for s in cfg.bond_ce_slots
+                        if 0 <= s < 6 and s != game_support_slot
+                    }
+                )
+                if cfg.auto_bond_ce
+                else []
+            )
+            has_bond_work = bool(effective_bond_slots)
+
+            if sync_plan.total_operations == 0 and not has_bond_work:
                 self._update_status(
                     state="finished",
                     step_index=1,
@@ -1264,7 +1499,9 @@ class TeamFormationBuilder:
                 self._emit("team_sync_status", self._status.last_message)
                 return
 
-            total_steps = sync_plan.total_operations + 1  # +1 for final verification
+            # +1 for bond scan + len(effective_bond_slots) for bond equips + 1 for final verify
+            bond_step_budget = (1 + len(effective_bond_slots)) if has_bond_work else 0
+            total_steps = sync_plan.total_operations + bond_step_budget + 1
             step_idx = 0
             self._update_status(total_steps=total_steps)
             self._emit(
@@ -1272,7 +1509,8 @@ class TeamFormationBuilder:
                 f"编队差异分析完成：换位 {len(sync_plan.party_swaps)} 次 / "
                 f"卸下 {len(sync_plan.slots_to_remove)} 槽 / "
                 f"选从者 {len(sync_plan.servants_to_pick)} 名 / "
-                f"选礼装 {len(sync_plan.ces_to_pick)} 张"
+                f"选固定礼装 {len(sync_plan.ces_to_pick)} 张"
+                f"{f' / 自动羁绊礼装 {len(effective_bond_slots)} 槽' if has_bond_work else ''}"
                 f"{' / 切御主礼装' if sync_plan.need_mc_sync else ''}",
             )
 
@@ -1305,7 +1543,7 @@ class TeamFormationBuilder:
                 with self._lock:
                     self._status.slots_updated.append(slot)
 
-            # 6) Sync Craft Essences from local CE Box (if enabled)
+            # 6) Sync fixed Craft Essences from local CE Box (if enabled)
             for slot, member in sync_plan.ces_to_pick:
                 if self._stop_event.is_set():
                     break
@@ -1316,6 +1554,21 @@ class TeamFormationBuilder:
                     return
                 with self._lock:
                     self._status.ces_updated.append(slot)
+
+            # 6.2) Scan live CE Box (5★/4★ + 絆アップ) & equip globally optimal bond CEs
+            assigned_bond_ces: dict[int, tuple[int, str]] = {}
+            if has_bond_work and not self._stop_event.is_set():
+                ok_bond, assigned_bond_ces, step_idx = self._sync_optimal_bond_ces(
+                    plan,
+                    cfg,
+                    game_support_slot=game_support_slot,
+                    target_slots=effective_bond_slots,
+                    own_by_slot=own_by_slot,
+                    step_idx=step_idx,
+                    total_steps=total_steps,
+                )
+                if not ok_bond:
+                    return
 
             # 6.5) Commit pending party edits ('決定' -> 'クエスト開始') before Mystic Code / final verify
             if not self._stop_event.is_set() and not self._commit_team_edits_if_needed(cfg):
@@ -1346,7 +1599,12 @@ class TeamFormationBuilder:
             # 8) Final read-only verification on Team Confirmation screen
             step_idx += 1
             self._advance_step(step_idx, total_steps, "终态编队复核")
-            if not self._final_verify(plan, cfg, own_by_slot):
+            if not self._final_verify(
+                plan,
+                cfg,
+                own_by_slot,
+                assigned_bond_ces=assigned_bond_ces,
+            ):
                 return
 
             self._update_status(
@@ -1664,16 +1922,41 @@ class TeamFormationBuilder:
     ) -> bool:
         assert member.ce_id is not None
         ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
-        if not self.atlas_cache.list_entity_assets("equip", member.ce_id, "equip_face"):
-            self._trigger_alert(
-                reason="auto_team_missing_template",
-                title="缺少目标礼装素材缓存，已停机",
-                detail=(
-                    f"本地缓存中缺少礼装「{ce_name}」（ID {member.ce_id}）的图像素材。\n"
-                    "请重新导入 Chaldea 链接或在「资料缓存」刷新后重试。"
-                ),
-            )
-            return False
+        need_mlb = bool(cfg.require_mlb_ce and member.ce_limit_break)
+        res = self._pick_ce_by_id_for_slot(
+            slot,
+            member.ce_id,
+            ce_name,
+            require_mlb=need_mlb,
+            cfg=cfg,
+            skip_filter=False,
+            alert_on_missing=True,
+        )
+        return res == "ok"
+
+    def _pick_ce_by_id_for_slot(
+        self,
+        slot: int,
+        ce_id: int,
+        ce_name: str,
+        *,
+        require_mlb: bool,
+        cfg: TeamSyncConfig,
+        skip_filter: bool = False,
+        alert_on_missing: bool = True,
+        max_scrolls_override: int | None = None,
+    ) -> Literal["ok", "not_found", "cost_exceeded", "error"]:
+        if not self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face"):
+            if alert_on_missing:
+                self._trigger_alert(
+                    reason="auto_team_missing_template",
+                    title="缺少目标礼装素材缓存，已停机",
+                    detail=(
+                        f"本地缓存中缺少礼装「{ce_name}」（ID {ce_id}）的图像素材。\n"
+                        "请重新导入 Chaldea 链接或在「资料缓存」刷新后重试。"
+                    ),
+                )
+            return "not_found"
 
         cx, cy = self.device.mapper.get_point("team_ce_slots", slot)
         self.device.tap(cx, cy)
@@ -1685,21 +1968,24 @@ class TeamFormationBuilder:
                     title="未能进入礼装选择界面，已停机",
                     detail=f"点击 {slot + 1} 号位礼装槽后未检测到画面切换到礼装列表，请检查后重试。",
                 )
-            return False
+            return "error"
 
-        _, rarity = self.team_vision.resolve_entity_filter_meta("equip", member.ce_id)
-        self._apply_box_filter(class_key=None, rarity=rarity, cfg=cfg)
+        if not skip_filter:
+            _, rarity = self.team_vision.resolve_entity_filter_meta("equip", ce_id)
+            self._apply_box_filter(class_key=None, rarity=rarity, cfg=cfg)
 
-        need_mlb = bool(cfg.require_mlb_ce and member.ce_limit_break)
+        scroll_limit = (
+            max_scrolls_override if max_scrolls_override is not None else cfg.max_box_scrolls
+        )
         prev_sig: np.ndarray | None = None
         best_seen_score = 0.0
         saw_non_mlb = False
-        for scroll_idx in range(cfg.max_box_scrolls + 1):
+        for scroll_idx in range(scroll_limit + 1):
             if self._stop_event.is_set():
-                return False
+                return "error"
             cur_frame = self.device.capture()
             outcome = self.team_vision.find_ce_in_box(
-                cur_frame, member.ce_id, require_mlb=need_mlb
+                cur_frame, ce_id, require_mlb=require_mlb
             )
             best_seen_score = max(best_seen_score, outcome.best_raw_score)
             saw_non_mlb = saw_non_mlb or outcome.found_non_mlb
@@ -1725,15 +2011,20 @@ class TeamFormationBuilder:
                     after_tap = self.device.capture()
 
                 if self.team_vision.is_total_cost_exceeded(after_tap, on_box_screen=True):
-                    self._trigger_alert(
-                        reason="auto_team_cost_exceeded",
-                        title="队伍总 COST 超出上限，已自动停机",
-                        detail=(
-                            f"为 {slot + 1} 号位装备礼装「{ce_name}」后队伍总 COST 超出上限。\n"
-                            "由于剧本空余槽位默认保留原有蹭羁绊从者，请先手动调整后排从者/礼装降低 COST 后再试。"
-                        ),
-                    )
-                    return False
+                    if alert_on_missing:
+                        self._trigger_alert(
+                            reason="auto_team_cost_exceeded",
+                            title="队伍总 COST 超出上限，已自动停机",
+                            detail=(
+                                f"为 {slot + 1} 号位装备礼装「{ce_name}」后队伍总 COST 超出上限。\n"
+                                "由于剧本空余槽位默认保留原有蹭羁绊从者，请先手动调整后排从者/礼装降低 COST 后再试。"
+                            ),
+                        )
+                    else:
+                        bx, by = self.device.mapper.get_point("box_back_btn")
+                        self.device.tap(bx, by)
+                        self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                    return "cost_exceeded"
 
                 if not self.battle_vision.is_stage(after_tap, "team"):
                     dx, dy = self.team_vision.detect_button_point(
@@ -1759,55 +2050,456 @@ class TeamFormationBuilder:
                     if returned is None:
                         cur = self.device.capture()
                         if self.team_vision.is_total_cost_exceeded(cur, on_box_screen=True):
-                            self._trigger_alert(
-                                reason="auto_team_cost_exceeded",
-                                title="队伍总 COST 超出上限，已自动停机",
-                                detail=(
-                                    f"为 {slot + 1} 号位装备礼装「{ce_name}」后总 COST 超出上限，无法确定保存。\n"
-                                    "请先手动调整后排空位上的蹭羁绊从者/礼装降低 COST 后再试。"
-                                ),
-                            )
-                            return False
+                            if alert_on_missing:
+                                self._trigger_alert(
+                                    reason="auto_team_cost_exceeded",
+                                    title="队伍总 COST 超出上限，已自动停机",
+                                    detail=(
+                                        f"为 {slot + 1} 号位装备礼装「{ce_name}」后总 COST 超出上限，无法确定保存。\n"
+                                        "请先手动调整后排空位上的蹭羁绊从者/礼装降低 COST 后再试。"
+                                    ),
+                                )
+                            else:
+                                bx, by = self.device.mapper.get_point("box_back_btn")
+                                self.device.tap(bx, by)
+                                self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                            return "cost_exceeded"
                         self._trigger_alert(
                             reason="auto_team_box_return_failed",
                             title=f"装备礼装「{ce_name}」后未能返回编队页，已停机",
                             detail="请检查礼装界面是否存在未关闭弹窗或总 COST 超限。",
                         )
-                        return False
+                        return "error"
                     if self.team_vision.is_total_cost_exceeded(returned, on_box_screen=False):
-                        self._trigger_alert(
-                            reason="auto_team_cost_exceeded",
-                            title="队伍总 COST 超出上限，已自动停机",
-                            detail=(
-                                f"为 {slot + 1} 号位装备礼装「{ce_name}」后总 COST 超出上限。\n"
-                                "请先手动调整后排空位上的蹭羁绊从者/礼装降低 COST 后再试。"
-                            ),
-                        )
-                        return False
-                return True
+                        if alert_on_missing:
+                            self._trigger_alert(
+                                reason="auto_team_cost_exceeded",
+                                title="队伍总 COST 超出上限，已自动停机",
+                                detail=(
+                                    f"为 {slot + 1} 号位装备礼装「{ce_name}」后总 COST 超出上限。\n"
+                                    "请先手动调整后排空位上的蹭羁绊从者/礼装降低 COST 后再试。"
+                                ),
+                            )
+                        return "cost_exceeded"
+                return "ok"
 
             cur_sig = self.team_vision.grid_signature(cur_frame, roi_name="ce_box_grid")
             if scroll_idx > 0 and self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
                 break
             prev_sig = cur_sig
-            if scroll_idx < cfg.max_box_scrolls:
+            if scroll_idx < scroll_limit:
                 self._scroll_box_down(cfg, is_ce=True)
+
+        if not alert_on_missing:
+            bx, by = self.device.mapper.get_point("box_back_btn")
+            self.device.tap(bx, by)
+            self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+            return "not_found"
 
         mlb_hint = (
             "（检测到未满破版本，但当前策略要求满破）"
-            if (need_mlb and saw_non_mlb)
+            if (require_mlb and saw_non_mlb)
             else ""
         )
         self._trigger_alert(
             reason="auto_team_ce_not_found",
             title=f"未在本地 Box 中识别到礼装「{ce_name}」，已自动停机",
             detail=(
-                f"剧本要求 {slot + 1} 号位佩戴礼装「{ce_name}」（ID {member.ce_id}）{mlb_hint}，\n"
+                f"剧本要求 {slot + 1} 号位佩戴礼装「{ce_name}」（ID {ce_id}）{mlb_hint}，\n"
                 f"已扫描本地礼装 Box 到底仍未找到匹配项（最高相似度 {best_seen_score:.2f}）。\n"
                 "请确认该礼装不在保管室、未超过队伍 COST 上限，或在自动配队设置中关闭礼装同步后重试。"
             ),
         )
-        return False
+        return "not_found"
+
+    def _apply_bond_ce_box_filter(self, cfg: TeamSyncConfig) -> bool:
+        """Open CE Box filter modal, reset, select 5★ (+4★) + '絆アップ / 牵绊提升', and confirm."""
+        frame = self.device.capture()
+        fx, fy = self.team_vision.detect_button_point(
+            frame,
+            "box_filter_btn",
+            "box_filter_btn",
+            tpl_names=("box_filter.png",),
+            ocr_keywords=("フィルター", "筛选"),
+        )
+        self.device.tap(fx, fy)
+        self._sleep(max(0.55, cfg.action_delay_sec))
+
+        modal_frame = self.device.capture()
+        rx, ry = self.team_vision.detect_button_point(
+            modal_frame,
+            "box_filter_reset_btn",
+            "box_filter_reset_btn",
+            tpl_names=("box_filter_reset.png",),
+            ocr_keywords=("初期", "重置", "全部解除"),
+        )
+        self.device.tap(rx, ry)
+        self._sleep(cfg.action_delay_sec)
+
+        rarities = ("5", "4") if cfg.bond_include_4star else ("5",)
+        for rar in rarities:
+            rar_pt = self.device.mapper.get_group_point("box_filter_rarities", rar)
+            if rar_pt is not None:
+                self.device.tap(*rar_pt)
+                self._sleep(cfg.action_delay_sec * 0.7)
+
+        # Locate & tap the '絆アップ / 牵绊提升' effect toggle inside the scrollable filter modal
+        bond_clicked = False
+        prev_modal_sig: np.ndarray | None = None
+        for modal_scroll in range(5):
+            if self._stop_event.is_set():
+                return False
+            cur_modal = self.device.capture()
+            hit = self.team_vision.find_ce_filter_bond_button(cur_modal)
+            if hit is not None:
+                (bx, by), label = hit
+                self._emit("log", f"礼装筛选器命中「{label}」，已勾选羁绊加成词条")
+                self.device.tap(bx, by)
+                self._sleep(cfg.action_delay_sec)
+                bond_clicked = True
+                break
+            cur_sig = self.team_vision.grid_signature(cur_modal, roi_name="box_filter_modal")
+            if modal_scroll > 0 and self.team_vision.is_grid_unchanged(prev_modal_sig, cur_sig):
+                break
+            prev_modal_sig = cur_sig
+            if modal_scroll < 4:
+                sx, sy1 = self.device.mapper.map_point((960, 760), "center")
+                _, sy2 = self.device.mapper.map_point((960, 420), "center")
+                self.device.swipe(sx, sy1, sx, sy2, duration_ms=420)
+                self._sleep(max(0.45, cfg.action_delay_sec))
+
+        if not bond_clicked:
+            self._emit(
+                "log",
+                "未在筛选弹窗中定位到「絆アップ / 牵绊提升」词条，将按已选星级继续扫描羁绊礼装",
+            )
+
+        confirm_frame = self.device.capture()
+        cx, cy = self.team_vision.detect_button_point(
+            confirm_frame,
+            "box_filter_confirm_btn",
+            "box_filter_confirm_btn",
+            tpl_names=("box_filter_confirm.png", "decide.png"),
+            ocr_keywords=("決定", "确定"),
+        )
+        self.device.tap(cx, cy)
+        self._sleep(max(0.65, cfg.action_delay_sec))
+        return bond_clicked
+
+    def _scan_owned_bond_ces_in_box(
+        self,
+        catalog: dict[int, BondCeSpec],
+        cfg: TeamSyncConfig,
+        *,
+        bond_filter_applied: bool,
+    ) -> list[ScannedOwnedCe]:
+        """Scan the filtered CE Box and return deduplicated owned bond CEs with MLB status."""
+        candidate_ids = [
+            spec.ce_id
+            for spec in sorted(catalog.values(), key=lambda s: s.ce_id)
+            if cfg.bond_include_4star or spec.rarity >= 5
+        ]
+        # Merge per-(ce_id, is_mlb) via max copies seen on any single page to prevent
+        # scroll-overlap double counting while still supporting multiple real copies on one page.
+        max_copies: dict[tuple[int, bool], ScannedOwnedCe] = {}
+        max_counts: dict[tuple[int, bool], int] = {}
+
+        max_pages = 6 if bond_filter_applied else min(cfg.max_box_scrolls, 10)
+        prev_sig: np.ndarray | None = None
+        for page_idx in range(max_pages + 1):
+            if self._stop_event.is_set():
+                break
+            frame = self.device.capture()
+            page_hits, boxes = self.team_vision.scan_bond_ces_on_page(frame, candidate_ids)
+            if boxes:
+                self._set_preview_boxes(boxes)
+
+            page_counts: dict[tuple[int, bool], int] = {}
+            for hit in page_hits:
+                hit.page_index = page_idx
+                key = (hit.ce_id, hit.is_mlb)
+                page_counts[key] = page_counts.get(key, 0) + 1
+                prev_best = max_copies.get(key)
+                if prev_best is None or hit.score > prev_best.score:
+                    max_copies[key] = hit
+
+            for key, cnt in page_counts.items():
+                max_counts[key] = max(max_counts.get(key, 0), cnt)
+
+            cur_sig = self.team_vision.grid_signature(frame, roi_name="ce_box_grid")
+            if page_idx > 0 and self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
+                break
+            prev_sig = cur_sig
+            if page_idx < max_pages:
+                self._scroll_box_down(cfg, is_ce=True)
+
+        owned: list[ScannedOwnedCe] = []
+        for key, rep in sorted(max_copies.items(), key=lambda kv: (kv[0][0], not kv[0][1])):
+            cnt = max_counts.get(key, 1)
+            for _ in range(cnt):
+                owned.append(
+                    ScannedOwnedCe(
+                        ce_id=rep.ce_id,
+                        is_mlb=rep.is_mlb,
+                        is_equipped=rep.is_equipped,
+                        score=rep.score,
+                        page_index=rep.page_index,
+                    )
+                )
+        return owned
+
+    def _sync_optimal_bond_ces(
+        self,
+        plan: BattlePlan,
+        cfg: TeamSyncConfig,
+        *,
+        game_support_slot: int | None,
+        target_slots: list[int],
+        own_by_slot: dict[int, TeamMember],
+        step_idx: int,
+        total_steps: int,
+    ) -> tuple[bool, dict[int, tuple[int, str]], int]:
+        """Scan owned bond CEs via in-game filter, solve optimal loadout under OCR COST, and equip."""
+        cache_root = self.atlas_cache.db_path.parent
+        catalog = load_bond_ce_catalog(cache_root, self.device.mapper.server)
+        candidate_all_ids = list(catalog.keys()) + [
+            m.ce_id for m in own_by_slot.values() if m.ce_id is not None
+        ]
+
+        # 1) Read live TOTAL COST via OCR and inspect existing CEs on all non-support slots
+        team_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+        if team_frame is None:
+            return False, {}, step_idx
+
+        cost_reading = self.team_vision.read_total_cost(team_frame, on_box_screen=False)
+        target_set = set(target_slots)
+        excluded_ce_ids: list[int] = []
+        current_target_ce_ids: dict[int, int | None] = {}
+        freed_target_cost = 0
+
+        for slot in range(6):
+            if slot == game_support_slot:
+                continue
+            detected_cid = self.team_vision.detect_team_slot_ce_id(
+                team_frame, slot, candidate_all_ids
+            )
+            if slot in target_set:
+                current_target_ce_ids[slot] = detected_cid
+                if detected_cid is not None:
+                    if detected_cid in catalog:
+                        freed_target_cost += catalog[detected_cid].cost
+                    else:
+                        # Look up cached Atlas equip cost, fallback 12 for 5★ / standard CE
+                        ce_cost = 12
+                        for reg in (("CN", "JP") if self.device.mapper.server == "CN" else ("JP", "CN")):
+                            ent = self.atlas_cache.get_entity("equip", detected_cid, reg)
+                            if ent is not None:
+                                rc = ent.load_meta().get("cost")
+                                if isinstance(rc, int) and rc >= 0:
+                                    ce_cost = rc
+                                break
+                        freed_target_cost += ce_cost
+            else:
+                if detected_cid is not None:
+                    excluded_ce_ids.append(detected_cid)
+                elif (
+                    slot in own_by_slot
+                    and own_by_slot[slot].ce_id is not None
+                    and own_by_slot[slot].check_ce
+                ):
+                    excluded_ce_ids.append(own_by_slot[slot].ce_id)
+
+        # 2) Enter first target slot's CE Box, apply 5★ (+4★) + 絆アップ filter, and scan owned CEs
+        step_idx += 1
+        rar_desc = "5★/4★" if cfg.bond_include_4star else "5★"
+        self._advance_step(
+            step_idx, total_steps, f"筛选 {rar_desc}+絆アップ 扫描已拥有羁绊礼装"
+        )
+        first_slot = target_slots[0]
+        cx, cy = self.device.mapper.get_point("team_ce_slots", first_slot)
+        self.device.tap(cx, cy)
+        box_frame = self._wait_leave_team_screen(cfg.screen_wait_timeout_sec)
+        if box_frame is None:
+            if not self._stop_event.is_set():
+                self._trigger_alert(
+                    reason="auto_team_box_entry_failed",
+                    title="未能进入礼装选择界面，已停机",
+                    detail=f"点击 {first_slot + 1} 号位礼装槽准备扫描羁绊礼装时，画面未切换到礼装列表。",
+                )
+            return False, {}, step_idx
+
+        if cost_reading is None:
+            cost_reading = self.team_vision.read_total_cost(box_frame, on_box_screen=True)
+
+        bond_filter_ok = self._apply_bond_ce_box_filter(cfg)
+        owned_ces = self._scan_owned_bond_ces_in_box(
+            catalog, cfg, bond_filter_applied=bond_filter_ok
+        )
+
+        # Return to Team Confirmation screen cleanly
+        bx, by = self.device.mapper.get_point("box_back_btn")
+        self.device.tap(bx, by)
+        self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+
+        if self._stop_event.is_set():
+            return False, {}, step_idx
+
+        owned_names = [
+            f"{catalog[o.ce_id].display_name}{'(满)' if o.is_mlb else ''}"
+            for o in owned_ces
+            if o.ce_id in catalog
+        ]
+        self._emit(
+            "log",
+            f"礼装 Box 扫描完成，共识别 {len(owned_ces)} 张羁绊礼装："
+            + ("、".join(owned_names[:10]) + ("…" if len(owned_names) > 10 else "") if owned_names else "无"),
+        )
+
+        if not owned_ces:
+            self._trigger_alert(
+                reason="auto_team_no_bond_ce_found",
+                title="未在礼装 Box 中识别到可用羁绊礼装，已停机",
+                detail=(
+                    "已通过礼装筛选扫描本地礼装 Box，但未识别到任何羁绊加成礼装。\n"
+                    "请确认羁绊礼装不在保管室内、已在「资料缓存」同步图源，或关闭「自动填充最优羁绊礼装」后重试。"
+                ),
+            )
+            return False, {}, step_idx
+
+        # 3) Compute available COST budget from OCR reading
+        available_budget: int | None = None
+        if cost_reading is not None:
+            cur_cost, max_cost = cost_reading
+            available_budget = max_cost - cur_cost + freed_target_cost
+            self._emit(
+                "log",
+                f"OCR 读取队伍 COST：{cur_cost}/{max_cost}（目标槽可释放 {freed_target_cost} → "
+                f"羁绊礼装可用预算 {available_budget}）",
+            )
+        else:
+            self._emit("log", "未能通过 OCR 读取 TOTAL COST，将按无 COST 上限求解并在装备时实时校验")
+
+        servants = build_servant_profiles(
+            plan,
+            self.atlas_cache,
+            full_bond_slots=set(cfg.bond_full_slots),
+        )
+        base_bond = (
+            cfg.bond_base_points
+            if cfg.bond_base_points is not None and cfg.bond_base_points > 0
+            else (plan.quest.bond if plan.quest and plan.quest.bond else DEFAULT_BASE_BOND)
+        )
+
+        # 4) Optimize & equip with automatic fallback re-optimization if a copy fails or exceeds COST
+        remaining_slots = list(target_slots)
+        remaining_owned = list(owned_ces)
+        remaining_excluded = list(excluded_ce_ids)
+        remaining_budget = available_budget
+        assigned_bond_ces: dict[int, tuple[int, str]] = {}
+        final_opt_dict: dict[str, Any] | None = None
+
+        for _attempt in range(len(target_slots) + 3):
+            if self._stop_event.is_set() or not remaining_slots:
+                break
+            opt = optimize_bond_ces(
+                servants,
+                remaining_slots,
+                remaining_owned,
+                catalog,
+                excluded_ce_ids=remaining_excluded,
+                available_cost_budget=remaining_budget,
+                base_bond=base_bond,
+                atk_priority_slots=cfg.bond_atk_priority_slots,
+                prefer_frontline_atk=cfg.bond_prefer_frontline_atk,
+                include_4star=cfg.bond_include_4star,
+            )
+            final_opt_dict = opt.to_dict()
+            self._update_status(bond_optimization=final_opt_dict)
+            if not opt.assignments:
+                for w in opt.warnings:
+                    self._emit("log", f"羁绊礼装优化提示：{w}")
+                break
+
+            plan_desc = " / ".join(
+                f"{a.slot + 1}号位→{a.ce.display_name}[{a.ce.atk_tier_label}, +{a.marginal_gain:.0f}]"
+                for a in opt.assignments
+            )
+            self._emit(
+                "log",
+                f"最优羁绊礼装方案（总增益 +{opt.total_bond_gain:.0f}，总 COST {opt.total_ce_cost}）：{plan_desc}",
+            )
+
+            need_reopt = False
+            for assign in opt.assignments:
+                if self._stop_event.is_set():
+                    return False, assigned_bond_ces, step_idx
+                slot = assign.slot
+                ce_id = assign.ce.ce_id
+                ce_name = assign.ce.display_name
+
+                step_idx = min(step_idx + 1, total_steps - 1)
+                self._advance_step(
+                    step_idx, total_steps, f"{slot + 1} 号位装备最优羁绊礼装「{ce_name}」"
+                )
+
+                if current_target_ce_ids.get(slot) == ce_id:
+                    self._emit("log", f"{slot + 1} 号位已装备「{ce_name}」，跳过重复操作")
+                    assigned_bond_ces[slot] = (ce_id, ce_name)
+                    remaining_slots = [s for s in remaining_slots if s != slot]
+                    remaining_excluded.append(ce_id)
+                    if remaining_budget is not None:
+                        remaining_budget = max(0, remaining_budget - assign.ce.cost)
+                    continue
+
+                pick_res = self._pick_ce_by_id_for_slot(
+                    slot,
+                    ce_id,
+                    ce_name,
+                    require_mlb=assign.is_mlb,
+                    cfg=cfg,
+                    skip_filter=bond_filter_ok,
+                    alert_on_missing=False,
+                    max_scrolls_override=6 if bond_filter_ok else None,
+                )
+                if pick_res == "ok":
+                    assigned_bond_ces[slot] = (ce_id, ce_name)
+                    with self._lock:
+                        self._status.ces_updated.append(slot)
+                    remaining_slots = [s for s in remaining_slots if s != slot]
+                    remaining_excluded.append(ce_id)
+                    if remaining_budget is not None:
+                        remaining_budget = max(0, remaining_budget - assign.ce.cost)
+                    continue
+                if pick_res == "error":
+                    return False, assigned_bond_ces, step_idx
+
+                # Dynamic fallback: remove failed CE (or tighten budget on COST overflow) and re-solve
+                if pick_res == "cost_exceeded":
+                    self._emit(
+                        "log",
+                        f"装备「{ce_name}」(COST {assign.ce.cost}) 触发 COST 上限，自动降低预算重算次优方案",
+                    )
+                    if remaining_budget is not None:
+                        remaining_budget = min(remaining_budget, max(0, assign.ce.cost - 1))
+                    else:
+                        remaining_budget = max(0, assign.ce.cost - 1)
+                else:
+                    self._emit(
+                        "log",
+                        f"Box 中未能选定「{ce_name}」，自动剔除并重算次优羁绊礼装",
+                    )
+                    remaining_owned = [
+                        o
+                        for o in remaining_owned
+                        if not (o.ce_id == ce_id and o.is_mlb == assign.is_mlb)
+                    ]
+                need_reopt = True
+                break
+
+            if not need_reopt:
+                break
+
+        return True, assigned_bond_ces, step_idx
 
     def _commit_team_edits_if_needed(self, cfg: TeamSyncConfig) -> bool:
         """If Team screen is in unsaved-edit state ('決定'), commit edits so 'マスター装備' is visible."""
@@ -1954,6 +2646,8 @@ class TeamFormationBuilder:
         plan: BattlePlan,
         cfg: TeamSyncConfig,
         own_by_slot: dict[int, TeamMember],
+        *,
+        assigned_bond_ces: dict[int, tuple[int, str]] | None = None,
     ) -> bool:
         frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
         if frame is None:
@@ -1964,6 +2658,9 @@ class TeamFormationBuilder:
                     detail="请检查游戏画面是否停留在弹窗（如 COST 超限提示）或子界面。",
                 )
             return False
+
+        bond_map = assigned_bond_ces or {}
+        bond_target_set = set(cfg.bond_ce_slots) if cfg.auto_bond_ce else set()
 
         for slot, member in sorted(own_by_slot.items()):
             if self.battle_vision.has_team_servant_templates(member.svt_id):
@@ -1980,7 +2677,8 @@ class TeamFormationBuilder:
                     )
                     return False
             if (
-                cfg.sync_ce
+                slot not in bond_target_set
+                and cfg.sync_ce
                 and member.ce_id is not None
                 and (not cfg.respect_member_ce_toggle or member.check_ce)
                 and self.battle_vision.has_team_ce_templates(member.ce_id)
@@ -1994,6 +2692,20 @@ class TeamFormationBuilder:
                         detail=(
                             f"调整完成后复核 {slot + 1} 号位礼装「{ce_name}」未通过（匹配度 {ce_sc:.2f}）。\n"
                             "请检查是否因 COST 超限导致礼装未能装备。"
+                        ),
+                    )
+                    return False
+
+        for slot, (bond_ce_id, bond_ce_name) in sorted(bond_map.items()):
+            if self.battle_vision.has_team_ce_templates(bond_ce_id):
+                ce_ok, ce_sc = self.battle_vision.verify_team_ce(frame, slot, bond_ce_id)
+                if not ce_ok:
+                    self._trigger_alert(
+                        reason="auto_team_verify_failed",
+                        title="羁绊礼装终态复核未通过，已自动停机",
+                        detail=(
+                            f"调整完成后复核 {slot + 1} 号位羁绊礼装「{bond_ce_name}」未通过（匹配度 {ce_sc:.2f}）。\n"
+                            "请检查是否因 COST 超限或编成限制导致礼装未能生效。"
                         ),
                     )
                     return False

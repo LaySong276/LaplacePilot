@@ -175,6 +175,7 @@ class QuestInfo(BaseModel):
     spot_name: str | None = None
     war_name: str | None = None
     waves: int | None = None
+    bond: int | None = None
 
 
 class TeamMember(BaseModel):
@@ -255,6 +256,13 @@ class AutoTeamConfig(BaseModel):
     require_mlb_ce: bool = True
     sync_mystic_code: bool = True
     keep_empty_slot_servants: bool = True
+    auto_bond_ce: bool = False
+    bond_ce_slots: list[int] = Field(default_factory=list)
+    bond_full_slots: list[int] = Field(default_factory=list)
+    bond_atk_priority_slots: list[int] = Field(default_factory=list)
+    bond_prefer_frontline_atk: bool = True
+    bond_include_4star: bool = True
+    bond_base_points: int | None = Field(default=None, ge=0, le=50000)
 
 
 class AssistFilter(BaseModel):

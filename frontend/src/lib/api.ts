@@ -1,6 +1,7 @@
 import type {
   AdbDeviceInfo,
   BattlePlan,
+  BondOptimizationResult,
   CachedEntityRow,
   CardMissPolicy,
   ChaldeaBrowserStatus,
@@ -163,8 +164,30 @@ export const api = {
     require_mlb_ce: boolean;
     sync_mystic_code: boolean;
     use_box_filter?: boolean;
+    auto_bond_ce?: boolean;
+    bond_ce_slots?: number[];
+    bond_full_slots?: number[];
+    bond_atk_priority_slots?: number[];
+    bond_prefer_frontline_atk?: boolean;
+    bond_include_4star?: boolean;
+    bond_base_points?: number | null;
   }) =>
     request<TeamSyncStatus>("/api/engine/team-sync/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  previewBondCe: (payload: {
+    plan_id: string;
+    bond_ce_slots: number[];
+    bond_full_slots: number[];
+    bond_atk_priority_slots: number[];
+    bond_prefer_frontline_atk: boolean;
+    bond_include_4star: boolean;
+    bond_base_points?: number | null;
+    max_cost?: number | null;
+  }) =>
+    request<BondOptimizationResult>("/api/engine/bond-ce/preview", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

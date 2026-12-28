@@ -106,6 +106,32 @@ class AtlasClient:
     ) -> dict[str, Any]:
         return await self._get_json(f"nice/{region}/quest/{quest_id}/{phase}")
 
+    async def fetch_nice_equip_export(self, region: ServerRegion = "JP") -> list[dict[str, Any]]:
+        """Download full `nice_equip.json` export for a server region (used to index bond CEs)."""
+        client = self._ensure_client()
+        url = f"{self.base_url}/export/{region}/nice_equip.json"
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                resp = await client.get(url, timeout=max(45.0, self.timeout * 2.0))
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, list):
+                    raise AtlasAPIError(f"Unexpected export payload type from {url}")
+                return data
+            except (httpx.HTTPError, ValueError) as exc:
+                last_exc = exc
+                if attempt < self.max_retries:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
+                break
+        raise AtlasAPIError(
+            f"Failed to fetch {url}: {type(last_exc).__name__}: {last_exc}"
+        ) from last_exc
+
     async def download_asset(self, url: str, dest: Path) -> Path:
         client = self._ensure_client()
         dest.parent.mkdir(parents=True, exist_ok=True)

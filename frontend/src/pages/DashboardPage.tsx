@@ -266,6 +266,13 @@ export function DashboardPage({
     require_mlb_ce: boolean;
     sync_mystic_code: boolean;
     use_box_filter: boolean;
+    auto_bond_ce: boolean;
+    bond_ce_slots: number[];
+    bond_full_slots: number[];
+    bond_atk_priority_slots: number[];
+    bond_prefer_frontline_atk: boolean;
+    bond_include_4star: boolean;
+    bond_base_points: number | null;
   }) => {
     if (!deviceStatus.connected) {
       setError("请先在顶部点击「连接」连接 ADB 设备");
@@ -279,6 +286,11 @@ export function DashboardPage({
       const next = await api.startTeamSync(payload);
       setAlertModal(null);
       setTeamSyncStatus(next);
+      // Reload plan in case startTeamSync aligned support or check_ce toggles
+      if (activePlan?.plan_id) {
+        const refreshed = await api.getPlan(activePlan.plan_id).catch(() => null);
+        if (refreshed) onSelectPlan(refreshed);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -525,6 +537,13 @@ export function DashboardPage({
       require_mlb_ce: activePlan.auto_team?.require_mlb_ce ?? true,
       sync_mystic_code: activePlan.auto_team?.sync_mystic_code ?? activePlan.mystic_code != null,
       keep_empty_slot_servants: activePlan.auto_team?.keep_empty_slot_servants ?? true,
+      auto_bond_ce: activePlan.auto_team?.auto_bond_ce ?? false,
+      bond_ce_slots: activePlan.auto_team?.bond_ce_slots ?? [],
+      bond_full_slots: activePlan.auto_team?.bond_full_slots ?? [],
+      bond_atk_priority_slots: activePlan.auto_team?.bond_atk_priority_slots ?? [],
+      bond_prefer_frontline_atk: activePlan.auto_team?.bond_prefer_frontline_atk ?? true,
+      bond_include_4star: activePlan.auto_team?.bond_include_4star ?? true,
+      bond_base_points: activePlan.auto_team?.bond_base_points ?? null,
     };
     const nextPlan: BattlePlan = {
       ...activePlan,
