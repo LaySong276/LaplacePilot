@@ -11,9 +11,22 @@ from typing import Any
 from backend.config import ServerRegion
 from backend.core.atlas.cache import AtlasCacheStore
 from backend.core.laplace.models import BattlePlan, TeamMember
+from backend.core.vision.ocr import servant_name_matches
 
 # Default fallback base bond (typical FGO 90++ / high-efficiency free quest)
 DEFAULT_BASE_BOND = 1318
+
+# Standard 7-class mapping to Atlas trait IDs (fallback when cached meta omits traits)
+CLASS_NAME_TO_TRAIT_IDS: dict[str, tuple[int, ...]] = {
+    "saber": (100, 2858),
+    "archer": (101, 2858),
+    "lancer": (102, 2858),
+    "rider": (103, 2858),
+    "caster": (104, 2858),
+    "assassin": (105, 2858),
+    "berserker": (106, 2858),
+    "shielder": (107,),
+}
 
 # Known Atlas trait ID -> concise Chinese label for UI display
 TRAIT_ID_LABELS_CN: dict[int, str] = {
@@ -196,6 +209,58 @@ class BondServantProfile:
     is_support: bool = False
     is_full_bond: bool = False
     limit_count: int = 4
+    from_empty_slot: bool = False
+    identified: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ServantDirectoryEntry:
+    """Compact servant lookup record (from Atlas `basic_servant.json`) for empty-slot recognition."""
+
+    svt_id: int
+    name: str
+    name_cn: str | None
+    original_name: str | None
+    class_name: str | None
+    rarity: int
+    cost: int
+    trait_ids: tuple[int, ...]
+
+    @property
+    def display_name(self) -> str:
+        return self.name_cn or self.name
+
+    def candidate_names(self) -> list[str]:
+        names: list[str] = []
+        for n in (self.name, self.original_name, self.name_cn):
+            if n and n not in names:
+                names.append(n)
+        return names
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "svt_id": self.svt_id,
+            "name": self.name,
+            "name_cn": self.name_cn,
+            "original_name": self.original_name,
+            "class_name": self.class_name,
+            "rarity": self.rarity,
+            "cost": self.cost,
+            "trait_ids": list(self.trait_ids),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ServantDirectoryEntry:
+        return cls(
+            svt_id=int(raw["svt_id"]),
+            name=str(raw.get("name") or f"#{raw['svt_id']}"),
+            name_cn=raw.get("name_cn"),
+            original_name=raw.get("original_name"),
+            class_name=raw.get("class_name"),
+            rarity=int(raw.get("rarity") or 5),
+            cost=int(raw.get("cost") or 16),
+            trait_ids=tuple(int(t) for t in (raw.get("trait_ids") or [])),
+        )
 
 
 @dataclass(slots=True)
@@ -240,6 +305,7 @@ class BondOptimizationResult:
     available_cost_budget: int | None = None
     base_bond: int = DEFAULT_BASE_BOND
     eligible_servant_slots: list[int] = field(default_factory=list)
+    counted_servants: list[dict[str, Any]] = field(default_factory=list)
     unallocated_slots: list[int] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -251,6 +317,7 @@ class BondOptimizationResult:
             "available_cost_budget": self.available_cost_budget,
             "base_bond": self.base_bond,
             "eligible_servant_slots": list(self.eligible_servant_slots),
+            "counted_servants": list(self.counted_servants),
             "unallocated_slots": list(self.unallocated_slots),
             "warnings": list(self.warnings),
         }
@@ -571,32 +638,187 @@ def save_bond_ce_catalog(
 
 
 # ---------------------------------------------------------------------------
-# Servant Trait & Profile Extraction from Cached Atlas Metadata
+# Servant Directory (Atlas `basic_servant.json`) & Trait Extraction
 # ---------------------------------------------------------------------------
+
+RARITY_DEFAULT_COST: dict[int, int] = {5: 16, 4: 12, 3: 7, 2: 4, 1: 3, 0: 4}
+
+
+def servant_directory_cache_path(cache_dir: Path, server: ServerRegion) -> Path:
+    return cache_dir / f"servant_directory_{server.lower()}.json"
+
+
+def parse_servant_directory_entry(
+    raw: dict[str, Any],
+    *,
+    cn_name: str | None = None,
+) -> ServantDirectoryEntry | None:
+    """Parse one `basic_servant.json` entry into a compact `ServantDirectoryEntry`."""
+    sid = raw.get("id")
+    if not isinstance(sid, int):
+        return None
+    svt_type = str(raw.get("type") or "")
+    if svt_type and svt_type not in ("normal", "heroine"):
+        return None
+    rarity = int(raw.get("rarity") or 5)
+    raw_cost = raw.get("cost")
+    cost = (
+        int(raw_cost)
+        if isinstance(raw_cost, int) and raw_cost >= 0
+        else (0 if sid == 800100 else RARITY_DEFAULT_COST.get(rarity, 16))
+    )
+    trait_ids = extract_servant_trait_ids(raw, limit_count=4)
+    return ServantDirectoryEntry(
+        svt_id=sid,
+        name=str(raw.get("name") or f"#{sid}"),
+        name_cn=cn_name,
+        original_name=raw.get("originalName"),
+        class_name=raw.get("className"),
+        rarity=rarity,
+        cost=cost,
+        trait_ids=tuple(sorted(trait_ids)),
+    )
+
+
+def load_servant_directory(
+    cache_dir: Path | None,
+    server: ServerRegion = "JP",
+    *,
+    max_age_seconds: float | None = None,
+) -> dict[int, ServantDirectoryEntry]:
+    if cache_dir is None:
+        return {}
+    path = servant_directory_cache_path(cache_dir, server)
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        fetched_at = float(raw.get("fetched_at") or 0.0)
+        if max_age_seconds is not None and (time.time() - fetched_at) > max_age_seconds:
+            return {}
+        items = raw.get("items") or []
+        return {
+            int(item["svt_id"]): ServantDirectoryEntry.from_dict(item)
+            for item in items
+            if isinstance(item, dict) and "svt_id" in item
+        }
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def save_servant_directory(
+    cache_dir: Path,
+    server: ServerRegion,
+    entries: dict[int, ServantDirectoryEntry],
+) -> Path:
+    path = servant_directory_cache_path(cache_dir, server)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "server": server,
+        "fetched_at": time.time(),
+        "items": [e.to_dict() for e in sorted(entries.values(), key=lambda x: x.svt_id)],
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def match_servant_in_directory(
+    ocr_candidates: list[str],
+    directory: dict[int, ServantDirectoryEntry],
+    *,
+    min_ratio: float = 0.72,
+) -> tuple[ServantDirectoryEntry, float] | None:
+    """Fuzzy-match OCR text lines from a Team card against the full servant directory."""
+    clean_texts = [t.strip() for t in ocr_candidates if t and t.strip()]
+    if not clean_texts or not directory:
+        return None
+
+    best_entry: ServantDirectoryEntry | None = None
+    best_score = 0.0
+    for entry in directory.values():
+        names = entry.candidate_names()
+        if not names:
+            continue
+        for text in clean_texts:
+            matched, sim = servant_name_matches(text, names, min_ratio=min_ratio)
+            if matched and sim > best_score:
+                best_score = sim
+                best_entry = entry
+                if best_score >= 0.999:
+                    return best_entry, best_score
+    if best_entry is not None:
+        return best_entry, best_score
+    return None
 
 
 def extract_servant_trait_ids(
     servant_meta: dict[str, Any],
     *,
     limit_count: int = 4,
+    fallback_class_name: str | None = None,
 ) -> frozenset[int]:
-    """Extract all active Atlas trait IDs for a servant at `limit_count` (including ascension overrides)."""
+    """Extract active Atlas trait IDs for a servant at `limit_count`.
+
+    In Atlas `NiceServant`, `ascensionAdd.individuality.ascension[str(limit_count)]` (when non-empty)
+    is a full replacement trait list for that ascension stage (e.g. Kama losing `childServant` at
+    ascension 3/4), NOT additive on top of stage-0 traits.
+    """
     ids: set[int] = set()
-    for t in servant_meta.get("traits") or []:
+    asc_add = (servant_meta.get("ascensionAdd") or {}).get("individuality") or {}
+    asc_map = asc_add.get("ascension") if isinstance(asc_add, dict) else None
+    stage_traits = asc_map.get(str(limit_count)) if isinstance(asc_map, dict) else None
+
+    source_traits = (
+        stage_traits
+        if isinstance(stage_traits, list) and stage_traits
+        else (servant_meta.get("traits") or [])
+    )
+    for t in source_traits:
         if isinstance(t, dict) and isinstance(t.get("id"), int):
             ids.add(int(t["id"]))
 
-    # Handle ascension-specific trait overrides/additions (e.g. Melusine / Kama / Beast-trait stages)
-    asc_add = (servant_meta.get("ascensionAdd") or {}).get("individuality") or {}
-    asc_map = asc_add.get("ascension") if isinstance(asc_add, dict) else None
-    if isinstance(asc_map, dict):
-        stage_traits = asc_map.get(str(limit_count))
-        if isinstance(stage_traits, list) and stage_traits:
-            for t in stage_traits:
-                if isinstance(t, dict) and isinstance(t.get("id"), int):
-                    ids.add(int(t["id"]))
+    # Defensive class/costume fallback when cached metadata is partial or missing
+    cls_name = str(servant_meta.get("className") or fallback_class_name or "").strip().lower()
+    if cls_name in CLASS_NAME_TO_TRAIT_IDS:
+        ids.update(CLASS_NAME_TO_TRAIT_IDS[cls_name])
+
+    costumes = servant_meta.get("costume")
+    if not isinstance(costumes, dict):
+        costumes = (servant_meta.get("profile") or {}).get("costume")
+    if isinstance(costumes, dict):
+        has_real_costume = any(
+            isinstance(v, dict) and int(v.get("id") or 0) > 0 for v in costumes.values()
+        )
+        if has_real_costume:
+            ids.add(2780)
 
     return frozenset(ids)
+
+
+def resolve_plan_base_bond(
+    plan: BattlePlan,
+    atlas_cache: AtlasCacheStore | None,
+    *,
+    override: int | None = None,
+) -> int:
+    """Resolve quest base bond points: user override -> plan.quest.bond -> cached quest meta -> default."""
+    if override is not None and override > 0:
+        return int(override)
+    if plan.quest is not None:
+        if plan.quest.bond is not None and plan.quest.bond > 0:
+            return int(plan.quest.bond)
+        if atlas_cache is not None:
+            regions: tuple[ServerRegion, ServerRegion] = (
+                ("CN", "JP") if plan.server == "CN" else ("JP", "CN")
+            )
+            for reg in regions:
+                ent = atlas_cache.get_entity("quest", plan.quest.quest_id, reg)
+                if ent is None:
+                    continue
+                raw_bond = ent.load_meta().get("bond")
+                if isinstance(raw_bond, (int, float)) and raw_bond > 0:
+                    return int(raw_bond)
+    return DEFAULT_BASE_BOND
 
 
 def build_servant_profiles(
@@ -604,14 +826,33 @@ def build_servant_profiles(
     atlas_cache: AtlasCacheStore | None,
     *,
     full_bond_slots: set[int] | None = None,
+    support_slot: int | None = None,
+    directory: dict[int, ServantDirectoryEntry] | None = None,
+    live_empty_slot_servants: dict[int, BondServantProfile | None] | None = None,
+    include_uninspected_empty_slots: bool = False,
 ) -> list[BondServantProfile]:
-    """Build `BondServantProfile` list for all members in `plan.team` using cached Atlas metadata."""
+    """Build `BondServantProfile` list for the full party, including live/empty-slot bond farmers.
+
+    - Plan members use cached Atlas metadata (falling back to `directory` when cache misses).
+    - If `live_empty_slot_servants` is supplied (from live Team screen inspection), every occupied
+      non-support plan-empty slot is included — either with its identified `BondServantProfile`
+      (exact traits) or as a generic occupied bond-farming slot (`trait_ids=frozenset()`) so
+      universal bond CEs (+10% Lunchtime, +5% Teatime/Holmes, +50 Portrait) count all real members.
+    - When `live_empty_slot_servants` is None and `include_uninspected_empty_slots=True` (preview
+      mode), non-support plan-empty slots not marked full-bond are included as generic bond farmers.
+    """
     full_set = full_bond_slots or set()
     regions: tuple[ServerRegion, ServerRegion] = (
         ("CN", "JP") if plan.server == "CN" else ("JP", "CN")
     )
-    profiles: list[BondServantProfile] = []
+    resolved_sup = support_slot
+    if resolved_sup is None:
+        resolved_sup = next((m.slot for m in plan.team if m.is_support), None)
+
+    profiles_by_slot: dict[int, BondServantProfile] = {}
     for member in sorted(plan.team, key=lambda m: m.slot):
+        if not (0 <= member.slot < 6):
+            continue
         meta: dict[str, Any] = {}
         if atlas_cache is not None:
             for reg in regions:
@@ -619,22 +860,83 @@ def build_servant_profiles(
                 if ent is not None:
                     meta = ent.load_meta()
                     break
-        trait_ids = extract_servant_trait_ids(meta, limit_count=member.limit_count)
-        raw_cost = meta.get("cost")
-        cost = int(raw_cost) if isinstance(raw_cost, int) and raw_cost >= 0 else 16
-        profiles.append(
-            BondServantProfile(
-                slot=member.slot,
-                svt_id=member.svt_id,
-                name=member.name_cn or member.name or f"#{member.svt_id}",
-                cost=cost,
-                trait_ids=trait_ids,
-                is_support=member.is_support,
-                is_full_bond=(member.slot in full_set),
+        if meta:
+            trait_ids = extract_servant_trait_ids(
+                meta,
                 limit_count=member.limit_count,
+                fallback_class_name=member.class_name,
             )
+            raw_cost = meta.get("cost")
+            cost = int(raw_cost) if isinstance(raw_cost, int) and raw_cost >= 0 else 16
+        elif directory and member.svt_id in directory:
+            entry = directory[member.svt_id]
+            trait_ids = frozenset(entry.trait_ids)
+            cost = entry.cost
+        else:
+            trait_ids = extract_servant_trait_ids({}, fallback_class_name=member.class_name)
+            cost = 16
+
+        is_sup = member.is_support or (resolved_sup is not None and member.slot == resolved_sup)
+        profiles_by_slot[member.slot] = BondServantProfile(
+            slot=member.slot,
+            svt_id=member.svt_id,
+            name=member.name_cn or member.name or f"#{member.svt_id}",
+            cost=cost,
+            trait_ids=trait_ids,
+            is_support=is_sup,
+            is_full_bond=(member.slot in full_set),
+            limit_count=member.limit_count,
+            from_empty_slot=False,
+            identified=True,
         )
-    return profiles
+
+    # Incorporate live-inspected servants sitting in plan-empty non-support slots
+    if live_empty_slot_servants is not None:
+        for slot, detected in sorted(live_empty_slot_servants.items()):
+            if not (0 <= slot < 6) or slot == resolved_sup or slot in profiles_by_slot:
+                continue
+            if detected is not None:
+                profiles_by_slot[slot] = BondServantProfile(
+                    slot=slot,
+                    svt_id=detected.svt_id,
+                    name=detected.name,
+                    cost=detected.cost,
+                    trait_ids=detected.trait_ids,
+                    is_support=False,
+                    is_full_bond=(slot in full_set or detected.is_full_bond),
+                    limit_count=detected.limit_count,
+                    from_empty_slot=True,
+                    identified=detected.identified,
+                )
+            else:
+                profiles_by_slot[slot] = BondServantProfile(
+                    slot=slot,
+                    svt_id=0,
+                    name=f"空位从者({slot + 1}号位)",
+                    cost=0,
+                    trait_ids=frozenset(),
+                    is_support=False,
+                    is_full_bond=(slot in full_set),
+                    from_empty_slot=True,
+                    identified=False,
+                )
+    elif include_uninspected_empty_slots:
+        for slot in range(6):
+            if slot == resolved_sup or slot in profiles_by_slot:
+                continue
+            profiles_by_slot[slot] = BondServantProfile(
+                slot=slot,
+                svt_id=0,
+                name=f"空位蹭羁绊({slot + 1}号位)",
+                cost=0,
+                trait_ids=frozenset(),
+                is_support=False,
+                is_full_bond=(slot in full_set),
+                from_empty_slot=True,
+                identified=False,
+            )
+
+    return [profiles_by_slot[s] for s in sorted(profiles_by_slot)]
 
 
 # ---------------------------------------------------------------------------
@@ -728,7 +1030,18 @@ def optimize_bond_ces(
     """
     support_slots = {s.slot for s in servants if s.is_support}
     clean_slots = sorted({s for s in target_slots if 0 <= s < 6 and s not in support_slots})
-    eligible_slots = [s.slot for s in servants if not s.is_support and not s.is_full_bond]
+    eligible_servants = [s for s in servants if not s.is_support and not s.is_full_bond]
+    eligible_slots = [s.slot for s in eligible_servants]
+    counted_servants = [
+        {
+            "slot": s.slot,
+            "svt_id": s.svt_id,
+            "name": s.name,
+            "from_empty_slot": s.from_empty_slot,
+            "identified": s.identified,
+        }
+        for s in eligible_servants
+    ]
     warnings: list[str] = []
 
     if not clean_slots:
@@ -736,6 +1049,7 @@ def optimize_bond_ces(
             base_bond=base_bond,
             available_cost_budget=available_cost_budget,
             eligible_servant_slots=eligible_slots,
+            counted_servants=counted_servants,
         )
 
     if available_cost_budget is not None and available_cost_budget < 0:
@@ -744,6 +1058,7 @@ def optimize_bond_ces(
             base_bond=base_bond,
             available_cost_budget=available_cost_budget,
             eligible_servant_slots=eligible_slots,
+            counted_servants=counted_servants,
             unallocated_slots=list(clean_slots),
             warnings=warnings,
         )
@@ -790,6 +1105,7 @@ def optimize_bond_ces(
             base_bond=base_bond,
             available_cost_budget=available_cost_budget,
             eligible_servant_slots=eligible_slots,
+            counted_servants=counted_servants,
             unallocated_slots=list(clean_slots),
             warnings=warnings,
         )
@@ -850,6 +1166,7 @@ def optimize_bond_ces(
             base_bond=base_bond,
             available_cost_budget=available_cost_budget,
             eligible_servant_slots=eligible_slots,
+            counted_servants=counted_servants,
             unallocated_slots=list(clean_slots),
             warnings=warnings,
         )
@@ -900,6 +1217,7 @@ def optimize_bond_ces(
         available_cost_budget=available_cost_budget,
         base_bond=base_bond,
         eligible_servant_slots=eligible_slots,
+        counted_servants=counted_servants,
         unallocated_slots=unallocated,
         warnings=warnings,
     )

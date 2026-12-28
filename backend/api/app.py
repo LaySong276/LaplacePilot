@@ -22,12 +22,13 @@ from backend.core.chaldea_browser import ChaldeaSite, detect_default_chaldea_sit
 from backend.core.device import AdbClient, AdbDeviceDriver, AdbError, resolve_adb_path
 from backend.core.engine import RunConfig, SupportPolicy, TeamSyncConfig
 from backend.core.engine.bond_ce import (
-    DEFAULT_BASE_BOND,
     build_preview_owned_pool,
     build_servant_profiles,
     estimate_plan_fixed_cost,
     load_bond_ce_catalog,
+    load_servant_directory,
     optimize_bond_ces,
+    resolve_plan_base_bond,
 )
 from backend.core.laplace import LaplaceDecodeError, recompute_assist_and_team_check
 from backend.core.laplace.models import BattlePlan, CardMissPolicy
@@ -642,19 +643,23 @@ def create_app(
         )
         plan = ctx.plan_store.save(plan)
 
-        # Ensure permanent bond CE catalog & equip_face templates are cached before live Box scan
+        # Ensure permanent bond CE catalog, equip_face templates & servant directory are cached
         if eff_auto_bond_ce and eff_bond_slots:
+            atlas_svc = ctx.atlas_service()
             try:
-                await ctx.atlas_service().sync_bond_ce_catalog(
-                    server=plan.server,
-                    include_4star=eff_bond_include_4star,
-                    download_assets=True,
+                await asyncio.gather(
+                    atlas_svc.sync_bond_ce_catalog(
+                        server=plan.server,
+                        include_4star=eff_bond_include_4star,
+                        download_assets=True,
+                    ),
+                    atlas_svc.sync_servant_directory(server=plan.server),
                 )
             except Exception as exc:  # noqa: BLE001
                 ctx.debug_logs.record(
                     "WARNING",
                     "api.team_sync",
-                    f"同步羁绊礼装目录失败，将使用本地缓存/内置目录：{exc}",
+                    f"同步羁绊礼装或从者目录失败，将使用本地缓存/内置目录：{exc}",
                 )
 
         ctx.monitor_hub.bind_loop(asyncio.get_running_loop())
@@ -689,12 +694,27 @@ def create_app(
         atlas = ctx.atlas_service()
         cache_root = atlas.settings.cache_db_path.parent
         catalog = load_bond_ce_catalog(cache_root, plan.server)
+        directory = load_servant_directory(cache_root, plan.server)
+        support_slot = next((m.slot for m in plan.team if m.is_support), None)
+        if support_slot is None and plan.auto_team.support_policy == "keep":
+            support_slot = plan.assist.slot
+        # In self_replace mode, FGO still reserves 1 game SUPPORT slot in an empty slot (usually the
+        # last empty slot), so exclude 1 empty slot from generic bond-farming count if none marked.
+        preview_sup_slot = support_slot
+        if preview_sup_slot is None:
+            occupied_plan_slots = {m.slot for m in plan.team if 0 <= m.slot < 6}
+            empty_plan_slots = [s for s in range(6) if s not in occupied_plan_slots]
+            if empty_plan_slots:
+                preview_sup_slot = empty_plan_slots[-1]
+
         servants = build_servant_profiles(
             plan,
             atlas.cache,
             full_bond_slots=set(req.bond_full_slots),
+            support_slot=preview_sup_slot,
+            directory=directory,
+            include_uninspected_empty_slots=plan.auto_team.keep_empty_slot_servants,
         )
-        support_slot = next((m.slot for m in plan.team if m.is_support), None)
         replaced_set = {s for s in req.bond_ce_slots if 0 <= s < 6 and s != support_slot}
         excluded_ce_ids = [
             m.ce_id
@@ -702,10 +722,10 @@ def create_app(
             if not m.is_support and m.slot not in replaced_set and m.ce_id is not None
         ]
 
-        base_bond = (
-            req.bond_base_points
-            if req.bond_base_points is not None and req.bond_base_points > 0
-            else (plan.quest.bond if plan.quest and plan.quest.bond else DEFAULT_BASE_BOND)
+        base_bond = resolve_plan_base_bond(
+            plan,
+            atlas.cache,
+            override=req.bond_base_points,
         )
 
         available_budget: int | None = None

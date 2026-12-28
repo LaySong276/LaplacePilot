@@ -50,6 +50,14 @@ export interface BondSlotAssignment {
   ce_asset?: string | null;
 }
 
+export interface BondCountedServant {
+  slot: number;
+  svt_id: number;
+  name: string;
+  from_empty_slot: boolean;
+  identified: boolean;
+}
+
 export interface BondOptimizationResult {
   assignments: BondSlotAssignment[];
   total_bond_gain: number;
@@ -57,6 +65,7 @@ export interface BondOptimizationResult {
   available_cost_budget: number | null;
   base_bond: number;
   eligible_servant_slots: number[];
+  counted_servants?: BondCountedServant[];
   unallocated_slots: number[];
   warnings: string[];
   quest_bond?: number | null;

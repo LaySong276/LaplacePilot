@@ -108,8 +108,15 @@ class AtlasClient:
 
     async def fetch_nice_equip_export(self, region: ServerRegion = "JP") -> list[dict[str, Any]]:
         """Download full `nice_equip.json` export for a server region (used to index bond CEs)."""
+        return await self._fetch_export_list(f"export/{region}/nice_equip.json")
+
+    async def fetch_basic_servant_export(self, region: ServerRegion = "JP") -> list[dict[str, Any]]:
+        """Download compact `basic_servant.json` export (~500 KB) with names & traits for all servants."""
+        return await self._fetch_export_list(f"export/{region}/basic_servant.json")
+
+    async def _fetch_export_list(self, rel_path: str) -> list[dict[str, Any]]:
         client = self._ensure_client()
-        url = f"{self.base_url}/export/{region}/nice_equip.json"
+        url = f"{self.base_url}/{rel_path.lstrip('/')}"
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:

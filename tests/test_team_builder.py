@@ -866,8 +866,8 @@ def test_ce_filter_mlb_button_and_bottom_up_bond_filter_scan(
         ocr_calls["n"] += 1
         if ocr_calls["n"] == 1:
             return [("レアリティ", (740, 75, 900, 105), 0.99), ("★5", (215, 170, 295, 204), 0.99)]
-        if ocr_calls["n"] == 2:
-            # Very bottom page: other effect labels, no bond yet
+        if ocr_calls["n"] in (2, 3):
+            # Very bottom page (checked by both CN & JP models): other effect labels, no bond yet
             return [("QP獲得量アップ", (215, 300, 450, 340), 0.99)]
         # One step up from bottom: 2-line wrapped '絆ポイント' hit!
         return [("絆ポイント", (215, 340, 420, 380), 0.99)]
@@ -963,3 +963,114 @@ def test_scroll_filter_modal_to_top_returns_frame_and_completes_ce_filter(
     # First swipe must drag scrollbar thumb back to top (x≈1704, y2<=165)
     assert len(driver.swipes) == 2
     assert 1685 <= driver.swipes[0][0] <= 1725 and driver.swipes[0][3] <= 165
+
+
+def test_find_ce_filter_bond_button_handles_jp_oov_kanji_and_rejects_bond_ce_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """JP PP-OCRv3 lacks kanji '絆'; dual CN/JP OCR must match '絆アップ' & reject '種別 -> 絆礼装'."""
+    from backend.core.vision.ocr import LocalOcrEngine
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+    frame = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+
+    # 1) CN model reads '絆アップ' as '绊アッブ' while JP model reads OOV '綿アップ' -> hits via CN!
+    def _dual_ocr(_cls, _img, server="JP"):
+        if server == "CN":
+            return [("QP获得量", (200, 200, 400, 240), 0.95), ("绊アッブ", (210, 340, 420, 380), 0.92)]
+        return [("QP獲得量アップ", (200, 200, 400, 240), 0.98), ("綿アップ", (210, 340, 420, 380), 0.91)]
+
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_dual_ocr))
+    hit_cn = vision.find_ce_filter_bond_button(frame)
+    assert hit_cn is not None
+    assert hit_cn[1].startswith("CN:")
+    assert 400 <= hit_cn[0][0] <= 500 and 515 <= hit_cn[0][1] <= 555
+
+    # 2) Even if CN returns empty, JP OOV single-kanji fallback ('綿アップ') still hits cleanly!
+    def _jp_only_oov(_cls, _img, server="JP"):
+        if server == "CN":
+            return []
+        return [("ATKアップ", (200, 200, 400, 240), 0.99), ("綿アップ", (210, 340, 420, 380), 0.91)]
+
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_jp_only_oov))
+    hit_jp = vision.find_ce_filter_bond_button(frame)
+    assert hit_jp is not None
+    assert hit_jp[1] == "JP:綿アップ"
+
+    # 3) Top '種別' section containing '絆礼装' (or even truncated '絆') must NEVER match!
+    def _kind_section(_cls, _img, server="JP"):
+        return [
+            ("種別", (740, 160, 880, 195), 0.99),
+            ("絆礼装", (480, 250, 680, 290), 0.98),
+            ("絆", (480, 250, 560, 290), 0.90),
+        ]
+
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_kind_section))
+    assert vision.find_ce_filter_bond_button(frame) is None
+
+
+def test_mlb_ce_slots_prioritized_first_and_non_mlb_never_steals_equipped_mlb(
+    tmp_path: Path,
+) -> None:
+    """MLB-requiring slots must run before non-MLB slots, and later slots must not steal equipped CEs."""
+    plan = _make_plan(num_members=4, support_slot=3, with_ce=True, with_mc=False)
+    # Slot 0: non-MLB CE 9409830, Slot 1: non-MLB CE 9409830, Slot 2: MLB CE 9409830!
+    for m in plan.team:
+        if m.slot < 3:
+            m.ce_id = 9409830
+            m.ce_limit_break = m.slot == 2
+
+    sync_plan = build_team_sync_plan(
+        plan,
+        TeamSyncConfig(support_policy="keep", sync_ce=True, require_mlb_ce=True),
+        game_support_slot=3,
+        current_slots_svt={0: 100100, 1: 100200, 2: 100300, 3: None, 4: None, 5: None},
+        current_slots_loaded={0: True, 1: True, 2: True, 3: True, 4: False, 5: False},
+        current_ce_ok={0: False, 1: False, 2: False},
+        current_mc_ok=True,
+    )
+    assert isinstance(sync_plan, TeamSyncPlan)
+    # Slot 2 (MLB required) MUST be scheduled first ahead of slots 0 & 1!
+    assert [s for s, _ in sync_plan.ces_to_pick] == [2, 0, 1]
+
+    # In CE Box: left card = equipped (dimmed) MLB copy, middle = unequipped MLB, right = unequipped non-MLB
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+    ce_path = _write_synthetic_patch(
+        tmp_path / "assets" / "ce_prio.png", seed=77, cool_palette=True
+    )
+    cache.upsert_entity("equip", 9409830, "JP", {"id": 9409830, "rarity": 5})
+    cache.upsert_asset("equip", 9409830, "equip_face", "equip_1", "http://example/ce.png", ce_path)
+    ce_img = load_image(ce_path)
+    assert ce_img is not None
+
+    frame = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    # Card A (x=220..348): dimmed equipped MLB copy (already on Slot 2)
+    frame[580:708, 220:348] = (ce_img.astype(np.float32) * 0.35).astype(np.uint8)
+    cv2.circle(frame, (336, 694), 14, (0, 220, 255), -1)
+    # Card B (x=540..668): unequipped MLB copy
+    frame[580:708, 540:668] = ce_img
+    cv2.circle(frame, (656, 694), 14, (0, 220, 255), -1)
+    # Card C (x=860..988): unequipped non-MLB copy
+    frame[580:708, 860:988] = ce_img
+
+    # Non-MLB slot with exclude_in_party=True must pick Card C (unequipped non-MLB), leaving MLB untouched!
+    res_non_mlb = vision.find_ce_in_box(
+        frame, 9409830, require_mlb=False, exclude_in_party=True
+    )
+    assert res_non_mlb.match is not None
+    assert 860 <= res_non_mlb.match.click_pos[0] <= 988
+    assert res_non_mlb.match.is_mlb is False
+    assert res_non_mlb.match.is_in_party is False
+
+    # MLB slot with exclude_in_party=True must skip Card A (equipped) & Card C (non-MLB) and pick Card B!
+    res_mlb = vision.find_ce_in_box(
+        frame, 9409830, require_mlb=True, exclude_in_party=True
+    )
+    assert res_mlb.match is not None
+    assert 540 <= res_mlb.match.click_pos[0] <= 668
+    assert res_mlb.match.is_mlb is True
+    assert res_mlb.match.is_in_party is False

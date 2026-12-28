@@ -20,12 +20,17 @@ from backend.core.device.driver import DeviceDriver
 from backend.core.device.mapper import CoordinateMapper, Rect
 from backend.core.engine.assist import EXTRA_CLASSES
 from backend.core.engine.bond_ce import (
-    DEFAULT_BASE_BOND,
     BondCeSpec,
+    BondServantProfile,
     ScannedOwnedCe,
+    ServantDirectoryEntry,
     build_servant_profiles,
+    extract_servant_trait_ids,
     load_bond_ce_catalog,
+    load_servant_directory,
+    match_servant_in_directory,
     optimize_bond_ces,
+    resolve_plan_base_bond,
 )
 from backend.core.laplace.models import BattlePlan, TeamMember
 from backend.core.vision.matcher import (
@@ -411,6 +416,14 @@ def build_team_sync_plan(
             ):
                 continue
             ces_to_pick.append((slot, member))
+        # Prioritize slots that require MLB CEs FIRST so non-MLB slots never consume
+        # the user's only MLB copy ahead of an MLB-requiring slot.
+        ces_to_pick.sort(
+            key=lambda item: (
+                0 if (cfg.require_mlb_ce and item[1].ce_limit_break) else 1,
+                item[0],
+            )
+        )
 
     need_mc_sync = bool(cfg.sync_mystic_code and plan.mystic_code is not None and not current_mc_ok)
 
@@ -843,12 +856,50 @@ class TeamVision:
             )
         return outcome
 
+    def _is_ce_equipped_in_box(
+        self, frame: np.ndarray, ce_rect: Rect, *, matched_top_band: bool = False
+    ) -> bool:
+        """Detect whether a CE card in CE Box is already equipped on another servant ('装備中')."""
+        card_patch = crop_roi(frame, ce_rect)
+        if self._is_dimmed_in_party(card_patch):
+            return True
+
+        h, w = frame.shape[:2]
+        cw = max(1, ce_rect[2] - ce_rect[0])
+        ch = max(1, ce_rect[3] - ce_rect[1])
+        if matched_top_band:
+            ry1 = max(0, min(h - 1, ce_rect[3] - round(cw * 0.05)))
+            ry2 = max(ry1 + 1, min(h, ce_rect[3] + round(cw * 0.34)))
+        else:
+            ry1 = max(0, min(h - 1, ce_rect[1] + round(ch * 0.38)))
+            ry2 = max(ry1 + 1, min(h, ce_rect[1] + round(ch * 0.80)))
+        rx1 = max(0, min(w - 1, ce_rect[0]))
+        rx2 = max(rx1 + 1, min(w, ce_rect[2]))
+        ribbon = frame[ry1:ry2, rx1:rx2]
+        if ribbon.size == 0:
+            return False
+
+        hsv = cv2.cvtColor(ribbon, cv2.COLOR_BGR2HSV)
+        dark_mask = hsv[:, :, 2] < 55
+        max_row_dark = float(dark_mask.mean(axis=1).max()) if dark_mask.shape[0] > 0 else 0.0
+        dark_ratio = float((hsv[:, :, 2] < 45).mean())
+        white_ratio = float(((hsv[:, :, 2] > 215) & (hsv[:, :, 1] < 45)).mean())
+        if max_row_dark >= 0.55 and dark_ratio >= 0.24 and white_ratio >= 0.045:
+            return True
+
+        if max_row_dark >= 0.45 and LocalOcrEngine.is_available(self.server):
+            txt, _ = LocalOcrEngine.read_line(ribbon, server=self.server)
+            if any(k in txt for k in ("装備中", "装备中", "裝備中")):
+                return True
+        return False
+
     def find_ce_in_box(
         self,
         frame: np.ndarray,
         ce_id: int,
         *,
         require_mlb: bool = False,
+        exclude_in_party: bool = False,
         threshold: float = 0.72,
     ) -> BoxSearchOutcome:
         """Search cached `equip_face` templates of `ce_id` across the CE Box grid."""
@@ -866,6 +917,12 @@ class TeamVision:
 
         base_scale = self.mapper.metrics.scale
         scale_candidates = (1.85, 2.05, 1.65, 1.35, 1.0)
+
+        def _ce_rank(m: BoxMatch) -> tuple[bool, bool, float]:
+            # Always prefer unequipped copies over equipped ones; when MLB is NOT required,
+            # prefer non-MLB copies so any remaining MLB copy stays free for other slots.
+            mlb_pref = m.is_mlb if require_mlb else (not m.is_mlb)
+            return (not m.is_in_party, mlb_pref, m.score)
 
         best_match: BoxMatch | None = None
         for variant_key, path in ce_paths.items():
@@ -899,6 +956,11 @@ class TeamVision:
                         if score < threshold:
                             continue
                         abs_rect = _offset_rect(grid_rect, local_rect)
+                        is_equipped = self._is_ce_equipped_in_box(
+                            frame, abs_rect, matched_top_band=is_top_band
+                        )
+                        if exclude_in_party and is_equipped:
+                            continue
                         is_mlb = self._check_ce_mlb_star(
                             frame, abs_rect, matched_top_band=is_top_band
                         )
@@ -912,16 +974,24 @@ class TeamVision:
                             rect=abs_rect,
                             score=score,
                             variant_key=variant_key,
+                            is_in_party=is_equipped,
                             is_mlb=is_mlb,
                         )
-                        if best_match is None or (cand.is_mlb, cand.score) > (
-                            best_match.is_mlb,
-                            best_match.score,
-                        ):
+                        if best_match is None or _ce_rank(cand) > _ce_rank(best_match):
                             best_match = cand
-                if best_match is not None and best_match.score >= 0.84:
+                if (
+                    best_match is not None
+                    and not best_match.is_in_party
+                    and (require_mlb or not best_match.is_mlb)
+                    and best_match.score >= 0.84
+                ):
                     break
-            if best_match is not None and best_match.score >= 0.84:
+            if (
+                best_match is not None
+                and not best_match.is_in_party
+                and (require_mlb or not best_match.is_mlb)
+                and best_match.score >= 0.84
+            ):
                 break
 
         if best_match is not None:
@@ -1107,8 +1177,14 @@ class TeamVision:
         return LocalOcrEngine.read_cost_fraction(patch, server=self.server)
 
     @staticmethod
-    def _is_bond_up_filter_label(text: str) -> bool:
-        """Return True for FGO CE filter '絆アップ / 牵绊提升' (excluding servant '絆礼装')."""
+    def _is_bond_up_filter_label(
+        text: str, *, allow_jp_oov_kanji: bool = False
+    ) -> bool:
+        """Return True for FGO CE filter '絆アップ / 牵绊提升' (excluding servant '絆礼装').
+
+        Note: `japan_PP-OCRv3_rec_infer.onnx` omits the kanji '絆' from its character dictionary,
+        so callers query both `CN` (ch_PP-OCRv4, which includes '絆'/'绊') and `JP` models.
+        """
         cleaned = (text or "").strip().replace(" ", "").replace("\u3000", "").lower()
         if not cleaned:
             return False
@@ -1118,35 +1194,53 @@ class TeamVision:
             for bad in ("礼装", "禮裝", "礼裝", "装備", "装备", "種別", "种类", "所持", "持有")
         ):
             return False
-        has_bond = any(k in cleaned for k in ("絆", "羁绊", "牵绊", "羈絆", "牽絆"))
-        if not has_bond:
-            return False
-        # Accept standalone '絆'/'牵绊'/'羁绊' or JP/CN effect labels (including 2-line wraps)
-        if cleaned in ("絆", "羁绊", "牵绊", "羈絆", "牽絆"):
-            return True
-        return any(
-            k in cleaned
-            for k in (
-                "アップ",
-                "up",
-                "ポイント",
-                "獲得",
-                "ボーナス",
-                "bonus",
-                "exp",
-                "増",
-                "增",
-                "提升",
-                "加成",
-                "获得",
-                "点数",
-                "增加",
-                "量",
-                "值",
-                "经验",
-                "經驗",
+        has_bond = any(k in cleaned for k in ("絆", "绊", "羁绊", "牵绊", "羈絆", "牽絆"))
+        if has_bond:
+            # In FGO's CE filter modal, once '絆礼装' (under 種別) is excluded, any '絆/绊'
+            # label inside the '効果' section is the Bond-Up CE filter (even if CN OCR mangles
+            # trailing katakana 'アップ' into 'アッブ' / '7ッブ').
+            if cleaned in ("絆", "绊", "羁绊", "牵绊", "羈絆", "牽絆"):
+                return True
+            if len(cleaned) <= 12:
+                return True
+            return any(
+                k in cleaned
+                for k in (
+                    "アップ",
+                    "アッブ",
+                    "up",
+                    "ポイント",
+                    "獲得",
+                    "ボーナス",
+                    "bonus",
+                    "exp",
+                    "増",
+                    "增",
+                    "提升",
+                    "加成",
+                    "获得",
+                    "点数",
+                    "增加",
+                    "量",
+                    "值",
+                    "经验",
+                    "經驗",
+                )
             )
-        )
+
+        # Fallback for JP PP-OCRv3 where '絆' is OOV and substituted by 1 visually-similar kanji
+        # (e.g. '絆アップ' -> '綿アップ' / '紳アップ' / '経アップ' / '半アップ' / '絆ポイント' -> '綿ポイント').
+        if allow_jp_oov_kanji and len(cleaned) in (4, 5, 6):
+            for suffix in ("アップ", "ポイント"):
+                if cleaned.endswith(suffix):
+                    prefix = cleaned[: -len(suffix)]
+                    if (
+                        len(prefix) == 1
+                        and "\u4e00" <= prefix <= "\u9fff"
+                        and prefix not in ("攻", "防", "体", "命", "星", "宝", "毒", "呪", "焼")
+                    ):
+                        return True
+        return False
 
     def find_ce_filter_bond_button(
         self, frame: np.ndarray
@@ -1170,23 +1264,65 @@ class TeamVision:
                     "template:ce_filter_bond",
                 )
 
-        # 2) Bilingual offline RapidOCR text box detection inside the filter modal body
-        # Exclude the top title bar and bottom Reset/Cancel/Confirm button bar
+        # 2) Bilingual offline RapidOCR text box detection inside the filter modal body.
+        # On JP, query `CN` (ch_PP-OCRv4) FIRST because `japan_PP-OCRv3` does NOT contain the
+        # kanji '絆' in its dictionary, then fall back to `JP` with OOV single-kanji matching.
         mh = modal_roi.shape[0]
         body_y1 = int(mh * 0.14)
         body_y2 = int(mh * 0.84)
         body_roi = modal_roi[body_y1:body_y2, :]
         if body_roi.size > 0:
-            for text, rect, _score in LocalOcrEngine.read_boxes(body_roi, server=self.server):
-                if self._is_bond_up_filter_label(text):
+            scale = max(0.2, self.mapper.metrics.scale)
+            ocr_servers: tuple[ServerRegion, ...] = (
+                ("CN", "JP") if self.server == "JP" else ("CN",)
+            )
+            for ocr_srv in ocr_servers:
+                boxes = LocalOcrEngine.read_boxes(body_roi, server=ocr_srv)
+                if not boxes:
+                    continue
+                # Guard against matching a truncated '絆礼装' inside the top '種別 / 种类' section
+                kind_header_cy: int | None = None
+                for text, rect, _score in boxes:
+                    cleaned = self._clean_filter_ocr_text(text)
+                    if cleaned in ("種別", "种别", "种类", "種類", "礼装种类"):
+                        kind_header_cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
+                        break
+
+                allow_oov = self.server == "JP" and ocr_srv == "JP"
+                for text, rect, _score in boxes:
                     cx = modal_rect[0] + (rect[0] + rect[2]) // 2
                     cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
-                    return (cx, cy), text
+                    if (
+                        kind_header_cy is not None
+                        and kind_header_cy < cy <= kind_header_cy + round(260 * scale)
+                    ):
+                        continue
+                    if self._is_bond_up_filter_label(text, allow_jp_oov_kanji=allow_oov):
+                        return (cx, cy), f"{ocr_srv}:{text}"
 
         # 3) Optional explicit YAML fallback point if configured
         if "ce_filter_bond_btn" in self.mapper.layout.get("points", {}):
             return self.mapper.get_point("ce_filter_bond_btn"), "yaml:ce_filter_bond_btn"
         return None
+
+    def sample_filter_modal_ocr_texts(self, frame: np.ndarray, *, limit: int = 12) -> list[str]:
+        """Return a short diagnostic list of OCR texts visible in the Filter modal body."""
+        modal_rect = self.mapper.get_roi("box_filter_modal")
+        modal_roi = crop_roi(frame, modal_rect)
+        if modal_roi.size == 0:
+            return []
+        mh = modal_roi.shape[0]
+        body_roi = modal_roi[int(mh * 0.14) : int(mh * 0.84), :]
+        if body_roi.size == 0:
+            return []
+        seen: list[str] = []
+        for text, _rect, _score in LocalOcrEngine.read_boxes(body_roi, server=self.server):
+            t = (text or "").strip()
+            if t and t not in seen:
+                seen.append(t)
+                if len(seen) >= limit:
+                    break
+        return seen
 
     def is_box_filter_active(self, frame: np.ndarray) -> bool:
         """Return True if the Box 'フィルター / 筛选' button is highlighted bright orange (active)."""
@@ -1614,6 +1750,150 @@ class TeamVision:
                 best_cid = cid
         return best_cid
 
+    def read_team_slot_servant_name_candidates(
+        self, frame: np.ndarray, slot: int
+    ) -> list[str]:
+        """OCR candidate servant name strings from Team Formation card `slot` (0..5)."""
+        if not (0 <= slot < 6):
+            return []
+        scale = self.mapper.metrics.scale
+        if scale <= 0:
+            return []
+
+        vx1 = max(0, self.battle_vision.TEAM_SLOT_X[slot] - 6)
+        vx2 = min(1920, self.battle_vision.TEAM_SLOT_X[slot] + 292)
+        roi_rect = self.mapper.map_rect((vx1, 520, vx2, 655), "center")
+        roi_raw = crop_roi(frame, roi_rect)
+        if roi_raw.size == 0:
+            return []
+        if abs(scale - 1.0) > 1e-3:
+            roi = cv2.resize(
+                roi_raw,
+                (
+                    max(16, round(roi_raw.shape[1] / scale)),
+                    max(16, round(roi_raw.shape[0] / scale)),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            roi = roi_raw
+
+        noise_tokens = ("support", "cost", "lv.", "lv", "hp", "atk", "np")
+        ocr_servers: tuple[ServerRegion, ...] = (
+            ("JP", "CN") if self.server == "JP" else ("CN",)
+        )
+        candidates: list[str] = []
+        for ocr_srv in ocr_servers:
+            boxes = LocalOcrEngine.read_boxes(roi, server=ocr_srv)
+            if not boxes:
+                continue
+            # Sort top-to-bottom, left-to-right so wrapped 2-line servant names concatenate naturally
+            boxes.sort(key=lambda item: (item[1][1] // 18, item[1][0]))
+            lines: list[str] = []
+            for text, _rect, _score in boxes:
+                cleaned = unicodedata.normalize("NFKC", text or "").strip()
+                low = cleaned.lower()
+                if not cleaned or cleaned.isdigit():
+                    continue
+                if any(low.startswith(tok) for tok in noise_tokens):
+                    continue
+                lines.append(cleaned)
+                if cleaned not in candidates:
+                    candidates.append(cleaned)
+            if len(lines) >= 2:
+                joined = "".join(lines)
+                if joined not in candidates:
+                    candidates.insert(0, joined)
+        return candidates
+
+    def identify_live_empty_slot_servant(
+        self,
+        frame: np.ndarray,
+        slot: int,
+        *,
+        directory: dict[int, ServantDirectoryEntry] | None = None,
+        excluded_svt_ids: set[int] | None = None,
+    ) -> BondServantProfile | None:
+        """Identify a live servant sitting in a plan-empty Team slot via OCR directory or cache."""
+        if not (0 <= slot < 6):
+            return None
+        exclude_set = excluded_svt_ids or set()
+        regions: tuple[ServerRegion, ServerRegion] = (
+            ("CN", "JP") if self.server == "CN" else ("JP", "CN")
+        )
+
+        # 1) Fast OCR name recognition against full ~489-servant Atlas directory (zero extra HTTP)
+        if directory:
+            ocr_cands = self.read_team_slot_servant_name_candidates(frame, slot)
+            matched = match_servant_in_directory(ocr_cands, directory, min_ratio=0.72)
+            if matched is not None:
+                entry, _sim = matched
+                return BondServantProfile(
+                    slot=slot,
+                    svt_id=entry.svt_id,
+                    name=entry.display_name,
+                    cost=entry.cost,
+                    trait_ids=frozenset(entry.trait_ids),
+                    is_support=False,
+                    from_empty_slot=True,
+                    identified=True,
+                )
+
+        # 2) Fallback: match portrait against locally cached servants in AtlasCacheStore
+        cached_rows = self.atlas_cache.list_cached_entities()
+        seen_ids: set[int] = set()
+        best_sid: int | None = None
+        best_score = 0.0
+        for row in cached_rows:
+            if row.get("entity_type") != "servant":
+                continue
+            sid = int(row["entity_id"])
+            if sid in seen_ids or sid in exclude_set:
+                continue
+            seen_ids.add(sid)
+            if not self.battle_vision.has_team_servant_templates(sid):
+                continue
+            ok, sc = self.battle_vision.verify_team_servant(frame, slot, sid)
+            if ok and sc > best_score:
+                best_score = sc
+                best_sid = sid
+                if best_score >= 0.86:
+                    break
+
+        if best_sid is not None:
+            meta: dict[str, Any] = {}
+            svt_name = f"#{best_sid}"
+            for reg in regions:
+                ent = self.atlas_cache.get_entity("servant", best_sid, reg)
+                if ent is not None:
+                    meta = ent.load_meta()
+                    svt_name = ent.name_cn or ent.name or svt_name
+                    break
+            entry = directory.get(best_sid) if directory else None
+            trait_ids = (
+                extract_servant_trait_ids(meta, limit_count=4)
+                if meta
+                else (frozenset(entry.trait_ids) if entry else frozenset())
+            )
+            raw_cost = meta.get("cost")
+            cost = (
+                int(raw_cost)
+                if isinstance(raw_cost, int) and raw_cost >= 0
+                else (entry.cost if entry else 16)
+            )
+            return BondServantProfile(
+                slot=slot,
+                svt_id=best_sid,
+                name=svt_name,
+                cost=cost,
+                trait_ids=trait_ids,
+                is_support=False,
+                from_empty_slot=True,
+                identified=True,
+            )
+
+        return None
+
     def scan_bond_ces_on_page(
         self,
         frame: np.ndarray,
@@ -2018,15 +2298,31 @@ class TeamFormationBuilder:
                 with self._lock:
                     self._status.slots_updated.append(slot)
 
-            # 6) Sync fixed Craft Essences from local CE Box (if enabled)
+            # 6) Sync fixed Craft Essences from local CE Box (MLB-requiring slots run first;
+            # protect CEs already equipped on earlier plan slots from being stolen by later copies)
+            ce_slots_to_pick = {s for s, _ in sync_plan.ces_to_pick}
+            equipped_plan_ce_ids: set[int] = {
+                m.ce_id
+                for s, m in own_by_slot.items()
+                if m.ce_id is not None
+                and s not in ce_slots_to_pick
+                and current_ce_ok.get(s, False)
+            }
             for slot, member in sync_plan.ces_to_pick:
                 if self._stop_event.is_set():
                     break
                 step_idx += 1
                 ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
                 self._advance_step(step_idx, total_steps, f"{slot + 1} 号位装备「{ce_name}」")
-                if not self._pick_ce_for_slot(slot, member, cfg):
+                avoid_steal = (
+                    member.ce_id is not None and member.ce_id in equipped_plan_ce_ids
+                )
+                if not self._pick_ce_for_slot(
+                    slot, member, cfg, exclude_in_party=avoid_steal
+                ):
                     return
+                if member.ce_id is not None:
+                    equipped_plan_ce_ids.add(member.ce_id)
                 with self._lock:
                     self._status.ces_updated.append(slot)
 
@@ -2464,7 +2760,8 @@ class TeamFormationBuilder:
         # 2) For CE Box with MLB required, also tick '最大進化済み / 已最大进化' under '強化状況'
         if require_mlb and class_key is None and ocr_ready:
             prev_mlb_sig: np.ndarray | None = None
-            for mlb_scroll in range(4):
+            mlb_unchanged_streak = 0
+            for mlb_scroll in range(5):
                 if self._stop_event.is_set():
                     return False
                 cur_modal = self.device.capture() if mlb_scroll > 0 else modal_frame
@@ -2482,13 +2779,17 @@ class TeamFormationBuilder:
                 if mlb_scroll > 0 and self.team_vision.is_grid_unchanged(
                     prev_mlb_sig, cur_mlb_sig
                 ):
-                    break
+                    mlb_unchanged_streak += 1
+                    if mlb_unchanged_streak >= 2:
+                        break
+                else:
+                    mlb_unchanged_streak = 0
                 prev_mlb_sig = cur_mlb_sig
-                if mlb_scroll < 3:
-                    sx, sy1 = self.device.mapper.map_point((960, 740), "center")
-                    _, sy2 = self.device.mapper.map_point((960, 420), "center")
-                    self.device.swipe(sx, sy1, sx, sy2, duration_ms=380)
-                    self._sleep(max(0.40, cfg.action_delay_sec))
+                if mlb_scroll < 4:
+                    sx, sy1 = self.device.mapper.map_point((960, 760), "center")
+                    _, sy2 = self.device.mapper.map_point((960, 340), "center")
+                    self.device.swipe(sx, sy1, sx, sy2, duration_ms=420)
+                    self._sleep(max(0.45, cfg.action_delay_sec))
 
         # 3) Select Servant class via OCR + grid-anchor (scroll down modal if pushed down)
         if class_key is not None:
@@ -2680,7 +2981,12 @@ class TeamFormationBuilder:
         return False
 
     def _pick_ce_for_slot(
-        self, slot: int, member: TeamMember, cfg: TeamSyncConfig
+        self,
+        slot: int,
+        member: TeamMember,
+        cfg: TeamSyncConfig,
+        *,
+        exclude_in_party: bool = False,
     ) -> bool:
         assert member.ce_id is not None
         ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
@@ -2693,6 +2999,7 @@ class TeamFormationBuilder:
             cfg=cfg,
             skip_filter=False,
             alert_on_missing=True,
+            exclude_in_party=exclude_in_party,
         )
         return res == "ok"
 
@@ -2707,6 +3014,7 @@ class TeamFormationBuilder:
         skip_filter: bool = False,
         alert_on_missing: bool = True,
         max_scrolls_override: int | None = None,
+        exclude_in_party: bool = False,
     ) -> Literal["ok", "not_found", "cost_exceeded", "error"]:
         if not self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face"):
             if alert_on_missing:
@@ -2759,7 +3067,10 @@ class TeamFormationBuilder:
                 return "error"
             cur_frame = self.device.capture()
             outcome = self.team_vision.find_ce_in_box(
-                cur_frame, ce_id, require_mlb=check_mlb_in_box
+                cur_frame,
+                ce_id,
+                require_mlb=check_mlb_in_box,
+                exclude_in_party=exclude_in_party,
             )
             best_seen_score = max(best_seen_score, outcome.best_raw_score)
             saw_non_mlb = saw_non_mlb or outcome.found_non_mlb
@@ -2949,9 +3260,12 @@ class TeamFormationBuilder:
                 self._sleep(max(0.45, cfg.action_delay_sec))
 
         if not bond_clicked:
+            bottom_sample = self.team_vision.sample_filter_modal_ocr_texts(modal_frame, limit=10)
+            sample_hint = f"（底部识别词条：{' / '.join(bottom_sample)}）" if bottom_sample else ""
             self._emit(
                 "log",
-                "未在筛选弹窗中定位到「絆アップ / 牵绊提升」词条，将按已选星级继续扫描羁绊礼装",
+                f"未在筛选弹窗中定位到「絆アップ / 牵绊提升」词条{sample_hint}，"
+                "将按已选星级继续扫描羁绊礼装",
             )
 
         confirm_frame = self.device.capture()
@@ -3047,13 +3361,62 @@ class TeamFormationBuilder:
             m.ce_id for m in own_by_slot.values() if m.ce_id is not None
         ]
 
-        # 1) Read live TOTAL COST via OCR and inspect existing CEs on all non-support slots
+        # 1) Read live TOTAL COST via OCR and inspect ALL 6 slots (servants & CEs) on Team screen
         team_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
         if team_frame is None:
             return False, {}, step_idx
 
+        directory = load_servant_directory(cache_root, self.device.mapper.server)
+        full_bond_set = set(cfg.bond_full_slots)
+        plan_svt_ids = {m.svt_id for m in own_by_slot.values()}
+        loaded_slots: set[int] = set()
+        live_empty_slot_servants: dict[int, BondServantProfile | None] = {}
+
+        for slot in range(6):
+            if slot == game_support_slot:
+                continue
+            is_loaded = self.battle_vision.is_team_slot_loaded(team_frame, slot)
+            if is_loaded:
+                loaded_slots.add(slot)
+            if slot not in own_by_slot and is_loaded:
+                if slot in full_bond_set:
+                    live_empty_slot_servants[slot] = None
+                    self._emit("log", f"空位 {slot + 1} 号位有从者上阵，但已标记满绊，不计入羁绊收益")
+                else:
+                    detected_svt = self.team_vision.identify_live_empty_slot_servant(
+                        team_frame,
+                        slot,
+                        directory=directory,
+                        excluded_svt_ids=plan_svt_ids,
+                    )
+                    live_empty_slot_servants[slot] = detected_svt
+                    if detected_svt is not None:
+                        self._emit(
+                            "log",
+                            f"检视全队：识别到空位 {slot + 1} 号位蹭羁绊从者「{detected_svt.name}」，"
+                            "已纳入全特性羁绊计算",
+                        )
+                    else:
+                        self._emit(
+                            "log",
+                            f"检视全队：检测到空位 {slot + 1} 号位有蹭羁绊从者（未识别具体名称），"
+                            "已按通用羁绊收益纳入计算",
+                        )
+
+        # Skip any plan-empty target slot that currently has NO servant loaded in-game
+        active_target_slots: list[int] = []
+        for slot in target_slots:
+            if slot not in own_by_slot and slot not in loaded_slots:
+                self._emit("log", f"{slot + 1} 号位当前未上阵从者，自动跳过该槽位羁绊礼装替换")
+                continue
+            active_target_slots.append(slot)
+
+        if not active_target_slots:
+            self._emit("log", "勾选的羁绊礼装替换槽位当前均无从者，跳过羁绊礼装填充")
+            return True, {}, step_idx
+
         cost_reading = self.team_vision.read_total_cost(team_frame, on_box_screen=False)
-        target_set = set(target_slots)
+        target_set = set(active_target_slots)
         excluded_ce_ids: list[int] = []
         current_target_ce_ids: dict[int, int | None] = {}
         freed_target_cost = 0
@@ -3096,7 +3459,7 @@ class TeamFormationBuilder:
         self._advance_step(
             step_idx, total_steps, f"筛选 {rar_desc}+絆アップ 扫描已拥有羁绊礼装"
         )
-        first_slot = target_slots[0]
+        first_slot = active_target_slots[0]
         cx, cy = self.device.mapper.get_point("team_ce_slots", first_slot)
         self.device.tap(cx, cy)
         box_frame = self._wait_leave_team_screen(cfg.screen_wait_timeout_sec)
@@ -3163,23 +3526,36 @@ class TeamFormationBuilder:
         servants = build_servant_profiles(
             plan,
             self.atlas_cache,
-            full_bond_slots=set(cfg.bond_full_slots),
+            full_bond_slots=full_bond_set,
+            support_slot=game_support_slot,
+            directory=directory,
+            live_empty_slot_servants=live_empty_slot_servants,
         )
-        base_bond = (
-            cfg.bond_base_points
-            if cfg.bond_base_points is not None and cfg.bond_base_points > 0
-            else (plan.quest.bond if plan.quest and plan.quest.bond else DEFAULT_BASE_BOND)
+        base_bond = resolve_plan_base_bond(
+            plan,
+            self.atlas_cache,
+            override=cfg.bond_base_points,
+        )
+        counted_desc = "、".join(
+            f"{s.slot + 1}号位 {s.name}"
+            for s in servants
+            if not s.is_support and not s.is_full_bond
+        )
+        self._emit(
+            "log",
+            f"计入羁绊收益从者（共 {sum(1 for s in servants if not s.is_support and not s.is_full_bond)} 人，"
+            f"基础羁绊 {base_bond}）：{counted_desc or '无'}",
         )
 
         # 4) Optimize & equip with automatic fallback re-optimization if a copy fails or exceeds COST
-        remaining_slots = list(target_slots)
+        remaining_slots = list(active_target_slots)
         remaining_owned = list(owned_ces)
         remaining_excluded = list(excluded_ce_ids)
         remaining_budget = available_budget
         assigned_bond_ces: dict[int, tuple[int, str]] = {}
         final_opt_dict: dict[str, Any] | None = None
 
-        for _attempt in range(len(target_slots) + 3):
+        for _attempt in range(len(active_target_slots) + 3):
             if self._stop_event.is_set() or not remaining_slots:
                 break
             opt = optimize_bond_ces(

@@ -16,9 +16,14 @@ from backend.core.engine.bond_ce import (
     BUILTIN_BOND_CE_MAP,
     BondServantProfile,
     ScannedOwnedCe,
+    ServantDirectoryEntry,
     build_preview_owned_pool,
+    build_servant_profiles,
+    extract_servant_trait_ids,
+    match_servant_in_directory,
     optimize_bond_ces,
     parse_bond_ce_from_atlas,
+    resolve_plan_base_bond,
 )
 from backend.core.engine.team_builder import (
     TeamSyncConfig,
@@ -402,6 +407,7 @@ def test_bond_ce_preview_api_and_default_pool(tmp_path: Path) -> None:
     portrait_count = sum(1 for p in pool if 9400970 <= p.ce_id <= 9401060)
     assert portrait_count == 1
 
+    # Preview API includes 3 plan-empty non-support slots (3, 4, 5) by default -> 5 total counted servants!
     client = TestClient(app)
     resp = client.post(
         "/api/engine/bond-ce/preview",
@@ -418,10 +424,135 @@ def test_bond_ce_preview_api_and_default_pool(tmp_path: Path) -> None:
     body = resp.json()
     assert body["base_bond"] == 1318
     assert len(body["assignments"]) == 2
-    # Two Castoria copies match Caster(104), Star(203), Neutral(302) -> 20% CEs;
-    # Pure ATK 9408800 (Star/Evil +20%, ATK 2000) must go to ATK-priority slot 2!
+    assert len(body["counted_servants"]) == 5
+    # With 5 non-full servants (2 Casters + 3 generic empty-slot bond farmers):
+    # Lunchtime +10% x 5 = 50% beats Caster/Star/Neutral +20% x 2 = 40%!
+    # So optimal 2 CEs are Lunchtime (9401970, Balanced) + Star/Evil +20% (9408800, Pure ATK)!
+    # Pure ATK 9408800 must go to ATK-priority slot 2.
     by_slot = {a["slot"]: a for a in body["assignments"]}
+    assert set(by_slot.keys()) == {0, 2}
+    assert {a["ce_id"] for a in body["assignments"]} == {9401970, 9408800}
     assert by_slot[2]["ce_id"] == 9408800
     assert by_slot[2]["atk_priority_slot"] is True
     assert by_slot[2]["atk_tier"] == 2
-    assert body["total_bond_gain"] > 1000
+    assert body["total_bond_gain"] > 1100
+
+    # Marking empty slots 3, 4, 5 as full/empty excludes them -> only 2 Casters remain
+    resp_excl = client.post(
+        "/api/engine/bond-ce/preview",
+        json={
+            "plan_id": "plan-bond-api",
+            "bond_ce_slots": [0, 2],
+            "bond_full_slots": [3, 4, 5],
+            "bond_atk_priority_slots": [2],
+            "bond_prefer_frontline_atk": True,
+            "bond_include_4star": True,
+        },
+    )
+    assert resp_excl.status_code == 200
+    body_excl = resp_excl.json()
+    assert len(body_excl["counted_servants"]) == 2
+    assert 9401970 not in {a["ce_id"] for a in body_excl["assignments"]}
+
+
+def test_empty_slot_live_servants_change_optimal_ce_and_ascension_replaces_traits(
+    tmp_path: Path,
+) -> None:
+    cache = AtlasCacheStore(tmp_path / "idx.sqlite", tmp_path / "assets")
+    # Seed Kama-like ascension replacement: stage 0 has 2667 (child), stage 4 replaces without 2667
+    kama_meta = {
+        "id": 603700,
+        "name": "カーマ",
+        "className": "assassin",
+        "cost": 16,
+        "traits": [{"id": 105}, {"id": 2667}, {"id": 2858}],
+        "ascensionAdd": {
+            "individuality": {
+                "ascension": {
+                    "0": [{"id": 105}, {"id": 2667}, {"id": 2858}],
+                    "4": [{"id": 105}, {"id": 2847}, {"id": 2858}],
+                }
+            }
+        },
+    }
+    traits_asc4 = extract_servant_trait_ids(kama_meta, limit_count=4)
+    assert 2667 not in traits_asc4
+    assert 2847 in traits_asc4 and 105 in traits_asc4 and 2858 in traits_asc4
+
+    # Quest base bond backfill from cached Atlas quest JSON when plan.quest.bond is None
+    cache.upsert_entity("quest", 94000099, "JP", {"id": 94000099, "bond": 1636}, name="Test")
+    plan = BattlePlan(
+        plan_id="p-empty-live",
+        name="3人本含后排蹭羁绊",
+        server="JP",
+        quest=QuestInfo(quest_id=94000099, name_cn="90++", bond=None),
+        team=[
+            TeamMember(slot=0, svt_id=504500, name_cn="C呆", class_name="caster"),
+            TeamMember(slot=1, svt_id=504500, name_cn="助战C呆", is_support=True),
+            TeamMember(slot=2, svt_id=501900, name_cn="孔明", class_name="caster"),
+        ],
+    )
+    assert resolve_plan_base_bond(plan, cache) == 1636
+
+    # Directory lookup by OCR text lines
+    directory = {
+        504500: ServantDirectoryEntry(
+            504500, "アルトリア・キャスター", "阿尔托莉雅·卡斯特", "アルトリア・キャスター",
+            "caster", 5, 16, (104, 203, 302, 303, 2858),
+        ),
+        501900: ServantDirectoryEntry(
+            501900, "諸葛孔明〔エルメロイⅡ世〕", "诸葛孔明", "諸葛孔明〔エルメロイⅡ世〕",
+            "caster", 5, 16, (104, 302, 303, 2858),
+        ),
+        604200: ServantDirectoryEntry(
+            604200, "光のコヤンスカヤ", "光之高扬斯卡娅", "光のコヤンスカヤ",
+            "assassin", 5, 16, (105, 2821, 2858),
+        ),
+    }
+    hit = match_servant_in_directory(["アルトリア・キャスター"], directory)
+    assert hit is not None and hit[0].svt_id == 504500
+
+    # Case A: 3 backline empty slots occupied by unidentified non-Casters -> 5 total servants!
+    # Lunchtime (+10% x 5 = 50%) MUST beat Caster +20% (+20% x 2 = 40%) for 1 target slot!
+    profiles_generic = build_servant_profiles(
+        plan,
+        cache,
+        support_slot=1,
+        directory=directory,
+        live_empty_slot_servants={3: None, 4: None, 5: None},
+    )
+    owned = [
+        ScannedOwnedCe(9401970, is_mlb=True),  # Lunchtime +10%
+        ScannedOwnedCe(9408060, is_mlb=True),  # Caster +20%
+    ]
+    res_generic = optimize_bond_ces(
+        profiles_generic,
+        target_slots=[0],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        base_bond=1000,
+    )
+    assert len(res_generic.counted_servants) == 5
+    assert res_generic.assignments[0].ce.ce_id == 9401970
+    assert round(res_generic.total_bond_gain) == 500
+
+    # Case B: Empty slot 3 is identified as a 3rd Caster -> Caster +20% (3 x 20% = 60%) beats Lunchtime (50%)!
+    extra_caster = BondServantProfile(
+        slot=3, svt_id=500800, name="梅林", cost=16, trait_ids=frozenset({104, 2858})
+    )
+    profiles_ident = build_servant_profiles(
+        plan,
+        cache,
+        support_slot=1,
+        directory=directory,
+        live_empty_slot_servants={3: extra_caster, 4: None, 5: None},
+    )
+    res_ident = optimize_bond_ces(
+        profiles_ident,
+        target_slots=[0],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        base_bond=1000,
+    )
+    assert res_ident.assignments[0].ce.ce_id == 9408060
+    assert round(res_ident.total_bond_gain) == 600

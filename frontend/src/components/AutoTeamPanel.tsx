@@ -647,24 +647,26 @@ export function AutoTeamPanel({
 
                           {!isSup && (
                             <div className="mt-1.5 flex items-center gap-1 border-t border-slate-800/70 pt-1.5">
-                              {member && (
-                                <button
-                                  type="button"
-                                  disabled={isRunning}
-                                  onClick={() =>
-                                    toggleSlotInList("bond_full_slots", bondFullSlots, slot)
-                                  }
-                                  title="标记该从者已满绊：计算羁绊收益时不计入该角色"
-                                  className={`flex-1 rounded-md border px-1 py-0.5 text-[10px] font-medium transition ${
-                                    isFullBond
-                                      ? "border-amber-400/60 bg-amber-500/20 text-amber-200"
-                                      : "border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200"
-                                  }`}
-                                >
-                                  <Flame className="mr-0.5 inline h-2.5 w-2.5" />
-                                  满绊
-                                </button>
-                              )}
+                              <button
+                                type="button"
+                                disabled={isRunning}
+                                onClick={() =>
+                                  toggleSlotInList("bond_full_slots", bondFullSlots, slot)
+                                }
+                                title={
+                                  member
+                                    ? "标记该从者已满绊：计算羁绊收益时不计入该角色"
+                                    : "标记该空位已满绊或未上阵从者：计算羁绊收益时不计入（实机配队时也会自动检测该槽是否上阵并识别空位从者）"
+                                }
+                                className={`flex-1 rounded-md border px-1 py-0.5 text-[10px] font-medium transition ${
+                                  isFullBond
+                                    ? "border-amber-400/60 bg-amber-500/20 text-amber-200"
+                                    : "border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200"
+                                }`}
+                              >
+                                <Flame className="mr-0.5 inline h-2.5 w-2.5" />
+                                {member ? "满绊" : "满/空"}
+                              </button>
                               <button
                                 type="button"
                                 disabled={isRunning || !selected}
@@ -807,6 +809,16 @@ export function AutoTeamPanel({
                           ))}
                         </div>
                       )}
+
+                      {displayedBondOpt?.counted_servants &&
+                        displayedBondOpt.counted_servants.length > 0 && (
+                          <div className="mt-1.5 text-[10px] text-slate-400">
+                            计入收益从者（{displayedBondOpt.counted_servants.length} 人）：
+                            {displayedBondOpt.counted_servants
+                              .map((s) => `${s.slot + 1}号位 ${s.name}`)
+                              .join(" · ")}
+                          </div>
+                        )}
 
                       {displayedBondOpt && displayedBondOpt.warnings.length > 0 && (
                         <div className="mt-1.5 text-[10px] text-amber-300">

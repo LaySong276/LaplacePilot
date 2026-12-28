@@ -470,6 +470,68 @@ class AtlasService:
 
         return specs
 
+    async def sync_servant_directory(
+        self,
+        *,
+        server: ServerRegion | None = None,
+        force_refresh: bool = False,
+        ttl_seconds: float = 7 * 24 * 3600,
+    ) -> dict[int, Any]:
+        """Cache compact `basic_servant.json` directory (names + traits) for identifying empty-slot servants."""
+        from backend.core.engine.bond_ce import (
+            ServantDirectoryEntry,
+            load_servant_directory,
+            parse_servant_directory_entry,
+            save_servant_directory,
+            servant_directory_cache_path,
+        )
+
+        region: ServerRegion = server or self.settings.server
+        cache_root = self.settings.cache_db_path.parent
+        if not force_refresh and servant_directory_cache_path(cache_root, region).is_file():
+            cached = load_servant_directory(cache_root, region, max_age_seconds=ttl_seconds)
+            if cached:
+                return cached
+
+        try:
+            async with self.build_client() as client:
+                raw_list = await client.fetch_basic_servant_export(region)
+                cn_names: dict[int, str] = {}
+                if region == "JP":
+                    try:
+                        cn_list = await client.fetch_basic_servant_export("CN")
+                        cn_names = {
+                            int(s["id"]): str(s["name"])
+                            for s in cn_list
+                            if isinstance(s, dict)
+                            and isinstance(s.get("id"), int)
+                            and s.get("name")
+                        }
+                    except AtlasAPIError:
+                        pass
+                entries: dict[int, ServantDirectoryEntry] = {}
+                for raw in raw_list:
+                    if not isinstance(raw, dict):
+                        continue
+                    sid = raw.get("id")
+                    entry = parse_servant_directory_entry(
+                        raw,
+                        cn_name=(
+                            str(raw.get("name"))
+                            if region == "CN" and raw.get("name")
+                            else cn_names.get(int(sid)) if isinstance(sid, int) else None
+                        ),
+                    )
+                    if entry is not None:
+                        entries[entry.svt_id] = entry
+                if entries:
+                    save_servant_directory(cache_root, region, entries)
+                    return entries
+        except AtlasAPIError:
+            pass
+
+        return load_servant_directory(cache_root, region)
+
     async def _ensure_entity(
         self,
         client: AtlasClient,
