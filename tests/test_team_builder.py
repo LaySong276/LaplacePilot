@@ -901,3 +901,65 @@ def test_ce_filter_mlb_button_and_bottom_up_bond_filter_scan(
     assert 1685 <= s0[0] <= 1725 and s0[0] == s0[2] and s0[3] >= 850
     s1 = driver.swipes[1]
     assert s1[1] < s1[3]
+
+
+def test_scroll_filter_modal_to_top_returns_frame_and_completes_ce_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When CE Filter modal opens scrolled down, _scroll_filter_modal_to_top must return frame & apply ★5+MLB+confirm."""
+    from backend.core.vision.ocr import LocalOcrEngine
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    base = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    f_modal_mid = _draw_scrollbar_thumb(base, x1=1688, x2=1720, y1=480, y2=628)
+    f_modal_top = _draw_scrollbar_thumb(base, x1=1688, x2=1720, y1=159, y2=307)
+    f_modal_mlb = _draw_scrollbar_thumb(base, x1=1688, x2=1720, y1=320, y2=468)
+    cv2.rectangle(f_modal_mlb, (300, 300), (800, 600), (80, 80, 80), -1)
+
+    ocr_step = {"n": 0}
+
+    def _fake_ocr(_cls, _img, server="JP"):
+        ocr_step["n"] += 1
+        if ocr_step["n"] == 1:
+            return [("レアリティ", (740, 75, 900, 105), 0.99), ("★5", (215, 170, 295, 204), 0.99)]
+        if ocr_step["n"] == 2:
+            # Still at top view -> 強化状況 peeking at bottom, needs 1 scroll down
+            return [("強化状況", (740, 595, 900, 625), 0.99)]
+        return [
+            ("強化状況", (740, 213, 900, 243), 0.99),
+            ("最大進化済み", (270, 310, 524, 346), 0.99),
+        ]
+
+    monkeypatch.setattr(LocalOcrEngine, "is_available", classmethod(lambda cls, server="JP": True))
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_fake_ocr))
+
+    # Sequence:
+    # 1. initial cur_box capture (base) -> open filter tap -> f_modal_mid
+    # 2. reset tap -> f_modal_mid -> _scroll_filter_modal_to_top drags thumb to top -> f_modal_top
+    # 3. tap ★5 -> f_modal_top -> mlb_scroll 0 sees peeking 強化状況 -> swipe down -> f_modal_mlb
+    # 4. mlb_scroll 1 hits 最大進化済み -> tap -> confirm tap!
+    driver = _ScriptedDriver(
+        [
+            base,
+            f_modal_mid,
+            f_modal_mid,
+            f_modal_top,
+            f_modal_mlb,
+            f_modal_mlb,
+        ]
+    )
+    builder = TeamFormationBuilder(driver, cache)
+    monkeypatch.setattr(builder.team_vision, "is_filter_modal_open", lambda _f: True)
+
+    applied = builder._apply_box_filter(
+        class_key=None,
+        rarity=5,
+        require_mlb=True,
+        cfg=TeamSyncConfig(action_delay_sec=0.01),
+    )
+    assert applied is True
+    # Must have tapped: filter_btn, reset_btn, ★5, 最大進化済み, confirm_btn (5 taps total)
+    assert len(driver.taps) == 5
+    # First swipe must drag scrollbar thumb back to top (x≈1704, y2<=165)
+    assert len(driver.swipes) == 2
+    assert 1685 <= driver.swipes[0][0] <= 1725 and driver.swipes[0][3] <= 165

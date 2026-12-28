@@ -2237,47 +2237,6 @@ class TeamFormationBuilder:
         if thumb is None or thumb[5]:
             return modal_frame
 
-    def _scroll_filter_modal_to_bottom(
-        self, cfg: TeamSyncConfig, frame: np.ndarray
-    ) -> np.ndarray:
-        """Jump the open Filter modal's internal list straight to the very bottom."""
-        modal_frame = frame
-        thumb = self.team_vision.detect_scrollbar_thumb(modal_frame, "filter_modal")
-        if thumb is None or self.team_vision.is_filter_modal_at_bottom(modal_frame):
-            return modal_frame
-
-        # 1) Fast path: drag the modal scrollbar thumb straight to track bottom in one gesture
-        thumb_y1, thumb_y2, thumb_cx, _, track_bottom_y, _ = thumb
-        thumb_cy = (thumb_y1 + thumb_y2) // 2
-        self.device.swipe(thumb_cx, thumb_cy, thumb_cx, track_bottom_y, duration_ms=420)
-        self._sleep(max(0.45, cfg.action_delay_sec))
-        modal_frame = self.device.capture()
-        if self.team_vision.is_filter_modal_at_bottom(modal_frame):
-            return modal_frame
-
-        # 2) Fallback: large upward-finger swipes until scrollbar hits bottom or 2 unchanged frames
-        prev_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
-        unchanged_streak = 0
-        for _ in range(10):
-            if self._stop_event.is_set():
-                break
-            sx, sy1 = self.device.mapper.map_point((960, 825), "center")
-            _, sy2 = self.device.mapper.map_point((960, 235), "center")
-            self.device.swipe(sx, sy1, sx, sy2, duration_ms=340)
-            self._sleep(max(0.40, cfg.action_delay_sec))
-            modal_frame = self.device.capture()
-            if self.team_vision.is_filter_modal_at_bottom(modal_frame):
-                break
-            cur_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
-            if self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
-                unchanged_streak += 1
-                if unchanged_streak >= 2:
-                    break
-            else:
-                unchanged_streak = 0
-            prev_sig = cur_sig
-        return modal_frame
-
         # 1) Fast path: drag the modal scrollbar thumb straight to track top in a single gesture
         thumb_y1, thumb_y2, thumb_cx, track_top_y, _, _ = thumb
         thumb_cy = (thumb_y1 + thumb_y2) // 2
@@ -2286,47 +2245,6 @@ class TeamFormationBuilder:
         modal_frame = self.device.capture()
         if self.team_vision.is_filter_modal_at_top(modal_frame):
             return modal_frame
-
-    def _scroll_filter_modal_to_bottom(
-        self, cfg: TeamSyncConfig, frame: np.ndarray
-    ) -> np.ndarray:
-        """Jump the open Filter modal's internal list straight to the very bottom."""
-        modal_frame = frame
-        thumb = self.team_vision.detect_scrollbar_thumb(modal_frame, "filter_modal")
-        if thumb is None or self.team_vision.is_filter_modal_at_bottom(modal_frame):
-            return modal_frame
-
-        # 1) Fast path: drag the modal scrollbar thumb straight to track bottom in one gesture
-        thumb_y1, thumb_y2, thumb_cx, _, track_bottom_y, _ = thumb
-        thumb_cy = (thumb_y1 + thumb_y2) // 2
-        self.device.swipe(thumb_cx, thumb_cy, thumb_cx, track_bottom_y, duration_ms=420)
-        self._sleep(max(0.45, cfg.action_delay_sec))
-        modal_frame = self.device.capture()
-        if self.team_vision.is_filter_modal_at_bottom(modal_frame):
-            return modal_frame
-
-        # 2) Fallback: large upward-finger swipes until scrollbar hits bottom or 2 unchanged frames
-        prev_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
-        unchanged_streak = 0
-        for _ in range(10):
-            if self._stop_event.is_set():
-                break
-            sx, sy1 = self.device.mapper.map_point((960, 825), "center")
-            _, sy2 = self.device.mapper.map_point((960, 235), "center")
-            self.device.swipe(sx, sy1, sx, sy2, duration_ms=340)
-            self._sleep(max(0.40, cfg.action_delay_sec))
-            modal_frame = self.device.capture()
-            if self.team_vision.is_filter_modal_at_bottom(modal_frame):
-                break
-            cur_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
-            if self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
-                unchanged_streak += 1
-                if unchanged_streak >= 2:
-                    break
-            else:
-                unchanged_streak = 0
-            prev_sig = cur_sig
-        return modal_frame
 
         # 2) Reliable fallback: downward-finger swipes inside modal body until top or unchanged
         prev_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
