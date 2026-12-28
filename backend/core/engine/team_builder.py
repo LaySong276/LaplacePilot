@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -62,6 +63,46 @@ CLASS_FILTER_LABELS_CN: dict[str, str] = {
     "extra": "Extra",
 }
 
+# Bilingual JP/CN button text labels inside FGO Servant Box Filter modal
+CLASS_FILTER_OCR_LABELS: dict[str, tuple[str, ...]] = {
+    "saber": ("セイバー", "剑士", "劍士"),
+    "archer": ("アーチャー", "弓兵"),
+    "lancer": ("ランサー", "枪兵", "槍兵"),
+    "rider": ("ライダー", "骑兵", "騎兵"),
+    "caster": ("キャスター", "魔术师", "魔術師"),
+    "assassin": ("アサシン", "暗匿者"),
+    "berserker": ("バーサーカー", "狂战士", "狂戰士"),
+    "shielder": ("シールダー", "盾兵"),
+    "ruler": ("ルーラー", "裁定者"),
+    "avenger": ("アヴェンジャー", "复仇者", "復仇者"),
+    "mooncancer": ("ムーンキャンサー", "月之癌"),
+    "alterego": ("アルターエゴ", "他人格"),
+    "foreigner": ("フォーリナー", "降临者", "降臨者"),
+    "pretender": ("プリテンダー", "身披角色者"),
+    "beast": ("ビースト", "兽", "獸"),
+}
+
+# Fixed 3x5 class grid inside FGO Servant Box Filter modal (row 0..2, col 0..4)
+CLASS_FILTER_GRID_POS: dict[str, tuple[int, int]] = {
+    "saber": (0, 0),
+    "archer": (0, 1),
+    "lancer": (0, 2),
+    "rider": (0, 3),
+    "caster": (0, 4),
+    "assassin": (1, 0),
+    "berserker": (1, 1),
+    "shielder": (1, 2),
+    "ruler": (1, 3),
+    "avenger": (1, 4),
+    "mooncancer": (2, 0),
+    "alterego": (2, 1),
+    "foreigner": (2, 2),
+    "pretender": (2, 3),
+    "beast": (2, 4),
+}
+FILTER_GRID_COL_XS: tuple[int, ...] = (397, 680, 961, 1243, 1524)
+FILTER_RARITY_COL_IDX: dict[int, int] = {5: 0, 4: 1, 3: 2, 2: 3, 1: 4}
+
 COLOR_BOX_MATCH = (110, 231, 183)
 COLOR_SUPPORT_BADGE = (80, 200, 255)
 
@@ -91,7 +132,8 @@ class TeamSyncConfig:
     sync_mystic_code: bool = True
     keep_empty_slot_servants: bool = True
     use_box_filter: bool = True
-    max_box_scrolls: int = 18
+    max_box_scrolls: int = 24
+    max_ce_box_scrolls: int = 80
     action_delay_sec: float = 0.35
     screen_wait_timeout_sec: float = 5.0
     # Automatic optimal bond CE replacement settings
@@ -1124,6 +1166,293 @@ class TeamVision:
             return self.mapper.get_point("ce_filter_bond_btn"), "yaml:ce_filter_bond_btn"
         return None
 
+    def is_box_filter_active(self, frame: np.ndarray) -> bool:
+        """Return True if the Box 'フィルター / 筛选' button is highlighted bright orange (active)."""
+        roi_rect = self.mapper.get_roi("box_filter_btn")
+        patch = crop_roi(frame, roi_rect)
+        if patch.size == 0:
+            return False
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        orange = (
+            (hsv[:, :, 0] >= 8)
+            & (hsv[:, :, 0] <= 26)
+            & (hsv[:, :, 1] >= 150)
+            & (hsv[:, :, 2] >= 170)
+        )
+        return float(orange.mean()) >= 0.18
+
+    def detect_scrollbar_thumb(
+        self,
+        frame: np.ndarray,
+        kind: Literal["filter_modal", "servant_box", "ce_box"],
+    ) -> tuple[int, int, int, int, int, bool] | None:
+        """Locate the white FGO scrollbar thumb for Filter modal, Servant Box, or CE Box.
+
+        Returns `(thumb_y1, thumb_y2, thumb_cx, track_top_y, track_bottom_y, is_at_top)` in
+        frame coordinates, or `None` when no scrollbar thumb is rendered (e.g. short 1-page list).
+        """
+        scale = self.mapper.metrics.scale
+        if scale <= 0:
+            return None
+        if kind == "filter_modal":
+            vrect: Rect = (1682, 154, 1726, 865)
+            anchor = "center"
+            v_top, v_bot, v_tol = 158, 860, 22
+        elif kind == "ce_box":
+            vrect = (1838, 542, 1882, 1055)
+            anchor = "slideBar"
+            v_top, v_bot, v_tol = 545, 1045, 26
+        else:
+            vrect = (1838, 274, 1882, 1055)
+            anchor = "slideBar"
+            v_top, v_bot, v_tol = 278, 1045, 26
+
+        track_rect = self.mapper.map_rect(vrect, anchor)
+        strip = crop_roi(frame, track_rect)
+        if strip.size == 0:
+            return None
+
+        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        white = (hsv[:, :, 1] <= 60) & (hsv[:, :, 2] >= 205)
+        min_row_px = max(6, round(12 * scale))
+        row_hits = np.where(white.sum(axis=1) >= min_row_px)[0]
+        if row_hits.size == 0:
+            return None
+
+        # Pick the longest contiguous vertical run (filters out isolated specular noise)
+        best_start = int(row_hits[0])
+        best_end = int(row_hits[0])
+        cur_start = int(row_hits[0])
+        cur_end = int(row_hits[0])
+        for y in row_hits[1:]:
+            yi = int(y)
+            if yi <= cur_end + max(3, round(4 * scale)):
+                cur_end = yi
+            else:
+                if (cur_end - cur_start) > (best_end - best_start):
+                    best_start, best_end = cur_start, cur_end
+                cur_start = cur_end = yi
+        if (cur_end - cur_start) > (best_end - best_start):
+            best_start, best_end = cur_start, cur_end
+
+        if (best_end - best_start + 1) < max(10, round(18 * scale)):
+            return None
+
+        thumb_y1 = track_rect[1] + best_start
+        thumb_y2 = track_rect[1] + best_end
+        thumb_cx = (track_rect[0] + track_rect[2]) // 2
+        _, track_top_y = self.mapper.map_point((vrect[0] + 22, v_top), anchor)
+        _, track_bottom_y = self.mapper.map_point((vrect[0] + 22, v_bot), anchor)
+        is_at_top = thumb_y1 <= track_top_y + max(8, round(v_tol * scale))
+        return (thumb_y1, thumb_y2, thumb_cx, track_top_y, track_bottom_y, is_at_top)
+
+    def is_filter_modal_at_top(self, frame: np.ndarray) -> bool:
+        """Return True if the Filter modal's internal scrollbar thumb sits at the very top."""
+        thumb = self.detect_scrollbar_thumb(frame, "filter_modal")
+        return True if thumb is None else thumb[5]
+
+    def is_box_scrolled_to_top(self, frame: np.ndarray, *, is_ce: bool = False) -> bool:
+        """Return True if Servant Box or CE Box is already at the top (or has no scrollbar)."""
+        thumb = self.detect_scrollbar_thumb(frame, "ce_box" if is_ce else "servant_box")
+        return True if thumb is None else thumb[5]
+
+    def is_box_scrolled_to_bottom(self, frame: np.ndarray, *, is_ce: bool = False) -> bool | None:
+        """Return True/False if a Box scrollbar thumb is visible and at bottom, or None."""
+        thumb = self.detect_scrollbar_thumb(frame, "ce_box" if is_ce else "servant_box")
+        if thumb is None:
+            return None
+        _, thumb_y2, _, _, track_bottom_y, _ = thumb
+        tol = max(12, round(28 * self.mapper.metrics.scale))
+        return thumb_y2 >= track_bottom_y - tol
+
+    @staticmethod
+    def _clean_filter_ocr_text(text: str) -> str:
+        norm = unicodedata.normalize("NFKC", text or "").strip()
+        for ch in (" ", "\u3000", "・", "･", "·"):
+            norm = norm.replace(ch, "")
+        return norm
+
+    @classmethod
+    def _canonical_jp_class_ocr(cls, text: str) -> str:
+        """Normalize common PP-OCR katakana long-vowel substitutions (一/—/- -> ー)."""
+        cleaned = cls._clean_filter_ocr_text(text)
+        # Only normalize dash-like glyphs when Japanese katakana is present
+        if any("\u30a0" <= ch <= "\u30ff" for ch in cleaned):
+            for dash in ("一", "―", "—", "–", "-", "－", "ｰ"):
+                cleaned = cleaned.replace(dash, "ー")
+        return cleaned
+
+    def find_filter_rarity_button(
+        self, frame: np.ndarray, rarity: int
+    ) -> tuple[tuple[int, int], str] | None:
+        """Locate the '★5'..'★1' rarity toggle inside the open Filter modal via OCR + header anchor."""
+        if rarity not in FILTER_RARITY_COL_IDX or not LocalOcrEngine.is_available(self.server):
+            return None
+        modal_rect = self.mapper.get_roi("box_filter_modal")
+        modal_roi = crop_roi(frame, modal_rect)
+        if modal_roi.size == 0:
+            return None
+        scale = max(0.2, self.mapper.metrics.scale)
+        mh = modal_roi.shape[0]
+        body_y1 = int(mh * 0.14)
+        body_y2 = int(mh * 0.85)
+        body_roi = modal_roi[body_y1:body_y2, :]
+        if body_roi.size == 0:
+            return None
+
+        boxes = LocalOcrEngine.read_boxes(body_roi, server=self.server)
+        if not boxes:
+            return None
+
+        # 1) Locate 'レアリティ / 稀有度' header if visible to anchor the exact rarity row Y band
+        header_cy: int | None = None
+        for text, rect, _score in boxes:
+            cleaned = self._clean_filter_ocr_text(text)
+            if any(kw in cleaned for kw in ("レアリティ", "稀有度", "稀有")):
+                header_cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
+                break
+
+        target = str(rarity)
+        star_tokens = {f"★{target}", f"☆{target}", f"*{target}", f"+{target}", f"★{target}★"}
+        sibling_ys: list[int] = []
+
+        # 2) Direct OCR hit on '★5'..'★1' (reject bare digits outside the rarity band!)
+        for text, rect, _score in boxes:
+            cleaned = self._clean_filter_ocr_text(text)
+            cx = modal_rect[0] + (rect[0] + rect[2]) // 2
+            cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
+            in_header_band = (
+                header_cy is not None
+                and (header_cy + round(25 * scale)) <= cy <= (header_cy + round(165 * scale))
+            )
+            in_top_band = header_cy is None and cy <= modal_rect[1] + round(440 * scale)
+
+            if cleaned in star_tokens and (header_cy is None or in_header_band):
+                return (cx, cy), text
+            if cleaned == target and (in_header_band or in_top_band):
+                return (cx, cy), text
+            # Collect sibling rarity buttons (e.g. ★4 / ★3) to derive exact row Y if ★5 OCR dropped
+            for sib in ("1", "2", "3", "4", "5"):
+                if cleaned in {f"★{sib}", f"☆{sib}", f"*{sib}"} and (
+                    header_cy is None or in_header_band
+                ):
+                    sibling_ys.append(cy)
+
+        # 3) Geometric anchor fallback from sibling rarity button or 'レアリティ / 稀有度' header
+        row_y: int | None = None
+        anchor_tag = ""
+        if sibling_ys:
+            row_y = round(sum(sibling_ys) / len(sibling_ys))
+            anchor_tag = f"锚定行★{rarity}"
+        elif header_cy is not None:
+            row_y = header_cy + round(97 * scale)
+            anchor_tag = f"稀有度锚定★{rarity}"
+
+        if row_y is not None:
+            vis_y1 = modal_rect[1] + round(140 * scale)
+            vis_y2 = modal_rect[3] - round(135 * scale)
+            if vis_y1 <= row_y <= vis_y2:
+                col_x, _ = self.mapper.map_point(
+                    (FILTER_GRID_COL_XS[FILTER_RARITY_COL_IDX[rarity]], 362), "center"
+                )
+                return (col_x, row_y), anchor_tag
+        return None
+
+    def find_filter_class_button(
+        self, frame: np.ndarray, class_key: str
+    ) -> tuple[tuple[int, int], str] | None:
+        """Locate a Servant class toggle inside the open Filter modal via OCR + class-grid anchor."""
+        labels = CLASS_FILTER_OCR_LABELS.get(class_key)
+        if not labels or not LocalOcrEngine.is_available(self.server):
+            return None
+        modal_rect = self.mapper.get_roi("box_filter_modal")
+        modal_roi = crop_roi(frame, modal_rect)
+        if modal_roi.size == 0:
+            return None
+        scale = max(0.2, self.mapper.metrics.scale)
+        mh = modal_roi.shape[0]
+        body_y1 = int(mh * 0.14)
+        body_y2 = int(mh * 0.85)
+        body_roi = modal_roi[body_y1:body_y2, :]
+        if body_roi.size == 0:
+            return None
+
+        boxes = LocalOcrEngine.read_boxes(body_roi, server=self.server)
+        if not boxes:
+            return None
+
+        # Precompute normalized label lookup across ALL 15 classes for both exact hit & grid anchors
+        norm_by_class: dict[str, set[str]] = {
+            ck: {self._canonical_jp_class_ocr(lbl) for lbl in lbls}
+            for ck, lbls in CLASS_FILTER_OCR_LABELS.items()
+        }
+        target_exact = norm_by_class[class_key]
+        target_long = tuple(lbl for lbl in target_exact if len(lbl) >= 3)
+
+        fallback_hit: tuple[tuple[int, int], str] | None = None
+        class_header_cy: int | None = None
+        anchor_row_ys: list[int] = []  # inferred Y of class grid row 0
+
+        for text, rect, _score in boxes:
+            cleaned = self._canonical_jp_class_ocr(text)
+            if not cleaned:
+                continue
+            cx = modal_rect[0] + (rect[0] + rect[2]) // 2
+            cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
+
+            if cleaned in ("クラス", "职阶", "職階"):
+                class_header_cy = cy
+                continue
+
+            if cleaned in target_exact:
+                return (cx, cy), text
+
+            # Check if this box matches ANY known class (for safe collision check & grid anchor)
+            matched_other: str | None = None
+            for other_ck, other_set in norm_by_class.items():
+                if other_ck == class_key:
+                    continue
+                if cleaned in other_set:
+                    matched_other = other_ck
+                    break
+            if matched_other is not None:
+                ref_row, _ = CLASS_FILTER_GRID_POS[matched_other]
+                anchor_row_ys.append(cy - round(ref_row * 120 * scale))
+                continue
+
+            if (
+                fallback_hit is None
+                and any(lbl in cleaned for lbl in target_long)
+                and len(cleaned) <= max(len(lbl) for lbl in target_long) + 2
+            ):
+                fallback_hit = ((cx, cy), text)
+
+        if fallback_hit is not None:
+            return fallback_hit
+
+        # Anchor fallback: derive exact target button center from sibling class buttons or header
+        target_pos = CLASS_FILTER_GRID_POS.get(class_key)
+        if target_pos is None:
+            return None
+        target_row, target_col = target_pos
+        row0_y: int | None = None
+        anchor_tag = ""
+        if anchor_row_ys:
+            row0_y = round(sum(anchor_row_ys) / len(anchor_row_ys))
+            anchor_tag = f"职阶网格锚定:{CLASS_FILTER_LABELS_CN.get(class_key, class_key)}"
+        elif class_header_cy is not None:
+            row0_y = class_header_cy + round(100 * scale)
+            anchor_tag = f"职阶标题锚定:{CLASS_FILTER_LABELS_CN.get(class_key, class_key)}"
+
+        if row0_y is not None:
+            target_y = row0_y + round(target_row * 120 * scale)
+            vis_y1 = modal_rect[1] + round(140 * scale)
+            vis_y2 = modal_rect[3] - round(135 * scale)
+            if vis_y1 <= target_y <= vis_y2:
+                col_x, _ = self.mapper.map_point((FILTER_GRID_COL_XS[target_col], 600), "center")
+                return (col_x, target_y), anchor_tag
+        return None
+
     def detect_team_slot_ce_id(
         self, frame: np.ndarray, slot: int, candidate_ce_ids: list[int]
     ) -> int | None:
@@ -1753,16 +2082,89 @@ class TeamFormationBuilder:
         self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
         return step_idx
 
-    def _apply_box_filter(
-        self,
-        *,
-        class_key: str | None,
-        rarity: int | None,
-        cfg: TeamSyncConfig,
-    ) -> None:
-        """Reset Box filter and apply class/rarity constraints to accelerate scanning."""
-        if not cfg.use_box_filter or (class_key is None and rarity is None):
+    def _scroll_filter_modal_to_top(
+        self, cfg: TeamSyncConfig, frame: np.ndarray
+    ) -> np.ndarray:
+        """Guarantee the open Filter modal's internal list is scrolled strictly back to top."""
+        modal_frame = frame
+        thumb = self.team_vision.detect_scrollbar_thumb(modal_frame, "filter_modal")
+        if thumb is None or thumb[5]:
+            return modal_frame
+
+        # 1) Fast path: drag the modal scrollbar thumb straight to track top in a single gesture
+        thumb_y1, thumb_y2, thumb_cx, track_top_y, _, _ = thumb
+        thumb_cy = (thumb_y1 + thumb_y2) // 2
+        self.device.swipe(thumb_cx, thumb_cy, thumb_cx, track_top_y, duration_ms=380)
+        self._sleep(max(0.45, cfg.action_delay_sec))
+        modal_frame = self.device.capture()
+        if self.team_vision.is_filter_modal_at_top(modal_frame):
+            return modal_frame
+
+        # 2) Reliable fallback: downward-finger swipes inside modal body until top or unchanged
+        prev_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
+        for _ in range(6):
+            if self._stop_event.is_set():
+                break
+            sx, sy1 = self.device.mapper.map_point((960, 290), "center")
+            _, sy2 = self.device.mapper.map_point((960, 830), "center")
+            self.device.swipe(sx, sy1, sx, sy2, duration_ms=360)
+            self._sleep(max(0.40, cfg.action_delay_sec))
+            modal_frame = self.device.capture()
+            if self.team_vision.is_filter_modal_at_top(modal_frame):
+                break
+            cur_sig = self.team_vision.grid_signature(modal_frame, roi_name="box_filter_modal")
+            if self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
+                break
+            prev_sig = cur_sig
+        return modal_frame
+
+    def _scroll_box_to_top(self, cfg: TeamSyncConfig, *, is_ce: bool = False) -> None:
+        """Ensure Servant Box or CE Box is scrolled back to Row 1 before downward scanning."""
+        kind: Literal["ce_box", "servant_box"] = "ce_box" if is_ce else "servant_box"
+        roi_name = "ce_box_grid" if is_ce else "box_grid"
+        frame = self.device.capture()
+        thumb = self.team_vision.detect_scrollbar_thumb(frame, kind)
+        if thumb is None or thumb[5]:
             return
+
+        label = "礼装" if is_ce else "从者"
+        self._emit("log", f"检测到{label} Box 未位于顶部，正在拉回顶部后再扫描")
+
+        # 1) Fast path: drag the right-side white scrollbar thumb directly to track top
+        thumb_y1, thumb_y2, thumb_cx, track_top_y, _, _ = thumb
+        thumb_cy = (thumb_y1 + thumb_y2) // 2
+        self.device.swipe(thumb_cx, thumb_cy, thumb_cx, track_top_y, duration_ms=420)
+        self._sleep(max(0.50, cfg.action_delay_sec))
+        frame = self.device.capture()
+        if self.team_vision.is_box_scrolled_to_top(frame, is_ce=is_ce):
+            return
+
+        # 2) Fallback: downward-finger swipes inside the Box grid until top or 2 unchanged frames
+        prev_sig = self.team_vision.grid_signature(frame, roi_name=roi_name)
+        unchanged_streak = 0
+        for _ in range(15):
+            if self._stop_event.is_set():
+                return
+            y_start = 575 if is_ce else 335
+            y_end = 995 if is_ce else 950
+            sx, sy1 = self.device.mapper.map_point((960, y_start), "center")
+            _, sy2 = self.device.mapper.map_point((960, y_end), "center")
+            self.device.swipe(sx, sy1, sx, sy2, duration_ms=340)
+            self._sleep(max(0.45, cfg.action_delay_sec))
+            frame = self.device.capture()
+            if self.team_vision.is_box_scrolled_to_top(frame, is_ce=is_ce):
+                return
+            cur_sig = self.team_vision.grid_signature(frame, roi_name=roi_name)
+            if self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
+                unchanged_streak += 1
+                if unchanged_streak >= 2:
+                    return
+            else:
+                unchanged_streak = 0
+            prev_sig = cur_sig
+
+    def _open_and_reset_filter_modal(self, cfg: TeamSyncConfig) -> np.ndarray | None:
+        """Open Box Filter modal, wait until visible, tap Reset, and scroll modal back to top."""
         frame = self.device.capture()
         fx, fy = self.team_vision.detect_button_point(
             frame,
@@ -1772,10 +2174,26 @@ class TeamFormationBuilder:
             ocr_keywords=("フィルター", "筛选"),
         )
         self.device.tap(fx, fy)
-        self._sleep(max(0.55, cfg.action_delay_sec))
 
-        modal_frame = self.device.capture()
-        # Reset any pre-existing user filters to avoid false "not found" stops
+        # Wait until the Filter modal actually finishes animating in
+        modal_frame: np.ndarray | None = None
+        deadline = time.monotonic() + min(3.5, cfg.screen_wait_timeout_sec)
+        retried_open = False
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            self._sleep(0.25)
+            cur = self.device.capture()
+            if self.team_vision.is_filter_modal_open(cur):
+                modal_frame = cur
+                break
+            if not retried_open and (deadline - time.monotonic()) < 1.8:
+                retried_open = True
+                self.device.tap(fx, fy)
+
+        if modal_frame is None:
+            # Proceed best-effort with current capture (e.g., synthetic tests without templates/OCR)
+            modal_frame = self.device.capture()
+
+        # Reset any pre-existing user filters (including leftover '絆アップ' or previous class)
         rx, ry = self.team_vision.detect_button_point(
             modal_frame,
             "box_filter_reset_btn",
@@ -1784,35 +2202,151 @@ class TeamFormationBuilder:
             ocr_keywords=("初期", "重置", "全部解除"),
         )
         self.device.tap(rx, ry)
-        self._sleep(cfg.action_delay_sec)
+        self._sleep(max(0.45, cfg.action_delay_sec))
 
-        if class_key is not None:
-            cls_pt = self.device.mapper.get_group_point("box_filter_classes", class_key)
-            if cls_pt is not None:
-                self.device.tap(*cls_pt)
-                self._sleep(cfg.action_delay_sec * 0.7)
+        # Scroll modal content strictly back to the very top so rarity/class rows are never shifted
+        modal_frame = self.device.capture()
+        return self._scroll_filter_modal_to_top(cfg, modal_frame)
 
+    def _apply_box_filter(
+        self,
+        *,
+        class_key: str | None,
+        rarity: int | None,
+        cfg: TeamSyncConfig,
+    ) -> None:
+        """Reset Box filter to top and apply rarity-first, OCR-verified rarity & class filters."""
+        if not cfg.use_box_filter:
+            return
+        cur_box = self.device.capture()
+        has_active_filter = self.team_vision.is_box_filter_active(cur_box)
+        if class_key is None and rarity is None and not has_active_filter:
+            return
+
+        modal_frame = self._open_and_reset_filter_modal(cfg)
+        if modal_frame is None or self._stop_event.is_set():
+            return
+
+        ocr_ready = LocalOcrEngine.is_available(self.team_vision.server)
+        applied_parts: list[str] = []
+
+        # 1) Always select rarity FIRST (e.g. 5★) before class/effect rows
         if rarity is not None:
-            rar_pt = self.device.mapper.get_group_point("box_filter_rarities", str(rarity))
-            if rar_pt is not None:
-                self.device.tap(*rar_pt)
-                self._sleep(cfg.action_delay_sec * 0.7)
+            rar_clicked = False
+            if ocr_ready:
+                for r_scroll in range(2):
+                    if self._stop_event.is_set():
+                        return
+                    cur_modal = self.device.capture() if r_scroll > 0 else modal_frame
+                    rar_hit = self.team_vision.find_filter_rarity_button(cur_modal, rarity)
+                    if rar_hit is not None:
+                        (px, py), lbl = rar_hit
+                        self.device.tap(px, py)
+                        applied_parts.append(f"{rarity}★(OCR:{lbl})")
+                        rar_clicked = True
+                        modal_frame = cur_modal
+                        self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
+                        break
+                    if r_scroll == 0:
+                        sx, sy1 = self.device.mapper.map_point((960, 700), "center")
+                        _, sy2 = self.device.mapper.map_point((960, 460), "center")
+                        self.device.swipe(sx, sy1, sx, sy2, duration_ms=360)
+                        self._sleep(max(0.40, cfg.action_delay_sec))
+                if not rar_clicked:
+                    # Return modal to top and only use YAML point if top scrollbar is confirmed
+                    modal_frame = self._scroll_filter_modal_to_top(cfg, self.device.capture())
+                    rar_pt = self.device.mapper.get_group_point(
+                        "box_filter_rarities", str(rarity)
+                    )
+                    if rar_pt is not None and self.team_vision.is_filter_modal_at_top(modal_frame):
+                        self.device.tap(*rar_pt)
+                        applied_parts.append(f"{rarity}★(顶部坐标)")
+                        self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
+            else:
+                rar_pt = self.device.mapper.get_group_point("box_filter_rarities", str(rarity))
+                if rar_pt is not None:
+                    self.device.tap(*rar_pt)
+                    applied_parts.append(f"{rarity}★(坐标)")
+                    self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
 
+        # 2) Select Servant class via OCR + grid-anchor (scroll down modal if pushed down)
+        if class_key is not None:
+            cls_clicked = False
+            if ocr_ready:
+                prev_m_sig: np.ndarray | None = None
+                for m_scroll in range(4):
+                    if self._stop_event.is_set():
+                        return
+                    cur_modal = self.device.capture() if m_scroll > 0 else modal_frame
+                    cls_hit = self.team_vision.find_filter_class_button(cur_modal, class_key)
+                    if cls_hit is not None:
+                        (px, py), lbl = cls_hit
+                        self.device.tap(px, py)
+                        applied_parts.append(
+                            f"{CLASS_FILTER_LABELS_CN.get(class_key, class_key)}(OCR:{lbl})"
+                        )
+                        cls_clicked = True
+                        self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
+                        break
+                    cur_m_sig = self.team_vision.grid_signature(
+                        cur_modal, roi_name="box_filter_modal"
+                    )
+                    if m_scroll > 0 and self.team_vision.is_grid_unchanged(prev_m_sig, cur_m_sig):
+                        break
+                    prev_m_sig = cur_m_sig
+                    if m_scroll < 3:
+                        sx, sy1 = self.device.mapper.map_point((960, 740), "center")
+                        _, sy2 = self.device.mapper.map_point((960, 440), "center")
+                        self.device.swipe(sx, sy1, sx, sy2, duration_ms=380)
+                        self._sleep(max(0.40, cfg.action_delay_sec))
+            else:
+                cls_pt = self.device.mapper.get_group_point("box_filter_classes", class_key)
+                if cls_pt is not None:
+                    self.device.tap(*cls_pt)
+                    applied_parts.append(
+                        f"{CLASS_FILTER_LABELS_CN.get(class_key, class_key)}(坐标)"
+                    )
+                    cls_clicked = True
+                    self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
+
+            if not cls_clicked and ocr_ready:
+                self._emit(
+                    "log",
+                    f"筛选弹窗未识别到「{CLASS_FILTER_LABELS_CN.get(class_key, class_key)}」"
+                    "按钮，仅保留星级筛选以防误点其他职阶",
+                )
+
+        if applied_parts:
+            self._emit("log", "Box 筛选已重置并应用：" + " / ".join(applied_parts))
+        elif has_active_filter:
+            self._emit("log", "已清除 Box 残留旧筛选条件")
+
+        confirm_frame = self.device.capture()
         cx, cy = self.team_vision.detect_button_point(
-            modal_frame,
+            confirm_frame,
             "box_filter_confirm_btn",
             "box_filter_confirm_btn",
             tpl_names=("box_filter_confirm.png", "decide.png"),
             ocr_keywords=("決定", "确定"),
         )
         self.device.tap(cx, cy)
-        self._sleep(max(0.65, cfg.action_delay_sec))
+        self._sleep(max(0.70, cfg.action_delay_sec))
 
-    def _scroll_box_down(self, cfg: TeamSyncConfig, *, is_ce: bool = False) -> None:
-        sx, sy1 = self.device.mapper.map_point((960, 920 if is_ce else 880), "center")
-        _, sy2 = self.device.mapper.map_point((960, 580 if is_ce else 380), "center")
-        self.device.swipe(sx, sy1, sx, sy2, duration_ms=520)
-        self._sleep(max(0.50, cfg.action_delay_sec))
+    def _scroll_box_down(
+        self, cfg: TeamSyncConfig, *, is_ce: bool = False, firm: bool = False
+    ) -> None:
+        if is_ce:
+            y1 = 975 if firm else 950
+            y2 = 540 if firm else 565
+            dur = 580 if firm else 520
+        else:
+            y1 = 910 if firm else 880
+            y2 = 340 if firm else 380
+            dur = 560 if firm else 520
+        sx, sy1 = self.device.mapper.map_point((960, y1), "center")
+        _, sy2 = self.device.mapper.map_point((960, y2), "center")
+        self.device.swipe(sx, sy1, sx, sy2, duration_ms=dur)
+        self._sleep(max(0.55 if is_ce else 0.50, cfg.action_delay_sec))
 
     def _pick_servant_for_slot(
         self, slot: int, member: TeamMember, cfg: TeamSyncConfig
@@ -1845,8 +2379,10 @@ class TeamFormationBuilder:
         if cls_key is None:
             cls_key = normalize_filter_class(member.class_name)
         self._apply_box_filter(class_key=cls_key, rarity=rarity, cfg=cfg)
+        self._scroll_box_to_top(cfg, is_ce=False)
 
         prev_sig: np.ndarray | None = None
+        unchanged_streak = 0
         best_seen_score = 0.0
         for scroll_idx in range(cfg.max_box_scrolls + 1):
             if self._stop_event.is_set():
@@ -1899,10 +2435,14 @@ class TeamFormationBuilder:
 
             cur_sig = self.team_vision.grid_signature(cur_frame, roi_name="box_grid")
             if scroll_idx > 0 and self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
-                break
+                unchanged_streak += 1
+                if unchanged_streak >= 2:
+                    break
+            else:
+                unchanged_streak = 0
             prev_sig = cur_sig
             if scroll_idx < cfg.max_box_scrolls:
-                self._scroll_box_down(cfg, is_ce=False)
+                self._scroll_box_down(cfg, is_ce=False, firm=(unchanged_streak > 0))
 
         cls_label = CLASS_FILTER_LABELS_CN.get(cls_key or "", member.class_name or "未知职阶")
         rar_label = f"{rarity}★" if rarity else "未知星级"
@@ -1973,11 +2513,15 @@ class TeamFormationBuilder:
         if not skip_filter:
             _, rarity = self.team_vision.resolve_entity_filter_meta("equip", ce_id)
             self._apply_box_filter(class_key=None, rarity=rarity, cfg=cfg)
+        self._scroll_box_to_top(cfg, is_ce=True)
 
         scroll_limit = (
-            max_scrolls_override if max_scrolls_override is not None else cfg.max_box_scrolls
+            max_scrolls_override
+            if max_scrolls_override is not None
+            else max(cfg.max_ce_box_scrolls, cfg.max_box_scrolls)
         )
         prev_sig: np.ndarray | None = None
+        unchanged_streak = 0
         best_seen_score = 0.0
         saw_non_mlb = False
         for scroll_idx in range(scroll_limit + 1):
@@ -2085,10 +2629,18 @@ class TeamFormationBuilder:
 
             cur_sig = self.team_vision.grid_signature(cur_frame, roi_name="ce_box_grid")
             if scroll_idx > 0 and self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
-                break
+                unchanged_streak += 1
+                at_bottom = self.team_vision.is_box_scrolled_to_bottom(cur_frame, is_ce=True)
+                required_streak = 4 if at_bottom is False else 3
+                # Require consecutive unchanged frames (with firmer retry swipes) so a transient
+                # lag or dropped swipe never prematurely aborts scanning a large 5★ CE inventory.
+                if unchanged_streak >= required_streak:
+                    break
+            else:
+                unchanged_streak = 0
             prev_sig = cur_sig
             if scroll_idx < scroll_limit:
-                self._scroll_box_down(cfg, is_ce=True)
+                self._scroll_box_down(cfg, is_ce=True, firm=(unchanged_streak > 0))
 
         if not alert_on_missing:
             bx, by = self.device.mapper.get_point("box_back_btn")
@@ -2113,35 +2665,23 @@ class TeamFormationBuilder:
         return "not_found"
 
     def _apply_bond_ce_box_filter(self, cfg: TeamSyncConfig) -> bool:
-        """Open CE Box filter modal, reset, select 5★ (+4★) + '絆アップ / 牵绊提升', and confirm."""
-        frame = self.device.capture()
-        fx, fy = self.team_vision.detect_button_point(
-            frame,
-            "box_filter_btn",
-            "box_filter_btn",
-            tpl_names=("box_filter.png",),
-            ocr_keywords=("フィルター", "筛选"),
-        )
-        self.device.tap(fx, fy)
-        self._sleep(max(0.55, cfg.action_delay_sec))
+        """Open CE Box filter modal, reset to top, select 5★ (+4★) + '絆アップ / 牵绊提升', confirm."""
+        modal_frame = self._open_and_reset_filter_modal(cfg)
+        if modal_frame is None or self._stop_event.is_set():
+            return False
 
-        modal_frame = self.device.capture()
-        rx, ry = self.team_vision.detect_button_point(
-            modal_frame,
-            "box_filter_reset_btn",
-            "box_filter_reset_btn",
-            tpl_names=("box_filter_reset.png",),
-            ocr_keywords=("初期", "重置", "全部解除"),
-        )
-        self.device.tap(rx, ry)
-        self._sleep(cfg.action_delay_sec)
-
-        rarities = ("5", "4") if cfg.bond_include_4star else ("5",)
+        ocr_ready = LocalOcrEngine.is_available(self.team_vision.server)
+        rarities = (5, 4) if cfg.bond_include_4star else (5,)
         for rar in rarities:
-            rar_pt = self.device.mapper.get_group_point("box_filter_rarities", rar)
-            if rar_pt is not None:
-                self.device.tap(*rar_pt)
-                self._sleep(cfg.action_delay_sec * 0.7)
+            rar_hit = self.team_vision.find_filter_rarity_button(modal_frame, rar)
+            if rar_hit is not None:
+                self.device.tap(*rar_hit[0])
+                self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
+            elif (not ocr_ready) or self.team_vision.is_filter_modal_at_top(modal_frame):
+                rar_pt = self.device.mapper.get_group_point("box_filter_rarities", str(rar))
+                if rar_pt is not None:
+                    self.device.tap(*rar_pt)
+                    self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
 
         # Locate & tap the '絆アップ / 牵绊提升' effect toggle inside the scrollable filter modal
         bond_clicked = False
@@ -2194,6 +2734,7 @@ class TeamFormationBuilder:
         bond_filter_applied: bool,
     ) -> list[ScannedOwnedCe]:
         """Scan the filtered CE Box and return deduplicated owned bond CEs with MLB status."""
+        self._scroll_box_to_top(cfg, is_ce=True)
         candidate_ids = [
             spec.ce_id
             for spec in sorted(catalog.values(), key=lambda s: s.ce_id)

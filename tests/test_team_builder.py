@@ -600,3 +600,200 @@ def test_team_sync_api_routes_and_settings(tmp_path: Path) -> None:
         welcome = ws.receive_json()
         assert "team_sync_status" in welcome
         assert welcome["team_sync_status"]["state"] == "idle"
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression Tests: Filter Modal OCR/Anchors, Bond-CE Bleed, Scroll-to-Top, CE Scroll Budget
+# ---------------------------------------------------------------------------
+
+
+def _draw_scrollbar_thumb(
+    frame: np.ndarray, *, x1: int, x2: int, y1: int, y2: int
+) -> np.ndarray:
+    out = frame.copy()
+    cv2.rectangle(out, (x1, y1), (x2, y2), (245, 245, 245), -1)
+    return out
+
+
+def test_filter_ocr_and_grid_anchor_never_misclicks_avenger_or_bond_ce(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shifted filter modal must click Caster (never Avenger) and ★5 (never Bond CE)."""
+    from backend.core.vision.ocr import LocalOcrEngine
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+    frame = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+
+    # Modal body offset in frame: modal_rect=(140, 35, 1780, 1035), body_y1=140 -> abs_y = 175 + ly
+    # Simulate an Event Bonus section shifting レアリティ down by +120px and クラス down by +120px!
+    # So ★5 sits at abs_y=482, キャスター at abs_y=720, アヴェンジャー at abs_y=840.
+    shifted_boxes = [
+        ("レアリティ", (740, 195, 900, 225), 0.99),  # abs_cy = 385
+        ("★5", (215, 290, 295, 324), 0.98),          # abs_cx = 395, abs_cy = 482
+        ("★4", (500, 290, 580, 324), 0.98),
+        ("クラス", (760, 425, 880, 455), 0.99),      # abs_cy = 615
+        ("セイバー", (200, 525, 315, 565), 0.99),    # abs_cy = 720
+        ("キャスタ一", (1325, 525, 1445, 565), 0.96),  # katakana 'ー' misread as kanji '一'!
+        ("アヴェンジャー", (1310, 645, 1460, 685), 0.99),  # abs_cy = 840
+        ("絆アップ", (200, 645, 340, 685), 0.99),
+    ]
+    monkeypatch.setattr(LocalOcrEngine, "is_available", classmethod(lambda cls, server="JP": True))
+    monkeypatch.setattr(
+        LocalOcrEngine, "read_boxes", classmethod(lambda cls, img, server="JP": shifted_boxes)
+    )
+
+    rar_hit = vision.find_filter_rarity_button(frame, 5)
+    assert rar_hit is not None
+    (rx, ry), _ = rar_hit
+    assert 370 <= rx <= 425 and 465 <= ry <= 500  # ★5 at shifted row, NOT blind (397, 362)
+
+    cls_hit = vision.find_filter_class_button(frame, "caster")
+    assert cls_hit is not None
+    (cx, cy), _ = cls_hit
+    assert 1480 <= cx <= 1565 and 705 <= cy <= 735  # Caster row, NEVER Avenger (y=840)
+
+    # Even if ★5 and キャスター OCR boxes are dropped, header/sibling grid anchors still hit exact coords!
+    dropped_boxes = [
+        ("レアリティ", (740, 195, 900, 225), 0.99),
+        ("★4", (500, 290, 580, 324), 0.98),
+        ("セイバー", (200, 525, 315, 565), 0.99),
+        ("アヴェンジャー", (1310, 645, 1460, 685), 0.99),
+    ]
+    monkeypatch.setattr(
+        LocalOcrEngine, "read_boxes", classmethod(lambda cls, img, server="JP": dropped_boxes)
+    )
+    rar_anchor = vision.find_filter_rarity_button(frame, 5)
+    assert rar_anchor is not None
+    assert abs(rar_anchor[0][0] - 397) <= 5 and abs(rar_anchor[0][1] - 482) <= 6
+
+    cls_anchor = vision.find_filter_class_button(frame, "caster")
+    assert cls_anchor is not None
+    assert abs(cls_anchor[0][0] - 1524) <= 5 and abs(cls_anchor[0][1] - 720) <= 6
+
+
+def test_scrollbar_detection_and_scroll_to_top_before_scan(tmp_path: Path) -> None:
+    """Mid-scrolled Servant Box, CE Box, and Filter Modal must be dragged/swiped back to top."""
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+    base = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+
+    # Filter modal scrollbar: top y=159..245 vs scrolled y=420..510
+    f_modal_top = _draw_scrollbar_thumb(base, x1=1688, x2=1720, y1=159, y2=245)
+    f_modal_mid = _draw_scrollbar_thumb(base, x1=1688, x2=1720, y1=420, y2=510)
+    assert vision.is_filter_modal_at_top(f_modal_top) is True
+    assert vision.is_filter_modal_at_top(f_modal_mid) is False
+
+    # Servant Box scrollbar: top y=280..350 vs mid y=432..495
+    f_svt_top = _draw_scrollbar_thumb(base, x1=1844, x2=1875, y1=280, y2=350)
+    f_svt_mid = _draw_scrollbar_thumb(base, x1=1844, x2=1875, y1=432, y2=495)
+    assert vision.is_box_scrolled_to_top(f_svt_top, is_ce=False) is True
+    assert vision.is_box_scrolled_to_top(f_svt_mid, is_ce=False) is False
+
+    # CE Box scrollbar: top y=548..582 vs mid y=740..780 vs bottom y=1000..1042
+    f_ce_top = _draw_scrollbar_thumb(base, x1=1845, x2=1876, y1=548, y2=582)
+    f_ce_mid = _draw_scrollbar_thumb(base, x1=1845, x2=1876, y1=740, y2=780)
+    f_ce_bot = _draw_scrollbar_thumb(base, x1=1845, x2=1876, y1=1000, y2=1042)
+    assert vision.is_box_scrolled_to_top(f_ce_top, is_ce=True) is True
+    assert vision.is_box_scrolled_to_top(f_ce_mid, is_ce=True) is False
+    assert vision.is_box_scrolled_to_bottom(f_ce_mid, is_ce=True) is False
+    assert vision.is_box_scrolled_to_bottom(f_ce_bot, is_ce=True) is True
+
+    # Builder _scroll_box_to_top drags the scrollbar thumb directly to track top (y=278)
+    driver = _ScriptedDriver([f_svt_mid, f_svt_top])
+    builder = TeamFormationBuilder(driver, cache)
+    builder._scroll_box_to_top(TeamSyncConfig(action_delay_sec=0.01), is_ce=False)
+    assert len(driver.swipes) == 1
+    sx1, sy1, sx2, sy2 = driver.swipes[0]
+    assert 1840 <= sx1 <= 1880 and sx1 == sx2
+    assert sy1 > 430 and sy2 <= 285
+
+
+def test_apply_box_filter_clears_active_orange_filter_and_selects_rarity_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Active orange filter must be reset even with no rarity/class, and rarity tapped before class."""
+    from backend.core.vision.ocr import LocalOcrEngine
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    base = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+
+    # Active orange 'フィルター' button at box_filter_btn ROI (1370, 145, 1545, 240)
+    f_orange_box = base.copy()
+    cv2.rectangle(f_orange_box, (1390, 165), (1530, 225), (20, 130, 245), -1)  # bright orange BGR
+    vision = TeamVision(mapper, cache)
+    assert vision.is_box_filter_active(f_orange_box) is True
+    assert vision.is_box_filter_active(base) is False
+
+    # Case 1: active orange filter + rarity=None, class_key=None -> still opens modal & resets!
+    f_modal_top = _draw_scrollbar_thumb(base, x1=1688, x2=1720, y1=159, y2=245)
+    driver_clear = _ScriptedDriver([f_orange_box, f_modal_top])
+    builder_clear = TeamFormationBuilder(driver_clear, cache)
+    monkeypatch.setattr(builder_clear.team_vision, "is_filter_modal_open", lambda _f: True)
+    builder_clear._apply_box_filter(
+        class_key=None, rarity=None, cfg=TeamSyncConfig(action_delay_sec=0.01)
+    )
+    # Taps: filter_btn, reset_btn, confirm_btn (no stray rarity/class/bond taps)
+    assert len(driver_clear.taps) == 3
+
+    # Case 2: rarity=5 + class_key="caster" with OCR -> rarity MUST be tapped BEFORE class!
+    top_boxes = [
+        ("レアリティ", (740, 75, 900, 105), 0.99),
+        ("★5", (215, 170, 295, 204), 0.99),       # abs (395, 362)
+        ("キャスター", (1325, 405, 1445, 445), 0.99),  # abs (1525, 600)
+    ]
+    monkeypatch.setattr(LocalOcrEngine, "is_available", classmethod(lambda cls, server="JP": True))
+    monkeypatch.setattr(
+        LocalOcrEngine, "read_boxes", classmethod(lambda cls, img, server="JP": top_boxes)
+    )
+    driver_order = _ScriptedDriver([f_orange_box, f_modal_top])
+    builder_order = TeamFormationBuilder(driver_order, cache)
+    monkeypatch.setattr(builder_order.team_vision, "is_filter_modal_open", lambda _f: True)
+    builder_order._apply_box_filter(
+        class_key="caster", rarity=5, cfg=TeamSyncConfig(action_delay_sec=0.01)
+    )
+    # Taps order: [0]=filter_btn, [1]=reset_btn, [2]=★5 (x≈395,y≈362), [3]=Caster (x≈1525,y≈600), [4]=confirm
+    assert len(driver_order.taps) == 5
+    rar_tap, cls_tap = driver_order.taps[2], driver_order.taps[3]
+    assert 370 <= rar_tap[0] <= 420 and 345 <= rar_tap[1] <= 380
+    assert 1500 <= cls_tap[0] <= 1550 and 580 <= cls_tap[1] <= 620
+
+
+def test_ce_box_scan_budget_and_transient_unchanged_resilience(tmp_path: Path) -> None:
+    """CE Box scan defaults to 80 scrolls and survives 2 transient unchanged frames before aborting."""
+    assert TeamSyncConfig().max_ce_box_scrolls >= 80
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    ce_path = _write_synthetic_patch(tmp_path / "assets" / "ce_deep.png", seed=123, cool_palette=True)
+    cache.upsert_entity("equip", 9409830, "JP", {"id": 9409830, "rarity": 5})
+    cache.upsert_asset("equip", 9409830, "equip_face", "equip_1", "http://example/ce.png", ce_path)
+    ce_img = load_image(ce_path)
+    assert ce_img is not None
+
+    f_team = _make_team_frame(mapper, support_slot=3)
+    f_box_p1 = np.full((1080, 1920, 3), 25, dtype=np.uint8)
+    # Target CE appears only AFTER 2 transient identical frames (lag/dropped swipe)!
+    f_box_hit = f_box_p1.copy()
+    f_box_hit[600:728, 360:488] = ce_img
+    cv2.circle(f_box_hit, (476, 714), 14, (0, 220, 255), -1)  # MLB gold star
+
+    # Sequence: tap slot -> enter CE box (f_box_p1); swipe1 -> f_box_p1 (unchanged #1);
+    # swipe2 -> f_box_p1 (unchanged #2); swipe3 (firm!) -> f_box_hit -> tap CE -> return f_team
+    driver = _ScriptedDriver([f_team, f_box_p1, f_box_p1, f_box_p1, f_box_hit, f_team])
+    builder = TeamFormationBuilder(driver, cache)
+    res = builder._pick_ce_by_id_for_slot(
+        0,
+        9409830,
+        "白雪と共に",
+        require_mlb=True,
+        cfg=TeamSyncConfig(
+            use_box_filter=False,
+            action_delay_sec=0.01,
+            screen_wait_timeout_sec=1.0,
+        ),
+    )
+    assert res == "ok"
