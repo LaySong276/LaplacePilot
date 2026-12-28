@@ -988,18 +988,50 @@ def test_find_ce_filter_bond_button_handles_jp_oov_kanji_and_rejects_bond_ce_kin
     assert hit_cn[1].startswith("CN:")
     assert 400 <= hit_cn[0][0] <= 500 and 515 <= hit_cn[0][1] <= 555
 
-    # 2) Even if CN returns empty, JP OOV single-kanji fallback ('綿アップ') still hits cleanly!
-    def _jp_only_oov(_cls, _img, server="JP"):
+    # 2) Combat-buff screens WITHOUT reward-bonus siblings (including '件アップ' or 2-line
+    #    wrapped '強化成功' + '率アップ' / '特定条' + '件アップ') must NEVER false-match!
+    def _combat_only_oov(_cls, _img, server="JP"):
         if server == "CN":
             return []
-        return [("ATKアップ", (200, 200, 400, 240), 0.99), ("綿アップ", (210, 340, 420, 380), 0.91)]
+        return [
+            ("ATKアップ", (200, 200, 400, 240), 0.99),
+            ("件アップ", (210, 340, 420, 380), 0.91),
+            ("強化成功", (520, 300, 720, 330), 0.96),
+            ("率アップ", (520, 336, 720, 366), 0.95),
+            ("特定条", (840, 300, 1020, 330), 0.93),
+            ("件アップ", (840, 336, 1020, 366), 0.92),
+        ]
 
-    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_jp_only_oov))
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_combat_only_oov))
+    assert vision.find_ce_filter_bond_button(frame) is None
+
+    # 3) When a Reward-Bonus sibling ('QPアップ' / 'マスターEXPアップ') IS on the same screen,
+    #    standalone JP OOV '綿アップ' / '件アップ' matches cleanly and logs the sibling anchor!
+    def _jp_oov_with_reward_anchor(_cls, _img, server="JP"):
+        if server == "CN":
+            return []
+        return [
+            ("QPアップ", (520, 340, 720, 380), 0.98),
+            ("綿アップ", (210, 340, 420, 380), 0.91),
+        ]
+
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_jp_oov_with_reward_anchor))
     hit_jp = vision.find_ce_filter_bond_button(frame)
     assert hit_jp is not None
-    assert hit_jp[1] == "JP:綿アップ"
+    assert hit_jp[1].startswith("JP:綿アップ")
+    assert "QPアップ" in hit_jp[1]
 
-    # 3) Top '種別' section containing '絆礼装' (or even truncated '絆') must NEVER match!
+    # 4) Clipped button peeking at bottom modal border (abs_cy=860 > safe_y2) must NOT be clicked
+    def _clipped_bottom_edge(_cls, _img, server="JP"):
+        return [
+            ("QPアップ", (520, 665, 720, 700), 0.98),
+            ("絆アップ", (210, 665, 420, 700), 0.96),  # abs_cy = 175 + 682 = 857 (clipped!)
+        ]
+
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_clipped_bottom_edge))
+    assert vision.find_ce_filter_bond_button(frame) is None
+
+    # 5) Top '種別' section containing '絆礼装' (or even truncated '絆') must NEVER match!
     def _kind_section(_cls, _img, server="JP"):
         return [
             ("種別", (740, 160, 880, 195), 0.99),
@@ -1074,3 +1106,77 @@ def test_mlb_ce_slots_prioritized_first_and_non_mlb_never_steals_equipped_mlb(
     assert 540 <= res_mlb.match.click_pos[0] <= 668
     assert res_mlb.match.is_mlb is True
     assert res_mlb.match.is_in_party is False
+
+
+def test_ce_matching_rejects_color_mismatched_card_and_deduplicates_bond_scan(
+    tmp_path: Path,
+) -> None:
+    """Color-mismatched cards (e.g. dark-red Black Grail vs bright Holmes) must be rejected everywhere."""
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+
+    # Create a bright warm/blue Holmes-like 150x68 equipFace template (CE #9403990)
+    rng = np.random.default_rng(9403990)
+    base_pat = rng.integers(0, 60, size=(17, 38), dtype=np.uint8)
+    pat = cv2.resize(base_pat, (150, 68), interpolation=cv2.INTER_NEAREST)
+    holmes = np.zeros((68, 150, 3), dtype=np.uint8)
+    holmes[:, :, 0] = np.clip(175 + pat, 0, 255)  # bright blue
+    holmes[:, :, 1] = np.clip(165 + pat, 0, 255)  # bright green
+    holmes[:, :, 2] = np.clip(150 + pat, 0, 255)  # bright red (warm cream/blue)
+    cv2.rectangle(holmes, (12, 8), (138, 60), (235, 220, 190), 3)
+
+    # Create an adversarial dark-crimson Black-Grail-like card with IDENTICAL edge correlation
+    # (linear affine shift in BGR -> TM_CCOEFF_NORMED ≈ 1.0, yet completely wrong color!)
+    black_grail = np.zeros_like(holmes)
+    black_grail[:, :, 0] = np.clip(15 + (pat // 3), 0, 255)   # almost no blue
+    black_grail[:, :, 1] = np.clip(12 + (pat // 3), 0, 255)   # almost no green
+    black_grail[:, :, 2] = np.clip(85 + pat, 0, 255)          # dark crimson red
+    cv2.rectangle(black_grail, (12, 8), (138, 60), (20, 18, 130), 3)
+
+    # Also register a near-twin bond CE (#9408800) to test Cross-CE Spatial NMS deduplication
+    holmes_path = tmp_path / "assets" / "holmes.png"
+    holmes_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(holmes_path), holmes)
+    cache.upsert_entity("equip", 9403990, "JP", {"id": 9403990, "rarity": 5})
+    cache.upsert_asset("equip", 9403990, "equip_face", "equip_1", "http://local/h", holmes_path)
+
+    twin = np.clip(holmes.astype(np.int16) - 8, 0, 255).astype(np.uint8)
+    twin_path = tmp_path / "assets" / "twin.png"
+    cv2.imwrite(str(twin_path), twin)
+    cache.upsert_entity("equip", 9408800, "JP", {"id": 9408800, "rarity": 5})
+    cache.upsert_asset("equip", 9408800, "equip_face", "equip_1", "http://local/t", twin_path)
+
+    # 1) CE Box containing ONLY the dark-crimson Black Grail at 1.85x scale
+    bg_scaled = cv2.resize(black_grail, (round(150 * 1.85), round(68 * 1.85)))
+    frame_bg = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    frame_bg[560 : 560 + bg_scaled.shape[0], 200 : 200 + bg_scaled.shape[1]] = bg_scaled
+
+    assert vision.find_ce_in_box(frame_bg, 9403990).match is None
+    found_bg, _ = vision.scan_bond_ces_on_page(frame_bg, [9403990, 9408800])
+    assert found_bg == []
+
+    # 2) Team Formation verification also rejects Black Grail equipped on Slot 4
+    bg_team = cv2.resize(black_grail, (round(150 * 1.65), round(68 * 1.65)))
+    team_bg = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    sx4 = vision.battle_vision.TEAM_SLOT_X[4] + 10
+    team_bg[660 : 660 + bg_team.shape[0], sx4 : sx4 + bg_team.shape[1]] = bg_team
+    ok_bg, _ = vision.battle_vision.verify_team_ce(team_bg, 4, 9403990)
+    assert ok_bg is False
+
+    # 3) Real Holmes card (and a uniformly dimmed equipped Holmes) MUST match, and Cross-CE NMS
+    #    must emit at most 1 CE per physical card slot (choosing the exact #9403990 over #9408800)!
+    h_scaled = cv2.resize(holmes, (round(150 * 1.85), round(68 * 1.85)))
+    frame_ok = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    frame_ok[560 : 560 + h_scaled.shape[0], 200 : 200 + h_scaled.shape[1]] = h_scaled
+    # Dimmed (55%) real Holmes copy in another column
+    frame_ok[560 : 560 + h_scaled.shape[0], 600 : 600 + h_scaled.shape[1]] = (
+        h_scaled.astype(np.float32) * 0.55
+    ).astype(np.uint8)
+
+    hit_box = vision.find_ce_in_box(frame_ok, 9403990)
+    assert hit_box.match is not None
+    found_ok, _ = vision.scan_bond_ces_on_page(frame_ok, [9403990, 9408800])
+    # 2 physical cards -> exactly 2 detections (NOT 4!), both assigned to the true #9403990!
+    assert len(found_ok) == 2
+    assert all(f.ce_id == 9403990 for f in found_ok)

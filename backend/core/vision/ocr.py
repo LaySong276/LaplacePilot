@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 _PREFIX_RE = re.compile(r"^(?:サーヴァント|从者|從者)\s*")
 _PUNCT_RE = re.compile(r"[\s・･·　〔〕\[\]()（）／/「」『』【】<>＜＞\-－—–~〜_.,、。:：!！?？&＆]+")
 _COST_FRAC_RE = re.compile(r"(\d{1,3})\s*[/／|lI]\s*(\d{2,3})")
+_SLOT_COST_PAIR_RE = re.compile(r"(\d{1,2})\s*[+＋]\s*(\d{1,2})")
 
 
 def parse_cost_fraction(text: str) -> tuple[int, int] | None:
@@ -33,6 +34,19 @@ def parse_cost_fraction(text: str) -> tuple[int, int] | None:
         # Valid FGO party cost ceiling is typically 25..150 (allow generous 20..200)
         if 20 <= mx <= 200 and 0 <= cur <= 260:
             return cur, mx
+    return None
+
+
+def parse_slot_cost_pair(text: str) -> tuple[int, int] | None:
+    """Parse a Team Formation card's `svt_cost+ce_cost` string (e.g. '16+12', '7+0')."""
+    if not text:
+        return None
+    norm = unicodedata.normalize("NFKC", text).strip()
+    for match in _SLOT_COST_PAIR_RE.finditer(norm):
+        svt_c = int(match.group(1))
+        ce_c = int(match.group(2))
+        if 0 <= svt_c <= 20 and 0 <= ce_c <= 16:
+            return svt_c, ce_c
     return None
 
 
@@ -332,6 +346,35 @@ class LocalOcrEngine:
                 parsed3 = parse_cost_fraction(text)
                 if parsed3 is not None:
                     return parsed3
+        return None
+
+    @classmethod
+    def read_slot_cost_pair(
+        cls, roi_bgr: np.ndarray, server: ServerRegion = "JP"
+    ) -> tuple[int, int] | None:
+        """Read `(svt_cost, ce_cost)` from a Team card's bottom COST row (e.g. 'COST 16+12')."""
+        if roi_bgr is None or roi_bgr.size == 0:
+            return None
+        boxes = cls.read_boxes(roi_bgr, server=server)
+        for text, _rect, _score in boxes:
+            parsed = parse_slot_cost_pair(text)
+            if parsed is not None:
+                return parsed
+        if boxes:
+            joined = " ".join(t for t, _, _ in boxes)
+            parsed = parse_slot_cost_pair(joined)
+            if parsed is not None:
+                return parsed
+        txt, _ = cls.read_line(roi_bgr, server=server)
+        parsed = parse_slot_cost_pair(txt)
+        if parsed is not None:
+            return parsed
+        prep = _preprocess_cost_roi(roi_bgr)
+        if prep is not None:
+            txt2, _ = cls.read_line(prep, server=server)
+            parsed2 = parse_slot_cost_pair(txt2)
+            if parsed2 is not None:
+                return parsed2
         return None
 
     @classmethod

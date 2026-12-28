@@ -15,6 +15,7 @@ from backend.core.atlas.cache import AtlasCacheStore
 from backend.core.device.mapper import CoordinateMapper, Rect
 from backend.core.vision.matcher import (
     DetectionBox,
+    ce_color_similarity,
     crop_roi,
     load_image,
     match_template,
@@ -982,10 +983,10 @@ class BattleVision:
         if not ce_paths:
             return True, 1.0
 
-        # 6 Team Formation cards (exact 3 Starting + 3 Sub X anchors); CE box sits at y = 665..885 (1080p)
+        # 6 Team Formation cards (exact 3 Starting + 3 Sub X anchors); CE box sits at y = 640..790 (1080p)
         vx1 = max(0, self.TEAM_SLOT_X[slot] - 15)
         vx2 = min(1920, self.TEAM_SLOT_X[slot] + 300)
-        roi_rect = self.mapper.map_rect((vx1, 665, vx2, 885), "center")
+        roi_rect = self.mapper.map_rect((vx1, 635, vx2, 865), "center")
         roi_raw = crop_roi(frame, roi_rect)
         scale = self.mapper.metrics.scale
         if roi_raw.size == 0 or scale <= 0:
@@ -999,7 +1000,7 @@ class BattleVision:
         else:
             roi = roi_raw
 
-        best_score = 0.0
+        best_combined = 0.0
         for p in ce_paths.values():
             tpl = load_image(p)
             if tpl is None:
@@ -1009,14 +1010,18 @@ class BattleVision:
             crop = tpl[int(h * 0.12) : int(h * 0.82), int(w * 0.10) : int(w * 0.78)]
             for sc in (1.65, 1.50, 1.80, 1.35, 1.95):
                 hit = match_template(roi, crop, threshold=0.25, scale=sc)
-                if hit is not None:
-                    best_score = max(best_score, float(hit[0]))
-                    if best_score >= 0.72:
-                        return True, round(best_score, 3)
-            if best_score >= 0.62:
-                return True, round(best_score, 3)
+                if hit is None:
+                    continue
+                cc = float(hit[0])
+                lx1, ly1, lx2, ly2 = hit[1]
+                patch = roi[ly1:ly2, lx1:lx2]
+                color_sim = ce_color_similarity(patch, crop, allow_dimmed=False)
+                combined = 0.55 * cc + 0.45 * color_sim
+                best_combined = max(best_combined, combined)
+                if cc >= 0.70 and color_sim >= 0.68 and combined >= 0.72:
+                    return True, round(best_combined, 3)
 
-        return best_score >= 0.62, round(best_score, 3)
+        return False, round(best_combined, 3)
 
     # ------------------------------------------------------------------
     # 2. Wave / Round Detection

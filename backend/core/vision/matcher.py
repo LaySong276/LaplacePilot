@@ -194,6 +194,44 @@ def match_template_all(
     return hits
 
 
+def ce_color_similarity(
+    patch: np.ndarray,
+    template: np.ndarray,
+    *,
+    allow_dimmed: bool = True,
+) -> float:
+    """Compute BGR MAE color similarity (0..1) between a matched CE patch and its template.
+
+    When `allow_dimmed=True` and the patch is uniformly darkened (e.g. an '装備中' CE card in
+    FGO's CE Box), also evaluates brightness-normalized RGB channels so real dimmed copies pass
+    while hue-mismatched cards (such as dark-red Black Grail vs bright Holmes) are still rejected.
+    """
+    if patch is None or template is None or patch.size == 0 or template.size == 0:
+        return 0.0
+    ph, pw = patch.shape[:2]
+    th, tw = template.shape[:2]
+    if ph < 2 or pw < 2 or th < 2 or tw < 2:
+        return 0.0
+    interp = cv2.INTER_AREA if (pw <= tw and ph <= th) else cv2.INTER_LINEAR
+    tpl_res = cv2.resize(template, (pw, ph), interpolation=interp).astype(np.float32)
+    p_f = patch.astype(np.float32)
+
+    raw_mae = float(np.mean(np.abs(p_f - tpl_res)))
+    raw_sim = max(0.0, 1.0 - raw_mae / 128.0)
+    if not allow_dimmed:
+        return raw_sim
+
+    p_mean = float(p_f.mean())
+    t_mean = float(tpl_res.mean())
+    if p_mean >= 18.0 and t_mean > 0.0 and p_mean < t_mean * 0.80:
+        gain = min(2.2, max(1.0, t_mean / p_mean))
+        norm_p = np.clip(p_f * gain, 0.0, 255.0)
+        norm_mae = float(np.mean(np.abs(norm_p - tpl_res)))
+        norm_sim = max(0.0, 1.0 - norm_mae / 128.0)
+        return max(raw_sim, norm_sim)
+    return raw_sim
+
+
 def compute_dhash(image: np.ndarray, hash_size: int = 8) -> int:
     """Compute a 64-bit difference hash for fast portrait/narrow-figure comparison."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image

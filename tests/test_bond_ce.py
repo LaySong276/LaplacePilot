@@ -6,6 +6,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.api.app import create_app
@@ -556,3 +557,40 @@ def test_empty_slot_live_servants_change_optimal_ce_and_ascension_replaces_trait
     )
     assert res_ident.assignments[0].ce.ce_id == 9408060
     assert round(res_ident.total_bond_gain) == 600
+
+
+def test_parse_slot_cost_pair_and_unknown_ce_freed_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Team card 'COST svt+ce' parsing and visual CE-occupied fallback for freed COST."""
+    from backend.core.device.mapper import CoordinateMapper
+    from backend.core.engine.team_builder import TeamVision
+    from backend.core.vision.ocr import LocalOcrEngine, parse_slot_cost_pair
+
+    assert parse_slot_cost_pair("COST 16+12") == (16, 12)
+    assert parse_slot_cost_pair("消耗值 7+0") == (7, 0)
+    assert parse_slot_cost_pair("12＋9") == (12, 9)
+    assert parse_slot_cost_pair("0") is None
+
+    cache = AtlasCacheStore(tmp_path / "idx.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+
+    # Empty gray CE box vs vivid equipped CE box
+    frame = np.full((1080, 1920, 3), 48, dtype=np.uint8)
+    assert vision.is_team_ce_slot_equipped(frame, 4) is False
+
+    rng = np.random.default_rng(42)
+    sx4 = vision.battle_vision.TEAM_SLOT_X[4]
+    ce_art = rng.integers(30, 240, size=(120, 240, 3), dtype=np.uint8)
+    ce_art[:, :, 0] = 220
+    frame[655:775, sx4 + 20 : sx4 + 260] = ce_art
+    assert vision.is_team_ce_slot_equipped(frame, 4) is True
+
+    # OCR reading '16+12' on Slot 4 card returns exact CE cost 12
+    monkeypatch.setattr(
+        LocalOcrEngine,
+        "read_boxes",
+        classmethod(lambda cls, img, server="JP": [("16+12", (10, 5, 110, 35), 0.99)]),
+    )
+    assert vision.read_team_slot_ce_cost(frame, 4) == 12

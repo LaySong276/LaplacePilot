@@ -35,6 +35,7 @@ from backend.core.engine.bond_ce import (
 from backend.core.laplace.models import BattlePlan, TeamMember
 from backend.core.vision.matcher import (
     DetectionBox,
+    ce_color_similarity,
     crop_roi,
     load_image,
     match_template,
@@ -900,7 +901,7 @@ class TeamVision:
         *,
         require_mlb: bool = False,
         exclude_in_party: bool = False,
-        threshold: float = 0.72,
+        threshold: float = 0.76,
     ) -> BoxSearchOutcome:
         """Search cached `equip_face` templates of `ce_id` across the CE Box grid."""
         outcome = BoxSearchOutcome()
@@ -943,19 +944,25 @@ class TeamVision:
 
             for crop, is_top_band in crops:
                 scales = (1.85, 2.05, 1.65, 1.35) if is_top_band else scale_candidates
+                min_cc = max(threshold, 0.78) if is_top_band else threshold
+                min_color = 0.72 if is_top_band else 0.70
+                min_combined = 0.77 if is_top_band else 0.75
                 for sc in scales:
                     hits = match_template_all(
                         grid_roi,
                         crop,
-                        threshold=max(0.45, threshold - 0.15),
+                        threshold=max(0.45, min_cc - 0.15),
                         scale=base_scale * sc,
                         max_hits=8,
                     )
                     for score, local_rect in hits:
-                        outcome.best_raw_score = max(outcome.best_raw_score, score)
-                        if score < threshold:
-                            continue
                         abs_rect = _offset_rect(grid_rect, local_rect)
+                        patch = crop_roi(frame, abs_rect)
+                        color_sim = ce_color_similarity(patch, crop, allow_dimmed=True)
+                        combined = 0.55 * float(score) + 0.45 * color_sim
+                        outcome.best_raw_score = max(outcome.best_raw_score, combined)
+                        if score < min_cc or color_sim < min_color or combined < min_combined:
+                            continue
                         is_equipped = self._is_ce_equipped_in_box(
                             frame, abs_rect, matched_top_band=is_top_band
                         )
@@ -972,7 +979,7 @@ class TeamVision:
                         cand = BoxMatch(
                             click_pos=(cx, cy),
                             rect=abs_rect,
-                            score=score,
+                            score=combined,
                             variant_key=variant_key,
                             is_in_party=is_equipped,
                             is_mlb=is_mlb,
@@ -983,14 +990,14 @@ class TeamVision:
                     best_match is not None
                     and not best_match.is_in_party
                     and (require_mlb or not best_match.is_mlb)
-                    and best_match.score >= 0.84
+                    and best_match.score >= 0.85
                 ):
                     break
             if (
                 best_match is not None
                 and not best_match.is_in_party
                 and (require_mlb or not best_match.is_mlb)
-                and best_match.score >= 0.84
+                and best_match.score >= 0.85
             ):
                 break
 
@@ -1177,15 +1184,116 @@ class TeamVision:
         return LocalOcrEngine.read_cost_fraction(patch, server=self.server)
 
     @staticmethod
+    def _merge_filter_modal_button_boxes(
+        boxes: list[tuple[str, Rect, float]], scale: float
+    ) -> list[tuple[str, Rect, float]]:
+        """Merge stacked 2-line OCR boxes inside the same FGO filter button before classification.
+
+        In FGO's 4-column filter modal, long effect labels wrap onto 2 lines (e.g. '強化成功' +
+        '率アップ' or '絆ポイント' + '獲得量アップ'). Merging lines inside the same button
+        prevents wrapped Line-2 fragments ('率アップ', '量アップ', '件アップ') from masquerading
+        as standalone 4-char '<kanji>アップ' labels, and centers the tap coordinate on the button.
+        """
+        if len(boxes) <= 1:
+            return list(boxes)
+        ordered = sorted(boxes, key=lambda b: (b[1][1], b[1][0]))
+        max_dx = max(24, round(125 * scale))
+        max_gap_y = max(10, round(28 * scale))
+        max_cy_dist = max(20, round(58 * scale))
+
+        merged: list[tuple[str, Rect, float]] = []
+        used = [False] * len(ordered)
+        for i, (txt_i, rect_i, sc_i) in enumerate(ordered):
+            if used[i]:
+                continue
+            used[i] = True
+            cur_txt = txt_i
+            x1, y1, x2, y2 = rect_i
+            cur_sc = sc_i
+            # Iteratively attach at most 1-2 directly-below stacked lines in the same button
+            for _ in range(2):
+                cx_cur = (x1 + x2) // 2
+                cy_cur = (y1 + y2) // 2
+                best_j: int | None = None
+                best_dy = 10**9
+                for j in range(i + 1, len(ordered)):
+                    if used[j]:
+                        continue
+                    _txt_j, rj, _sc_j = ordered[j]
+                    cx_j = (rj[0] + rj[2]) // 2
+                    cy_j = (rj[1] + rj[3]) // 2
+                    gap_y = rj[1] - y2
+                    dy_c = cy_j - cy_cur
+                    if (
+                        abs(cx_j - cx_cur) <= max_dx
+                        and -round(10 * scale) <= gap_y <= max_gap_y
+                        and 0 < dy_c <= max_cy_dist
+                        and dy_c < best_dy
+                    ):
+                        best_dy = dy_c
+                        best_j = j
+                if best_j is None:
+                    break
+                used[best_j] = True
+                txt_j, rj, sc_j = ordered[best_j]
+                cur_txt = f"{cur_txt}{txt_j}"
+                x1 = min(x1, rj[0])
+                y1 = min(y1, rj[1])
+                x2 = max(x2, rj[2])
+                y2 = max(y2, rj[3])
+                cur_sc = min(cur_sc, sc_j)
+            merged.append((cur_txt, (x1, y1, x2, y2), cur_sc))
+        return merged
+
+    @staticmethod
+    def _is_reward_bonus_anchor(text: str) -> bool:
+        """Return True for sibling reward-bonus buttons next to '絆アップ' in FGO's CE Filter."""
+        cleaned = (
+            unicodedata.normalize("NFKC", text or "")
+            .strip()
+            .replace(" ", "")
+            .replace("\u3000", "")
+            .lower()
+        )
+        if not cleaned:
+            return False
+        return any(
+            kw in cleaned
+            for kw in (
+                "qp",
+                "マスターexp",
+                "マスタexp",
+                "魔術礼装exp",
+                "魔術礼装",
+                "フレンドポイント",
+                "フレンドp",
+                "fpアップ",
+                "fp獲得",
+                "ドロップ",
+                "御主经验",
+                "魔术礼装经验",
+                "友情点",
+                "掉落",
+            )
+        )
+
+    @staticmethod
     def _is_bond_up_filter_label(
         text: str, *, allow_jp_oov_kanji: bool = False
     ) -> bool:
         """Return True for FGO CE filter '絆アップ / 牵绊提升' (excluding servant '絆礼装').
 
         Note: `japan_PP-OCRv3_rec_infer.onnx` omits the kanji '絆' from its character dictionary,
-        so callers query both `CN` (ch_PP-OCRv4, which includes '絆'/'绊') and `JP` models.
+        so callers query both `CN` (ch_PP-OCRv4, which includes '绊') and `JP` models, gating
+        JP OOV single-kanji fallback strictly on reward-bonus sibling anchors.
         """
-        cleaned = (text or "").strip().replace(" ", "").replace("\u3000", "").lower()
+        cleaned = (
+            unicodedata.normalize("NFKC", text or "")
+            .strip()
+            .replace(" ", "")
+            .replace("\u3000", "")
+            .lower()
+        )
         if not cleaned:
             return False
         # Explicitly reject '絆礼装 / 羁绊礼装 / 牵绊礼装' (Lv10 servant-exclusive CEs) & headers
@@ -1229,18 +1337,59 @@ class TeamVision:
             )
 
         # Fallback for JP PP-OCRv3 where '絆' is OOV and substituted by 1 visually-similar kanji
-        # (e.g. '絆アップ' -> '綿アップ' / '紳アップ' / '経アップ' / '半アップ' / '絆ポイント' -> '綿ポイント').
-        if allow_jp_oov_kanji and len(cleaned) in (4, 5, 6):
-            for suffix in ("アップ", "ポイント"):
+        # (e.g. '絆アップ' -> '綿アップ' / '紳アップ' / '件アップ', or '絆ポイント獲得量アップ').
+        # Callers MUST only enable `allow_jp_oov_kanji` when a Reward-Bonus sibling button
+        # ('QP', 'マスターEXP', '魔術礼装EXP', 'フレンドポイント', 'ドロップ') is nearby!
+        if allow_jp_oov_kanji:
+            combat_stat_kanji = frozenset(
+                "攻防体命星宝毒呪焼率量性力度数値能効威耐特倍強弱条無必回復即死毎被与自味敵獲得増減全装礼"
+            )
+            for suffix in (
+                "ポイント獲得量アップ",
+                "ポイントアップ",
+                "獲得量アップ",
+                "獲得アップ",
+                "ポイント",
+                "アップ",
+            ):
                 if cleaned.endswith(suffix):
                     prefix = cleaned[: -len(suffix)]
                     if (
                         len(prefix) == 1
                         and "\u4e00" <= prefix <= "\u9fff"
-                        and prefix not in ("攻", "防", "体", "命", "星", "宝", "毒", "呪", "焼")
+                        and prefix not in combat_stat_kanji
                     ):
                         return True
         return False
+
+    def is_filter_button_blue(self, frame: np.ndarray, pt: tuple[int, int]) -> bool:
+        """Return True if the FGO filter toggle around `pt` shows the unselected blue button fill."""
+        scale = max(0.2, self.mapper.metrics.scale)
+        rx = max(8, round(46 * scale))
+        ry = max(6, round(24 * scale))
+        patch = crop_roi(frame, (pt[0] - rx, pt[1] - ry, pt[0] + rx, pt[1] + ry))
+        if patch.size == 0:
+            return False
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        blue = (
+            (hsv[:, :, 0] >= 92)
+            & (hsv[:, :, 0] <= 132)
+            & (hsv[:, :, 1] >= 75)
+            & (hsv[:, :, 2] >= 70)
+        )
+        return float(blue.mean()) >= 0.25
+
+    def is_filter_button_selected(self, frame: np.ndarray, pt: tuple[int, int]) -> bool:
+        """Return True if the FGO filter toggle around `pt` shows the selected bright-white fill."""
+        scale = max(0.2, self.mapper.metrics.scale)
+        rx = max(8, round(46 * scale))
+        ry = max(6, round(24 * scale))
+        patch = crop_roi(frame, (pt[0] - rx, pt[1] - ry, pt[0] + rx, pt[1] + ry))
+        if patch.size == 0:
+            return False
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        white = (hsv[:, :, 1] <= 62) & (hsv[:, :, 2] >= 185)
+        return float(white.mean()) >= 0.30
 
     def find_ce_filter_bond_button(
         self, frame: np.ndarray
@@ -1265,40 +1414,74 @@ class TeamVision:
                 )
 
         # 2) Bilingual offline RapidOCR text box detection inside the filter modal body.
-        # On JP, query `CN` (ch_PP-OCRv4) FIRST because `japan_PP-OCRv3` does NOT contain the
-        # kanji '絆' in its dictionary, then fall back to `JP` with OOV single-kanji matching.
+        # Merge 2-line wrapped button texts before classification, enforce a safe clickable Y band
+        # (avoiding clipped top/bottom modal borders), and strictly gate JP OOV kanji fallback on
+        # visible Reward-Bonus sibling buttons ('QP', 'マスターEXP', '魔術礼装EXP', 'FP', 'ドロップ').
         mh = modal_roi.shape[0]
         body_y1 = int(mh * 0.14)
         body_y2 = int(mh * 0.84)
         body_roi = modal_roi[body_y1:body_y2, :]
         if body_roi.size > 0:
             scale = max(0.2, self.mapper.metrics.scale)
+            safe_y1 = modal_rect[1] + round(168 * scale)
+            safe_y2 = modal_rect[3] - round(192 * scale)
             ocr_servers: tuple[ServerRegion, ...] = (
                 ("CN", "JP") if self.server == "JP" else ("CN",)
             )
+            cached_merged: dict[ServerRegion, list[tuple[str, Rect, float]]] = {}
+            kind_header_cy: int | None = None
+            reward_anchors: list[tuple[int, str]] = []
+
             for ocr_srv in ocr_servers:
-                boxes = LocalOcrEngine.read_boxes(body_roi, server=ocr_srv)
-                if not boxes:
+                raw_boxes = LocalOcrEngine.read_boxes(body_roi, server=ocr_srv)
+                if not raw_boxes:
                     continue
-                # Guard against matching a truncated '絆礼装' inside the top '種別 / 种类' section
-                kind_header_cy: int | None = None
-                for text, rect, _score in boxes:
+                merged_boxes = self._merge_filter_modal_button_boxes(raw_boxes, scale)
+                cached_merged[ocr_srv] = merged_boxes
+
+                for text, rect, _score in merged_boxes:
+                    cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
                     cleaned = self._clean_filter_ocr_text(text)
                     if cleaned in ("種別", "种别", "种类", "種類", "礼装种类"):
-                        kind_header_cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
-                        break
+                        kind_header_cy = cy
+                    if self._is_reward_bonus_anchor(text):
+                        reward_anchors.append((cy, text))
 
-                allow_oov = self.server == "JP" and ocr_srv == "JP"
-                for text, rect, _score in boxes:
+                # Pass 1: exact '絆 / 绊 / 牵绊 / 羁绊' match (safe across both CN & JP models)
+                for text, rect, _score in merged_boxes:
                     cx = modal_rect[0] + (rect[0] + rect[2]) // 2
                     cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
+                    if not (safe_y1 <= cy <= safe_y2):
+                        continue
                     if (
                         kind_header_cy is not None
                         and kind_header_cy < cy <= kind_header_cy + round(260 * scale)
                     ):
                         continue
-                    if self._is_bond_up_filter_label(text, allow_jp_oov_kanji=allow_oov):
+                    if self._is_bond_up_filter_label(text, allow_jp_oov_kanji=False):
                         return (cx, cy), f"{ocr_srv}:{text}"
+
+            # Pass 2: JP OOV fallback ONLY when a Reward-Bonus sibling anchor is visible nearby
+            if self.server == "JP" and reward_anchors and "JP" in cached_merged:
+                max_anchor_dy = round(260 * scale)
+                for text, rect, _score in cached_merged["JP"]:
+                    cx = modal_rect[0] + (rect[0] + rect[2]) // 2
+                    cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
+                    if not (safe_y1 <= cy <= safe_y2):
+                        continue
+                    if (
+                        kind_header_cy is not None
+                        and kind_header_cy < cy <= kind_header_cy + round(260 * scale)
+                    ):
+                        continue
+                    near_anchor = next(
+                        (lbl for ay, lbl in reward_anchors if abs(cy - ay) <= max_anchor_dy),
+                        None,
+                    )
+                    if near_anchor is None:
+                        continue
+                    if self._is_bond_up_filter_label(text, allow_jp_oov_kanji=True):
+                        return (cx, cy), f"JP:{text} [邻近:{near_anchor}]"
 
         # 3) Optional explicit YAML fallback point if configured
         if "ce_filter_bond_btn" in self.mapper.layout.get("points", {}):
@@ -1750,6 +1933,44 @@ class TeamVision:
                 best_cid = cid
         return best_cid
 
+    def read_team_slot_ce_cost(self, frame: np.ndarray, slot: int) -> int | None:
+        """OCR the equipped CE's COST from Team slot `slot`'s bottom COST row ('COST 16+12')."""
+        if not (0 <= slot < 6) or self.mapper.metrics.scale <= 0:
+            return None
+        vx1 = max(0, self.battle_vision.TEAM_SLOT_X[slot] - 4)
+        vx2 = min(1920, self.battle_vision.TEAM_SLOT_X[slot] + 292)
+        roi_rect = self.mapper.map_rect((vx1, 875, vx2, 932), "center")
+        patch = crop_roi(frame, roi_rect)
+        if patch.size == 0:
+            return None
+        pair = LocalOcrEngine.read_slot_cost_pair(patch, server=self.server)
+        return None if pair is None else pair[1]
+
+    def is_team_ce_slot_equipped(self, frame: np.ndarray, slot: int) -> bool:
+        """Return True if Team slot `slot`'s CE box shows equipped CE art (not empty placeholder)."""
+        if not (0 <= slot < 6) or self.mapper.metrics.scale <= 0:
+            return False
+        vx1 = max(0, self.battle_vision.TEAM_SLOT_X[slot] + 15)
+        vx2 = min(1920, self.battle_vision.TEAM_SLOT_X[slot] + 270)
+        roi_rect = self.mapper.map_rect((vx1, 650, vx2, 780), "center")
+        roi_raw = crop_roi(frame, roi_rect)
+        if roi_raw.size == 0:
+            return False
+        scale = self.mapper.metrics.scale
+        if abs(scale - 1.0) > 1e-3:
+            roi = cv2.resize(
+                roi_raw,
+                (max(8, round(roi_raw.shape[1] / scale)), max(8, round(roi_raw.shape[0] / scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            roi = roi_raw
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        sat_mean = float(hsv[:, :, 1].mean())
+        edge_mean = float(cv2.Canny(gray, 50, 150).mean())
+        return sat_mean >= 24.0 and edge_mean >= 18.0
+
     def read_team_slot_servant_name_candidates(
         self, frame: np.ndarray, slot: int
     ) -> list[str]:
@@ -1899,9 +2120,13 @@ class TeamVision:
         frame: np.ndarray,
         candidate_ce_ids: list[int],
         *,
-        threshold: float = 0.72,
+        threshold: float = 0.78,
     ) -> tuple[list[ScannedOwnedCe], list[DetectionBox]]:
-        """Scan one filtered CE Box grid page and return all visible bond CE copies."""
+        """Scan one filtered CE Box grid page and return all visible bond CE copies.
+
+        Enforces both template correlation (`TM_CCOEFF_NORMED`) AND BGR color/MAE similarity
+        plus cross-CE spatial NMS so each physical CE card matches at most one true bond CE.
+        """
         rois_cfg = self.mapper.layout.get("rois", {})
         grid_roi_name = "ce_box_grid" if "ce_box_grid" in rois_cfg else "box_grid"
         grid_rect = self.mapper.get_roi(grid_roi_name)
@@ -1910,9 +2135,9 @@ class TeamVision:
         if grid_roi.size == 0 or base_scale <= 0:
             return [], []
 
-        found: list[ScannedOwnedCe] = []
-        boxes: list[DetectionBox] = []
         scale_candidates = (1.85, 2.05, 1.65, 1.35, 1.0)
+        # Collect per-CE hits, then run global cross-CE spatial NMS so one card cannot match 2 CEs
+        all_candidates: list[tuple[float, int, Rect, bool, bool]] = []
 
         for ce_id in candidate_ce_ids:
             ce_paths = self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face")
@@ -1939,16 +2164,24 @@ class TeamVision:
                     )
                 for crop, is_top_band in crops:
                     scales = (1.85, 2.05, 1.65, 1.35) if is_top_band else scale_candidates
+                    min_cc = max(threshold, 0.78) if is_top_band else threshold
+                    min_color = 0.74 if is_top_band else 0.72
+                    min_combined = 0.78 if is_top_band else 0.76
                     for sc in scales:
                         hits = match_template_all(
                             grid_roi,
                             crop,
-                            threshold=threshold,
+                            threshold=min_cc,
                             scale=base_scale * sc,
                             max_hits=6,
                         )
                         for score, local_rect in hits:
                             abs_rect = _offset_rect(grid_rect, local_rect)
+                            patch = crop_roi(frame, abs_rect)
+                            color_sim = ce_color_similarity(patch, crop, allow_dimmed=True)
+                            combined = 0.55 * float(score) + 0.45 * color_sim
+                            if color_sim < min_color or combined < min_combined:
+                                continue
                             # Deduplicate overlapping boxes from multiple scales/crops
                             cx = (abs_rect[0] + abs_rect[2]) // 2
                             cy = (abs_rect[1] + abs_rect[3]) // 2
@@ -1960,43 +2193,73 @@ class TeamVision:
                                     cy - hcy
                                 ) < max(36, (abs_rect[3] - abs_rect[1]) // 2):
                                     dup_idx = hi
-                                    if score > h_sc:
+                                    if combined > h_sc:
                                         is_mlb = self._check_ce_mlb_star(
                                             frame, abs_rect, matched_top_band=is_top_band
                                         )
-                                        is_eq = self._is_dimmed_in_party(crop_roi(frame, abs_rect))
-                                        ce_hits[hi] = (score, abs_rect, is_mlb, is_eq)
+                                        is_eq = self._is_ce_equipped_in_box(
+                                            frame, abs_rect, matched_top_band=is_top_band
+                                        )
+                                        ce_hits[hi] = (combined, abs_rect, is_mlb, is_eq)
                                     break
                             if dup_idx is None:
                                 is_mlb = self._check_ce_mlb_star(
                                     frame, abs_rect, matched_top_band=is_top_band
                                 )
-                                is_eq = self._is_dimmed_in_party(crop_roi(frame, abs_rect))
-                                ce_hits.append((score, abs_rect, is_mlb, is_eq))
-                    if ce_hits and max(h[0] for h in ce_hits) >= 0.84:
+                                is_eq = self._is_ce_equipped_in_box(
+                                    frame, abs_rect, matched_top_band=is_top_band
+                                )
+                                ce_hits.append((combined, abs_rect, is_mlb, is_eq))
+                    if ce_hits and max(h[0] for h in ce_hits) >= 0.86:
                         break
-                if ce_hits and max(h[0] for h in ce_hits) >= 0.84:
+                if ce_hits and max(h[0] for h in ce_hits) >= 0.86:
                     break
 
-            for score, abs_rect, is_mlb, is_eq in ce_hits:
-                found.append(
-                    ScannedOwnedCe(
-                        ce_id=ce_id,
-                        is_mlb=is_mlb,
-                        is_equipped=is_eq,
-                        score=score,
-                    )
+            for combined, abs_rect, is_mlb, is_eq in ce_hits:
+                all_candidates.append((combined, ce_id, abs_rect, is_mlb, is_eq))
+
+        # Global cross-CE spatial NMS: keep only the best-matching bond CE per physical card slot
+        all_candidates.sort(key=lambda item: item[0], reverse=True)
+        accepted: list[tuple[float, int, Rect, bool, bool]] = []
+        for cand in all_candidates:
+            _sc, _cid, rect, _mlb, _eq = cand
+            cx = (rect[0] + rect[2]) // 2
+            cy = (rect[1] + rect[3]) // 2
+            cw = max(1, rect[2] - rect[0])
+            ch = max(1, rect[3] - rect[1])
+            overlaps = False
+            for _, _, a_rect, _, _ in accepted:
+                acx = (a_rect[0] + a_rect[2]) // 2
+                acy = (a_rect[1] + a_rect[3]) // 2
+                if abs(cx - acx) < max(42, round(cw * 0.6)) and abs(cy - acy) < max(
+                    42, round(ch * 0.6)
+                ):
+                    overlaps = True
+                    break
+            if not overlaps:
+                accepted.append(cand)
+
+        found: list[ScannedOwnedCe] = []
+        boxes: list[DetectionBox] = []
+        for score, ce_id, abs_rect, is_mlb, is_eq in accepted:
+            found.append(
+                ScannedOwnedCe(
+                    ce_id=ce_id,
+                    is_mlb=is_mlb,
+                    is_equipped=is_eq,
+                    score=score,
                 )
-                tag = " MLB" if is_mlb else ""
-                boxes.append(
-                    DetectionBox(
-                        label=f"Bond CE #{ce_id}{tag}",
-                        rect=abs_rect,
-                        score=score,
-                        category="ui",
-                        color_bgr=COLOR_BOX_MATCH,
-                    )
+            )
+            tag = " MLB" if is_mlb else ""
+            boxes.append(
+                DetectionBox(
+                    label=f"Bond CE #{ce_id}{tag}",
+                    rect=abs_rect,
+                    score=score,
+                    category="ui",
+                    color_bgr=COLOR_BOX_MATCH,
                 )
+            )
 
         return found, boxes
 
@@ -3230,18 +3493,35 @@ class TeamFormationBuilder:
         bond_clicked = False
         prev_modal_sig: np.ndarray | None = None
         unchanged_streak = 0
-        for modal_scroll in range(12):
+        for modal_scroll in range(16):
             if self._stop_event.is_set():
                 return False
             cur_modal = modal_frame if modal_scroll == 0 else self.device.capture()
             hit = self.team_vision.find_ce_filter_bond_button(cur_modal)
             if hit is not None:
                 (bx, by), label = hit
-                self._emit("log", f"礼装筛选器命中「{label}」，已勾选羁绊加成词条")
+                was_blue = self.team_vision.is_filter_button_blue(cur_modal, (bx, by))
                 self.device.tap(bx, by)
-                self._sleep(cfg.action_delay_sec)
-                bond_clicked = True
-                break
+                self._sleep(max(0.40, cfg.action_delay_sec))
+                toggled_ok = True
+                if was_blue:
+                    after_tap = self.device.capture()
+                    if not self.team_vision.is_filter_button_selected(after_tap, (bx, by)):
+                        # Retry once if the first tap was swallowed by modal scroll deceleration
+                        self.device.tap(bx, by)
+                        self._sleep(max(0.40, cfg.action_delay_sec))
+                        after_tap = self.device.capture()
+                        toggled_ok = self.team_vision.is_filter_button_selected(
+                            after_tap, (bx, by)
+                        )
+                if toggled_ok:
+                    self._emit("log", f"礼装筛选器命中「{label}」，已勾选羁绊加成词条")
+                    bond_clicked = True
+                    break
+                self._emit(
+                    "log",
+                    f"点击「{label}」({bx},{by}) 后按钮未变为选中态，继续翻页定位「絆アップ」",
+                )
             if modal_scroll > 0 and self.team_vision.is_filter_modal_at_top(cur_modal):
                 break
             cur_sig = self.team_vision.grid_signature(cur_modal, roi_name="box_filter_modal")
@@ -3252,10 +3532,10 @@ class TeamFormationBuilder:
             else:
                 unchanged_streak = 0
             prev_modal_sig = cur_sig
-            if modal_scroll < 11:
-                # Swipe finger DOWN to scroll the modal list UPWARD half a screen at a time
-                sx, sy1 = self.device.mapper.map_point((960, 320), "center")
-                _, sy2 = self.device.mapper.map_point((960, 720), "center")
+            if modal_scroll < 15:
+                # Swipe finger DOWN to scroll the modal list UPWARD ~1/3 screen so no row skips safe zone
+                sx, sy1 = self.device.mapper.map_point((960, 340), "center")
+                _, sy2 = self.device.mapper.map_point((960, 680), "center")
                 self.device.swipe(sx, sy1, sx, sy2, duration_ms=420)
                 self._sleep(max(0.45, cfg.action_delay_sec))
 
@@ -3443,6 +3723,14 @@ class TeamFormationBuilder:
                                     ce_cost = rc
                                 break
                         freed_target_cost += ce_cost
+                else:
+                    # Target slot may hold an unknown non-bond CE (e.g. event CE or Black Grail):
+                    # read exact CE COST from the card's 'COST svt+ce' row, else check visual CE box.
+                    ocr_ce_cost = self.team_vision.read_team_slot_ce_cost(team_frame, slot)
+                    if ocr_ce_cost is not None:
+                        freed_target_cost += ocr_ce_cost
+                    elif self.team_vision.is_team_ce_slot_equipped(team_frame, slot):
+                        freed_target_cost += 12
             else:
                 if detected_cid is not None:
                     excluded_ce_ids.append(detected_cid)
