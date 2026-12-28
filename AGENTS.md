@@ -95,18 +95,28 @@ npm.cmd --prefix frontend run build
 - `docs: ...` — 文档与规范更新
 - `refactor:` / `chore:` / `test:` — 重构、杂项与测试
 
-### 4.2 两阶段安全发布流程（严禁跳过草稿直接公开）
-由于线上旧版客户端会自动轮询 GitHub `/releases/latest` 并弹窗提示更新，**严禁未经实测直接公开 Publish Release**。
-
-所有发布必须严格遵循 **两阶段发布协议**（完整命令与检查清单见 Skill [github-release](./.agents/skills/github-release/SKILL.md) 及 [docs/RELEASE.md](./docs/RELEASE.md)）：
+### 4.2 两阶段安全发布流程（常规草稿测试流程）
+由于线上旧版客户端会自动轮询 GitHub `/releases/latest` 并弹窗提示更新，常规发版（未明确要求「推全量」时）默认遵循 **两阶段发布协议**（完整命令与检查清单见 Skill [github-release](./.agents/skills/github-release/SKILL.md) 及 [docs/RELEASE.md](./docs/RELEASE.md)）：
 
 1. **阶段一：云端草稿构建（Draft Release）**
-   - 同步版本号 → 通过全部本地质量门禁 → 提交并推送 `main` 与 annotated tag `vX.Y.Z`。
-   - `.github/workflows/release-draft.yml` 自动在 `windows-latest` 构建独立版并创建 **`draft: true`** 的草稿 Release（附带 `LaplacePilot-vX.Y.Z-win64.zip`）与 Actions Artifact。
+   - 同步版本号 → 通过全部本地质量门禁 → 提交本地变更，使用 `.\.venv\Scripts\python.exe scripts/release_full.py --draft-only` 推送 `main` 与 `vX.Y.Z` 并等待草稿构建完成。
    - 验证 `/releases/latest` 仍停留在上一正式版，通知用户下载草稿包做本机实测。
 2. **阶段二：用户确认后一键转正发布（Promote to Latest）**
-   - 收到用户明确确认发布指令后，撰写中文 Release Notes 并推送临时 annotated tag `publish-vX.Y.Z`（推完即删本地临时 tag）。
-   - `.github/workflows/publish-draft.yml` 自动将带 `.zip` 的最新草稿转正为公开 Latest Release、清理同版本冗余旧草稿并删除远端临时 tag。
-   - 调用 `backend.core.updater.check_github_update()` 实测验证「旧版本检测到更新 + 新版本无更新」，确认全链路可用后交付结果。
+   - 收到用户明确确认后，执行固定发布脚本将带 `.zip` 的草稿转正为公开 Latest Release 并完成线上自动更新验活。
 
-> 当用户要求「发版 / 构建测试包 / 打草稿 / 发布 GitHub Release / 转正发布」时，必须读取并严格执行 `.agents/skills/github-release/SKILL.md`。
+### 4.3 「推全量」一键全量发布指令（对本工作区所有新旧会话常驻生效）
+在本工作区内，当用户发送 **「推全量」** 时，即明确代表：**将当前版本全量公开发布到 GitHub（无需在对话中再次确认）**。执行时必须严格遵守以下规范：
+
+1. **本地准备（全沙箱内完成）**：
+   - 如尚未提交或需要递增版本，先完成 3.3 节版本号四处同步、第 2 节全部本地质量门禁（`ruff`、`pytest`、`npm run build`）以及本地 `git commit`；
+   - 如需自定义中文 Release Notes，写入已被 `.gitignore` 忽略的 `data/release_notes.md`（若不写则由脚本自动依据提交历史生成）。
+2. **唯一固定联网发布命令（严禁手写多行 PowerShell）**：
+   - **严禁**再拼接包含 `$git`、`$reg`、`$env:`、`$notes` 或动态版本号的多行 PowerShell 命令（此类动态命令会破坏客户端的「始终允许」前缀匹配，导致每次发版重复弹审批框）。
+   - 必须直接且仅执行以下固定单行命令完成全部联网步骤（GitHub 登录态校验 → 推送 `main` 与 `vX.Y.Z` → 等待草稿构建 → 推送 `publish-vX.Y.Z` 转正 → 清理临时 tag → 线上自动更新闭环验活）：
+     ```powershell
+     .\.venv\Scripts\python.exe scripts/release_full.py
+     ```
+3. **鉴权失败立即停止**：
+   - 脚本会自动检测系统代理与 GitHub 推送登录态（`GIT_TERMINAL_PROMPT=0`）；若登录态异常会自动中止，如实回报错误并请用户检查 Git / GitHub Desktop 登录态即可。
+
+> 当用户要求「推全量 / 发版 / 构建测试包 / 打草稿 / 发布 GitHub Release / 转正发布」时，必须读取并严格执行 `.agents/skills/github-release/SKILL.md`。
