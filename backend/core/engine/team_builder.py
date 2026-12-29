@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 import unicodedata
@@ -650,6 +651,26 @@ class TeamVision:
                 return "servant"
 
         return "unknown"
+
+    def is_servant_box_screen(self, frame: np.ndarray) -> bool:
+        """Return True strictly for Servant Box ('サーヴァント選択 / 从者选择'), NOT Servant Detail."""
+        scale = self.mapper.metrics.scale
+        tpl = self._ui_tpl("team_box_servant.png")
+        if tpl is not None:
+            roi = crop_roi(frame, self.mapper.get_roi("box_header_title"))
+            if match_template(roi, tpl, threshold=0.76, scale=scale) is not None:
+                return True
+        if not LocalOcrEngine.is_available(self.server):
+            return False
+        title_roi = crop_roi(frame, self.mapper.get_roi("box_header_title"))
+        title_txt, _ = LocalOcrEngine.read_line(title_roi, server=self.server)
+        if any(k in title_txt for k in ("詳細", "详情", "詳情")):
+            return False
+        if any(k in title_txt for k in ("選択", "选择", "選擇")):
+            return True
+        filter_roi = crop_roi(frame, self.mapper.get_roi("box_filter_btn"))
+        filter_txt, _ = LocalOcrEngine.read_line(filter_roi, server=self.server)
+        return any(k in filter_txt for k in ("フィルター", "筛选", "篩選"))
 
     def is_filter_modal_open(self, frame: np.ndarray) -> bool:
         """Detect whether the Box Filter modal ('フィルター / 筛选') is currently open."""
@@ -2049,8 +2070,8 @@ class TeamVision:
                 best_cid = cid
         return best_cid
 
-    def read_team_slot_ce_cost(self, frame: np.ndarray, slot: int) -> int | None:
-        """OCR the equipped CE's COST from Team slot `slot`'s bottom COST row ('COST 16+12')."""
+    def read_team_slot_cost_pair(self, frame: np.ndarray, slot: int) -> tuple[int, int] | None:
+        """OCR `(svt_cost, ce_cost)` from Team slot `slot`'s bottom COST row ('COST 16+12')."""
         if not (0 <= slot < 6) or self.mapper.metrics.scale <= 0:
             return None
         vx1 = max(0, self.battle_vision.TEAM_SLOT_X[slot] - 4)
@@ -2059,7 +2080,11 @@ class TeamVision:
         patch = crop_roi(frame, roi_rect)
         if patch.size == 0:
             return None
-        pair = LocalOcrEngine.read_slot_cost_pair(patch, server=self.server)
+        return LocalOcrEngine.read_slot_cost_pair(patch, server=self.server)
+
+    def read_team_slot_ce_cost(self, frame: np.ndarray, slot: int) -> int | None:
+        """OCR the equipped CE's COST from Team slot `slot`'s bottom COST row ('COST 16+12')."""
+        pair = self.read_team_slot_cost_pair(frame, slot)
         return None if pair is None else pair[1]
 
     def is_team_ce_slot_equipped(self, frame: np.ndarray, slot: int) -> bool:
@@ -2143,6 +2168,324 @@ class TeamVision:
                     candidates.insert(0, joined)
         return candidates
 
+    def _learned_portraits_dir(self) -> Path:
+        return self.atlas_cache.db_path.parent / "team_portraits" / self.server.lower()
+
+    def _extract_team_portrait_crop(self, frame: np.ndarray, slot: int) -> np.ndarray | None:
+        """Extract a normalized 118x155 portrait interior crop for Team slot `0..5`."""
+        if not (0 <= slot < 6) or self.mapper.metrics.scale <= 0:
+            return None
+        vx1 = max(0, self.battle_vision.TEAM_SLOT_X[slot] + 24)
+        vx2 = min(1920, self.battle_vision.TEAM_SLOT_X[slot] + 260)
+        roi_rect = self.mapper.map_rect((vx1, 265, vx2, 575), "center")
+        crop = crop_roi(frame, roi_rect)
+        if crop.size == 0 or crop.shape[0] < 20 or crop.shape[1] < 20:
+            return None
+        return cv2.resize(crop, (118, 155), interpolation=cv2.INTER_AREA)
+
+    def save_learned_team_portrait(self, frame: np.ndarray, slot: int, svt_id: int) -> Path | None:
+        """Persist a Team card portrait crop for `svt_id` so future runs recognize it in ~5ms."""
+        crop = self._extract_team_portrait_crop(frame, slot)
+        if crop is None or svt_id <= 0:
+            return None
+        out_dir = self._learned_portraits_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"svt_{svt_id}.png"
+        ok, buf = cv2.imencode(".png", crop)
+        if not ok:
+            return None
+        out_path.write_bytes(buf.tobytes())
+        return out_path
+
+    def match_learned_team_portrait(
+        self,
+        frame: np.ndarray,
+        slot: int,
+        *,
+        excluded_svt_ids: set[int] | None = None,
+    ) -> tuple[int, float] | None:
+        """Match Team slot `slot` against previously learned Team card portraits (0 taps, ~5ms)."""
+        pdir = self._learned_portraits_dir()
+        if not pdir.is_dir():
+            return None
+        crop = self._extract_team_portrait_crop(frame, slot)
+        if crop is None:
+            return None
+        exclude_set = excluded_svt_ids or set()
+        # Use central 96x130 sub-patch for slight ±10px shift tolerance
+        tpl_w, tpl_h = 96, 130
+        best_sid: int | None = None
+        best_score = 0.0
+        for png in pdir.glob("svt_*.png"):
+            stem = png.stem
+            if not stem.startswith("svt_") or not stem[4:].isdigit():
+                continue
+            sid = int(stem[4:])
+            if sid in exclude_set:
+                continue
+            raw = np.fromfile(str(png), dtype=np.uint8)
+            if raw.size == 0:
+                continue
+            ref = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+            if ref is None or ref.shape[:2] != (155, 118):
+                continue
+            sub = ref[12 : 12 + tpl_h, 11 : 11 + tpl_w]
+            res = cv2.matchTemplate(crop, sub, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            if not np.isfinite(max_val) or float(max_val) < 0.86:
+                continue
+            x, y = max_loc
+            patch = crop[y : y + tpl_h, x : x + tpl_w]
+            color_sim = ce_color_similarity(patch, sub, allow_dimmed=False)
+            if color_sim < 0.82:
+                continue
+            combined = 0.55 * float(max_val) + 0.45 * color_sim
+            if combined > best_score:
+                best_score = combined
+                best_sid = sid
+                if best_score >= 0.96:
+                    break
+        return None if best_sid is None else (best_sid, round(best_score, 3))
+
+    @classmethod
+    def _detect_class_from_ocr_text(cls, text: str) -> str | None:
+        """Extract normalized FGO servant class key from JP/CN/EN OCR text if present."""
+        cleaned = cls._canonical_jp_class_ocr(text).lower()
+        if not cleaned:
+            return None
+        en_map = {
+            "saber": "saber",
+            "archer": "archer",
+            "lancer": "lancer",
+            "rider": "rider",
+            "caster": "caster",
+            "assassin": "assassin",
+            "berserker": "berserker",
+            "shielder": "shielder",
+            "ruler": "ruler",
+            "avenger": "avenger",
+            "mooncancer": "mooncancer",
+            "alterego": "alterego",
+            "foreigner": "foreigner",
+            "pretender": "pretender",
+            "beast": "beast",
+        }
+        for en_tok, ck in en_map.items():
+            if cleaned == en_tok or (len(en_tok) >= 5 and en_tok in cleaned):
+                return ck
+        for ck, labels in CLASS_FILTER_OCR_LABELS.items():
+            for lbl in labels:
+                norm_lbl = cls._canonical_jp_class_ocr(lbl).lower()
+                if cleaned == norm_lbl or (len(norm_lbl) >= 2 and norm_lbl in cleaned):
+                    return ck
+        return None
+
+    def read_team_slot_class_hint(self, frame: np.ndarray, slot: int) -> str | None:
+        """Best-effort OCR of the top-left class label on Team card `slot` (e.g. '騎兵', 'キャスター')."""
+        if not (0 <= slot < 6) or self.mapper.metrics.scale <= 0:
+            return None
+        if not LocalOcrEngine.is_available(self.server):
+            return None
+        vx1 = max(0, self.battle_vision.TEAM_SLOT_X[slot] - 4)
+        vx2 = min(1920, self.battle_vision.TEAM_SLOT_X[slot] + 155)
+        roi_rect = self.mapper.map_rect((vx1, 240, vx2, 330), "center")
+        patch = crop_roi(frame, roi_rect)
+        if patch.size == 0:
+            return None
+        for text, _rect, _score in LocalOcrEngine.read_boxes(patch, server=self.server):
+            ck = self._detect_class_from_ocr_text(text)
+            if ck is not None:
+                return ck
+        txt, _ = LocalOcrEngine.read_line(patch, server=self.server)
+        return self._detect_class_from_ocr_text(txt)
+
+    def read_servant_detail_identity(
+        self, frame: np.ndarray
+    ) -> tuple[list[str], str | None, int | None]:
+        """OCR `(name_candidates, detected_class, detected_cost)` from FGO's Servant Detail screen."""
+        scale = self.mapper.metrics.scale
+        if scale <= 0:
+            return [], None, None
+
+        # Right-panel upper header on 1920x1080 Servant Detail ('サーヴァント詳細 / 从者详情')
+        # holds class label + large official servant name + Lv/COST strip.
+        roi_rect = self.mapper.map_rect((680, 45, 1890, 355), "center")
+        roi_raw = crop_roi(frame, roi_rect)
+        if roi_raw.size == 0:
+            return [], None, None
+        if abs(scale - 1.0) > 1e-3:
+            roi = cv2.resize(
+                roi_raw,
+                (
+                    max(32, round(roi_raw.shape[1] / scale)),
+                    max(32, round(roi_raw.shape[0] / scale)),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            roi = roi_raw
+
+        noise_substrings = (
+            "サーヴァント詳細",
+            "サーヴァント",
+            "从者详情",
+            "從者詳情",
+            "ステータス",
+            "プロフィール",
+            "スキル",
+            "宝具",
+            "寶具",
+            "灵基",
+            "霊基",
+            "详情",
+            "詳細",
+            "status",
+            "profile",
+            "skill",
+            "class",
+        )
+        noise_prefixes = ("lv.", "lv", "hp", "atk", "cost", "exp", "next", "np", "★", "☆")
+
+        ocr_servers: tuple[ServerRegion, ...] = (
+            ("JP", "CN") if self.server == "JP" else ("CN",)
+        )
+        candidates: list[str] = []
+        detected_class: str | None = None
+        detected_cost: int | None = None
+
+        for ocr_srv in ocr_servers:
+            boxes = LocalOcrEngine.read_boxes(roi, server=ocr_srv)
+            if not boxes:
+                continue
+            boxes.sort(key=lambda item: (item[1][1] // 22, item[1][0]))
+
+            name_boxes: list[tuple[str, Rect]] = []
+            for text, rect, _score in boxes:
+                cleaned = unicodedata.normalize("NFKC", text or "").strip()
+                if not cleaned:
+                    continue
+                low = cleaned.lower()
+
+                m_cost = re.search(r"cost\s*[:：]?\s*(\d{1,2})\b", low)
+                if m_cost and detected_cost is None:
+                    c_val = int(m_cost.group(1))
+                    if 0 <= c_val <= 20:
+                        detected_cost = c_val
+
+                cls_hit = self._detect_class_from_ocr_text(cleaned)
+                if cls_hit is not None:
+                    if detected_class is None:
+                        detected_class = cls_hit
+                    # Pure class token (e.g. 'Saber', 'キャスター') is not a servant name
+                    if len(cleaned) <= 12:
+                        continue
+
+                if cleaned.isdigit() or re.fullmatch(r"[\d,/.\-+★☆%\s]+", cleaned):
+                    continue
+                if any(low.startswith(tok) for tok in noise_prefixes):
+                    continue
+                if any(bad in low for bad in noise_substrings):
+                    continue
+                # Servant name sits in the upper ~240px of this header ROI (above Lv/HP/ATK tabs)
+                if rect[1] <= 245:
+                    name_boxes.append((cleaned, rect))
+                if cleaned not in candidates:
+                    candidates.append(cleaned)
+
+            # Join same-line fragments or wrapped 2-line servant names
+            if len(name_boxes) >= 2:
+                for i in range(len(name_boxes) - 1):
+                    t1, r1 = name_boxes[i]
+                    t2, r2 = name_boxes[i + 1]
+                    if -42 <= (r2[1] - r1[3]) <= 52:
+                        joined = f"{t1}{t2}"
+                        if joined not in candidates:
+                            candidates.insert(0, joined)
+
+        return candidates, detected_class, detected_cost
+
+    def identify_servant_from_detail_screen(
+        self,
+        frame: np.ndarray,
+        slot: int,
+        *,
+        directory: dict[int, ServantDirectoryEntry],
+        preferred_class: str | None = None,
+        preferred_cost: int | None = None,
+        excluded_svt_ids: set[int] | None = None,
+    ) -> tuple[BondServantProfile | None, list[str]]:
+        """Identify the servant shown on FGO's Servant Detail screen against `directory`."""
+        cands, det_cls, det_cost = self.read_servant_detail_identity(frame)
+        eff_cls = det_cls or preferred_class
+        eff_cost = det_cost if det_cost is not None else preferred_cost
+        matched = match_servant_in_directory(
+            cands,
+            directory,
+            min_ratio=0.68,
+            preferred_class=eff_cls,
+            preferred_cost=eff_cost,
+            excluded_svt_ids=excluded_svt_ids,
+        )
+        if matched is None:
+            return None, cands
+        entry, _sim = matched
+        return (
+            BondServantProfile(
+                slot=slot,
+                svt_id=entry.svt_id,
+                name=entry.display_name,
+                cost=entry.cost,
+                trait_ids=frozenset(entry.trait_ids),
+                is_support=False,
+                from_empty_slot=True,
+                identified=True,
+            ),
+            cands,
+        )
+
+    def _build_profile_from_svt_id(
+        self,
+        slot: int,
+        svt_id: int,
+        *,
+        directory: dict[int, ServantDirectoryEntry] | None = None,
+    ) -> BondServantProfile:
+        regions: tuple[ServerRegion, ServerRegion] = (
+            ("CN", "JP") if self.server == "CN" else ("JP", "CN")
+        )
+        meta: dict[str, Any] = {}
+        svt_name = f"#{svt_id}"
+        for reg in regions:
+            ent = self.atlas_cache.get_entity("servant", svt_id, reg)
+            if ent is not None:
+                meta = ent.load_meta()
+                svt_name = ent.name_cn or ent.name or svt_name
+                break
+        entry = directory.get(svt_id) if directory else None
+        if entry is not None and svt_name == f"#{svt_id}":
+            svt_name = entry.display_name
+        trait_ids = (
+            extract_servant_trait_ids(meta, limit_count=4)
+            if meta
+            else (frozenset(entry.trait_ids) if entry else frozenset())
+        )
+        raw_cost = meta.get("cost")
+        cost = (
+            int(raw_cost)
+            if isinstance(raw_cost, int) and raw_cost >= 0
+            else (entry.cost if entry else 16)
+        )
+        return BondServantProfile(
+            slot=slot,
+            svt_id=svt_id,
+            name=svt_name,
+            cost=cost,
+            trait_ids=trait_ids,
+            is_support=False,
+            from_empty_slot=True,
+            identified=True,
+        )
+
     def identify_live_empty_slot_servant(
         self,
         frame: np.ndarray,
@@ -2151,30 +2494,22 @@ class TeamVision:
         directory: dict[int, ServantDirectoryEntry] | None = None,
         excluded_svt_ids: set[int] | None = None,
     ) -> BondServantProfile | None:
-        """Identify a live servant sitting in a plan-empty Team slot via OCR directory or cache."""
+        """Fast zero-tap identification of a live servant in a plan-empty Team slot.
+
+        1) Matches against previously learned Team card portraits (`team_portraits/{server}/`)
+           covering any ascension/costume in ~5ms.
+        2) Falls back to locally cached Atlas servant portraits in `AtlasCacheStore`.
+        (For completely unseen servants, callers open Servant Detail via long-press.)
+        """
         if not (0 <= slot < 6):
             return None
         exclude_set = excluded_svt_ids or set()
-        regions: tuple[ServerRegion, ServerRegion] = (
-            ("CN", "JP") if self.server == "CN" else ("JP", "CN")
-        )
 
-        # 1) Fast OCR name recognition against full ~489-servant Atlas directory (zero extra HTTP)
-        if directory:
-            ocr_cands = self.read_team_slot_servant_name_candidates(frame, slot)
-            matched = match_servant_in_directory(ocr_cands, directory, min_ratio=0.72)
-            if matched is not None:
-                entry, _sim = matched
-                return BondServantProfile(
-                    slot=slot,
-                    svt_id=entry.svt_id,
-                    name=entry.display_name,
-                    cost=entry.cost,
-                    trait_ids=frozenset(entry.trait_ids),
-                    is_support=False,
-                    from_empty_slot=True,
-                    identified=True,
-                )
+        # 1) Fast exact-ascension match against learned Team card portraits
+        learned = self.match_learned_team_portrait(frame, slot, excluded_svt_ids=exclude_set)
+        if learned is not None:
+            sid, _sc = learned
+            return self._build_profile_from_svt_id(slot, sid, directory=directory)
 
         # 2) Fallback: match portrait against locally cached servants in AtlasCacheStore
         cached_rows = self.atlas_cache.list_cached_entities()
@@ -2198,36 +2533,7 @@ class TeamVision:
                     break
 
         if best_sid is not None:
-            meta: dict[str, Any] = {}
-            svt_name = f"#{best_sid}"
-            for reg in regions:
-                ent = self.atlas_cache.get_entity("servant", best_sid, reg)
-                if ent is not None:
-                    meta = ent.load_meta()
-                    svt_name = ent.name_cn or ent.name or svt_name
-                    break
-            entry = directory.get(best_sid) if directory else None
-            trait_ids = (
-                extract_servant_trait_ids(meta, limit_count=4)
-                if meta
-                else (frozenset(entry.trait_ids) if entry else frozenset())
-            )
-            raw_cost = meta.get("cost")
-            cost = (
-                int(raw_cost)
-                if isinstance(raw_cost, int) and raw_cost >= 0
-                else (entry.cost if entry else 16)
-            )
-            return BondServantProfile(
-                slot=slot,
-                svt_id=best_sid,
-                name=svt_name,
-                cost=cost,
-                trait_ids=trait_ids,
-                is_support=False,
-                from_empty_slot=True,
-                identified=True,
-            )
+            return self._build_profile_from_svt_id(slot, best_sid, directory=directory)
 
         return None
 
@@ -3890,6 +4196,86 @@ class TeamFormationBuilder:
                 )
         return owned
 
+    def _close_servant_detail_to_team(self, detail_frame: np.ndarray, cfg: TeamSyncConfig) -> np.ndarray | None:
+        """Close FGO's Servant Detail (or accidental Servant Box) cleanly back to Team screen."""
+        close_pt = self.battle_vision.detect_top_left_close(detail_frame)
+        if close_pt is None:
+            close_pt = self.device.mapper.get_point("box_back_btn")
+        self.device.tap(*close_pt)
+        returned = self._wait_for_team_screen(min(3.5, cfg.screen_wait_timeout_sec))
+        if returned is not None:
+            return returned
+
+        # Retry fallback: check top-right modal close X or standard top-left close point
+        cur = self.device.capture()
+        alt_pt = (
+            self.battle_vision.detect_top_left_close(cur)
+            or self.battle_vision.detect_modal_close_x(cur)
+            or self.device.mapper.map_point((105, 68), "left")
+        )
+        self.device.tap(*alt_pt)
+        return self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+
+    def _inspect_empty_slot_via_detail(
+        self,
+        team_frame: np.ndarray,
+        slot: int,
+        cfg: TeamSyncConfig,
+        *,
+        directory: dict[int, ServantDirectoryEntry],
+        excluded_svt_ids: set[int],
+    ) -> tuple[BondServantProfile | None, list[str], np.ndarray]:
+        """Long-press Team slot `slot` to open Servant Detail, OCR exact official name, and cache portrait."""
+        if not directory or not LocalOcrEngine.is_available(self.team_vision.server):
+            return None, [], team_frame
+
+        cost_pair = self.team_vision.read_team_slot_cost_pair(team_frame, slot)
+        svt_cost = cost_pair[0] if cost_pair is not None else None
+        card_class = self.team_vision.read_team_slot_class_hint(team_frame, slot)
+        sx, sy = self.device.mapper.get_point("team_servant_slots", slot)
+
+        raw_cands: list[str] = []
+        matched_profile: BondServantProfile | None = None
+        cur_team = team_frame
+
+        for hold_ms in (900, 1150):
+            if self._stop_event.is_set():
+                break
+            self.device.swipe(sx, sy, sx, sy, duration_ms=hold_ms)
+            detail_frame = self._wait_leave_team_screen(min(2.5, cfg.screen_wait_timeout_sec))
+            if detail_frame is None:
+                continue
+
+            # Guard: if a laggy short hold opened Servant Box instead of Servant Detail, back out & retry
+            if self.team_vision.is_servant_box_screen(detail_frame):
+                bx, by = self.device.mapper.get_point("box_back_btn")
+                self.device.tap(bx, by)
+                back_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                if back_frame is not None:
+                    cur_team = back_frame
+                continue
+
+            # Let Servant Detail transition finish before OCR
+            self._sleep(max(0.30, cfg.action_delay_sec))
+            settled_detail = self.device.capture()
+            matched_profile, raw_cands = self.team_vision.identify_servant_from_detail_screen(
+                settled_detail,
+                slot,
+                directory=directory,
+                preferred_class=card_class,
+                preferred_cost=svt_cost,
+                excluded_svt_ids=excluded_svt_ids,
+            )
+            if matched_profile is not None:
+                self.team_vision.save_learned_team_portrait(cur_team, slot, matched_profile.svt_id)
+
+            returned = self._close_servant_detail_to_team(settled_detail, cfg)
+            if returned is not None:
+                cur_team = returned
+            break
+
+        return matched_profile, raw_cands, cur_team
+
     def _sync_optimal_bond_ces(
         self,
         plan: BattlePlan,
@@ -3936,18 +4322,38 @@ class TeamFormationBuilder:
                         directory=directory,
                         excluded_svt_ids=plan_svt_ids,
                     )
+                    via_detail = False
+                    detail_ocr_cands: list[str] = []
+                    if detected_svt is None and directory and not self._stop_event.is_set():
+                        detected_svt, detail_ocr_cands, team_frame = (
+                            self._inspect_empty_slot_via_detail(
+                                team_frame,
+                                slot,
+                                cfg,
+                                directory=directory,
+                                excluded_svt_ids=plan_svt_ids,
+                            )
+                        )
+                        via_detail = detected_svt is not None
                     live_empty_slot_servants[slot] = detected_svt
                     if detected_svt is not None:
+                        plan_svt_ids.add(detected_svt.svt_id)
+                        src_tag = "详情页识别并记住头像" if via_detail else "本地头像缓存命中"
                         self._emit(
                             "log",
-                            f"检视全队：识别到空位 {slot + 1} 号位蹭羁绊从者「{detected_svt.name}」，"
-                            "已纳入全特性羁绊计算",
+                            f"检视全队：识别到空位 {slot + 1} 号位蹭羁绊从者「{detected_svt.name}」"
+                            f"（{src_tag}），已纳入全特性羁绊计算",
                         )
                     else:
+                        ocr_hint = (
+                            f"，详情页 OCR：{' / '.join(detail_ocr_cands[:4])}"
+                            if detail_ocr_cands
+                            else ""
+                        )
                         self._emit(
                             "log",
-                            f"检视全队：检测到空位 {slot + 1} 号位有蹭羁绊从者（未识别具体名称），"
-                            "已按通用羁绊收益纳入计算",
+                            f"检视全队：检测到空位 {slot + 1} 号位有蹭羁绊从者"
+                            f"（未识别具体名称{ocr_hint}），已按通用羁绊收益纳入计算",
                         )
 
         # Skip any plan-empty target slot that currently has NO servant loaded in-game

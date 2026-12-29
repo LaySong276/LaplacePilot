@@ -1341,3 +1341,100 @@ def test_post_sync_action_stop_notify_and_auto_start_battle(
     assert r_err.status_code == 400  # no device connected, but config persisted
     reloaded = client.get(f"/api/plans/{saved_plan.plan_id}").json()
     assert reloaded["auto_team"]["post_sync_action"] == "start_battle"
+
+
+def test_empty_slot_servant_detail_long_press_class_disambiguation_and_learned_portrait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty-slot servants are identified via long-press Servant Detail OCR, disambiguated by class/cost, and cached."""
+    from backend.core.engine.bond_ce import ServantDirectoryEntry, match_servant_in_directory
+    from backend.core.vision.ocr import LocalOcrEngine
+
+    directory = {
+        100100: ServantDirectoryEntry(
+            100100, "アルトリア・ペンドラゴン", "阿尔托莉雅·潘德拉贡", "アルトリア・ペンドラゴン",
+            "saber", 5, 16, (100, 2001, 2002, 2795),
+        ),
+        302000: ServantDirectoryEntry(
+            302000, "アルトリア・ペンドラゴン", "阿尔托莉雅·潘德拉贡(枪)", "アルトリア・ペンドラゴン",
+            "lancer", 5, 16, (101, 102, 2001, 2002, 2795),
+        ),
+        504500: ServantDirectoryEntry(
+            504500, "アルトリア・キャスター", "阿尔托莉雅·卡斯特", "アルトリア・キャスター",
+            "caster", 5, 16, (104, 203, 302, 303),
+        ),
+    }
+
+    # 1) Class disambiguation picks Lancer Artoria (302000) over Saber Artoria (100100) despite identical name
+    hit_lancer = match_servant_in_directory(
+        ["アルトリア・ペンドラゴン"], directory, preferred_class="lancer", preferred_cost=16
+    )
+    assert hit_lancer is not None and hit_lancer[0].svt_id == 302000
+
+    # 2) is_servant_box_screen distinguishes Servant Detail ('サーヴァント詳細') vs Servant Box ('サーヴァント選択')
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+    monkeypatch.setattr(LocalOcrEngine, "is_available", classmethod(lambda cls, server="JP": True))
+
+    blank = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+    monkeypatch.setattr(
+        LocalOcrEngine, "read_line", classmethod(lambda cls, img, server="JP": ("サーヴァント詳細", 0.99))
+    )
+    assert vision.is_servant_box_screen(blank) is False
+    monkeypatch.setattr(
+        LocalOcrEngine, "read_line", classmethod(lambda cls, img, server="JP": ("サーヴァント選択", 0.99))
+    )
+    assert vision.is_servant_box_screen(blank) is True
+
+    # 3) End-to-end long-press inspection on Slot 4 -> Detail OCR identifies Lancer Artoria -> saves portrait
+    f_team = _make_team_frame(mapper, support_slot=2)
+    rng = np.random.default_rng(302000)
+    sx4 = vision.battle_vision.TEAM_SLOT_X[4]
+    svt_art = rng.integers(40, 230, size=(310, 236, 3), dtype=np.uint8)
+    cv2.circle(svt_art, (118, 120), 60, (240, 200, 90), -1)
+    f_team[265:575, sx4 + 24 : sx4 + 260] = svt_art
+
+    f_detail = np.full((1080, 1920, 3), 38, dtype=np.uint8)
+    monkeypatch.setattr(
+        LocalOcrEngine, "read_line", classmethod(lambda cls, img, server="JP": ("サーヴァント詳細", 0.99))
+    )
+
+    def _detail_boxes(_cls, img, server="JP"):
+        # Large header ROI (w > 600) is Servant Detail; small slot ROIs return COST / class hints
+        if img.shape[1] >= 600:
+            return [
+                ("Lancer", (100, 70, 240, 105), 0.99),
+                ("アルトリア・ペンドラゴン", (120, 130, 560, 175), 0.98),
+                ("COST 16", (120, 260, 260, 295), 0.99),
+            ]
+        return [("16+12", (10, 5, 110, 35), 0.99)]
+
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_detail_boxes))
+
+    # ScriptedDriver: initial f_team -> long-press swipe -> f_detail -> close tap -> f_team
+    driver = _ScriptedDriver([f_team, f_detail, f_team])
+    builder = TeamFormationBuilder(driver, cache)
+    profile, cands, returned_team = builder._inspect_empty_slot_via_detail(
+        f_team,
+        4,
+        TeamSyncConfig(action_delay_sec=0.01, screen_wait_timeout_sec=1.0),
+        directory=directory,
+        excluded_svt_ids=set(),
+    )
+    assert profile is not None
+    assert profile.svt_id == 302000
+    assert 101 in profile.trait_ids and 2795 in profile.trait_ids
+    assert cands
+    assert returned_team is f_team
+    # Verify a true stationary long-press (x1==x2, y1==y2) was sent on slot 4
+    assert len(driver.swipes) == 1
+    assert driver.swipes[0][0] == driver.swipes[0][2] and driver.swipes[0][1] == driver.swipes[0][3]
+
+    # 4) Next run: zero-tap identify_live_empty_slot_servant hits learned portrait cache immediately!
+    cached_hit = builder.team_vision.identify_live_empty_slot_servant(
+        f_team, 4, directory=directory, excluded_svt_ids=set()
+    )
+    assert cached_hit is not None
+    assert cached_hit.svt_id == 302000
+    assert cached_hit.name == "阿尔托莉雅·潘德拉贡(枪)"

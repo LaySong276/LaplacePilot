@@ -727,27 +727,65 @@ def match_servant_in_directory(
     directory: dict[int, ServantDirectoryEntry],
     *,
     min_ratio: float = 0.72,
+    preferred_class: str | None = None,
+    preferred_cost: int | None = None,
+    excluded_svt_ids: set[int] | None = None,
 ) -> tuple[ServantDirectoryEntry, float] | None:
-    """Fuzzy-match OCR text lines from a Team card against the full servant directory."""
+    """Fuzzy-match OCR text lines against the full servant directory with class/cost disambiguation.
+
+    Multiple FGO servants share the exact same name across classes (e.g. Artoria Saber/Archer/Lancer,
+    Tamamo Caster/Lancer, Medusa Rider/Lancer/Saber). When `preferred_class` or `preferred_cost` is
+    provided, evaluates all entries rather than early-returning on the first exact name hit.
+    """
     clean_texts = [t.strip() for t in ocr_candidates if t and t.strip()]
     if not clean_texts or not directory:
         return None
 
+    pref_cls = preferred_class.strip().lower() if preferred_class else None
+    exclude_set = excluded_svt_ids or set()
+    need_disambig = pref_cls is not None or preferred_cost is not None
+
     best_entry: ServantDirectoryEntry | None = None
-    best_score = 0.0
+    best_rank = (-1.0, -1.0)
+    best_sim = 0.0
     for entry in directory.values():
+        if entry.svt_id in exclude_set:
+            continue
         names = entry.candidate_names()
         if not names:
             continue
+        entry_best_sim = 0.0
         for text in clean_texts:
+            if len(text) < 2:
+                continue
             matched, sim = servant_name_matches(text, names, min_ratio=min_ratio)
-            if matched and sim > best_score:
-                best_score = sim
-                best_entry = entry
-                if best_score >= 0.999:
-                    return best_entry, best_score
+            if matched and sim > entry_best_sim:
+                entry_best_sim = sim
+        if entry_best_sim <= 0.0:
+            continue
+
+        adj = entry_best_sim
+        if pref_cls is not None and entry.class_name:
+            e_cls = entry.class_name.strip().lower()
+            if e_cls == pref_cls or (pref_cls == "beast" and "beast" in e_cls):
+                adj += 0.08
+            else:
+                adj -= 0.10
+        if preferred_cost is not None and entry.cost >= 0:
+            if entry.cost == preferred_cost:
+                adj += 0.04
+            elif entry.cost > 0:
+                adj -= 0.05
+
+        rank = (adj, entry_best_sim)
+        if rank > best_rank:
+            best_rank = rank
+            best_sim = entry_best_sim
+            best_entry = entry
+            if not need_disambig and best_sim >= 0.999:
+                return best_entry, best_sim
     if best_entry is not None:
-        return best_entry, best_score
+        return best_entry, best_sim
     return None
 
 
