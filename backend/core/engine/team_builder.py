@@ -1404,7 +1404,7 @@ class TeamVision:
         return float(blue.mean()) >= 0.25
 
     def is_filter_button_selected(self, frame: np.ndarray, pt: tuple[int, int]) -> bool:
-        """Return True if the FGO filter toggle around `pt` shows the selected bright-white fill."""
+        """Return True if the FGO filter toggle around `pt` shows selected bright-white or orange/gold fill."""
         scale = max(0.2, self.mapper.metrics.scale)
         rx = max(8, round(46 * scale))
         ry = max(6, round(24 * scale))
@@ -1412,8 +1412,253 @@ class TeamVision:
         if patch.size == 0:
             return False
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-        white = (hsv[:, :, 1] <= 62) & (hsv[:, :, 2] >= 185)
-        return float(white.mean()) >= 0.30
+        white = (hsv[:, :, 1] <= 68) & (hsv[:, :, 2] >= 180)
+        orange_gold = (hsv[:, :, 0] <= 40) & (hsv[:, :, 1] >= 85) & (hsv[:, :, 2] >= 170)
+        return float((white | orange_gold).mean()) >= 0.25
+
+    def is_filter_button_toggled_from_blue(
+        self, before_frame: np.ndarray, after_frame: np.ndarray, pt: tuple[int, int]
+    ) -> bool:
+        """Return True if tapping an unselected blue filter pill visibly toggled it ON."""
+        if self.is_filter_button_selected(after_frame, pt):
+            return True
+        if self.is_filter_button_blue(after_frame, pt):
+            return False
+        scale = max(0.2, self.mapper.metrics.scale)
+        rx = max(8, round(46 * scale))
+        ry = max(6, round(24 * scale))
+        rect = (pt[0] - rx, pt[1] - ry, pt[0] + rx, pt[1] + ry)
+        b_patch = crop_roi(before_frame, rect)
+        a_patch = crop_roi(after_frame, rect)
+        if b_patch.size == 0 or a_patch.size != b_patch.size:
+            return False
+        diff = float(np.abs(a_patch.astype(np.float32) - b_patch.astype(np.float32)).mean())
+        return diff >= 15.0
+
+    def is_bottom_right_loading_or_connecting(self, frame: np.ndarray) -> bool:
+        """Return True if bottom-right FGO 'Loading...' / 'Connecting...' or TIPS loading is visible."""
+        if self.battle_vision.is_stage(frame, "connecting") or self.battle_vision.is_stage(
+            frame, "loading"
+        ):
+            return True
+        if not LocalOcrEngine.is_available(self.server):
+            return False
+        br_rect = self.mapper.map_rect((1260, 955, 1915, 1078), "connecting")
+        br_roi = crop_roi(frame, br_rect)
+        if br_roi.size == 0:
+            return False
+        # Fast gate: bottom-right Loading/Connecting text always contains bright white glyphs
+        hsv = cv2.cvtColor(br_roi, cv2.COLOR_BGR2HSV)
+        if int(((hsv[:, :, 1] <= 75) & (hsv[:, :, 2] >= 195)).sum()) < 20:
+            return False
+        keywords = ("loading", "connecting", "通信中", "読み込み", "加载", "连接中", "载入")
+        for text, _rect, _score in LocalOcrEngine.read_boxes(br_roi, server=self.server):
+            low = unicodedata.normalize("NFKC", text or "").strip().lower()
+            if any(kw in low for kw in keywords):
+                return True
+        return False
+
+    @staticmethod
+    def is_transition_dark_frame(frame: np.ndarray) -> bool:
+        """Return True if the frame is a black/dim fade transition screen between FGO views."""
+        if frame is None or frame.size == 0:
+            return True
+        return float(frame.mean()) < 22.0
+
+    def detect_party_edit_button(self, frame: np.ndarray) -> tuple[int, int]:
+        """Locate the magenta 'パーティ編集 / 队伍编辑' button on Team Confirmation or Edit screen.
+
+        Automatically handles its horizontal shift between saved 'パーティ確認' (x≈561) and
+        unsaved 'パーティ編成' after servant edits (x≈518), while staying right of 'キャンセル'.
+        """
+        scale = max(0.2, self.mapper.metrics.scale)
+        # 1) OCR inside bottom toolbar right of 'キャンセル' (x=390..660, y=955..1075)
+        bar_rect = self.mapper.map_rect((390, 955, 660, 1075), "left")
+        bar_roi = crop_roi(frame, bar_rect)
+        if bar_roi.size > 0 and LocalOcrEngine.is_available(self.server):
+            for text, rect, _score in LocalOcrEngine.read_boxes(bar_roi, server=self.server):
+                cleaned = self._clean_filter_ocr_text(text)
+                if any(
+                    kw in cleaned
+                    for kw in ("パーティ編集", "編集", "队伍编辑", "编队编辑", "编成编辑")
+                ):
+                    abs_rect = _offset_rect(bar_rect, rect)
+                    return (
+                        (abs_rect[0] + abs_rect[2]) // 2,
+                        (abs_rect[1] + abs_rect[3]) // 2,
+                    )
+
+        # 2) Unique magenta/pink button contour inside (400, 960, 650, 1072)
+        pink_rect = self.mapper.map_rect((400, 960, 650, 1072), "left")
+        pink_roi = crop_roi(frame, pink_rect)
+        if pink_roi.size > 0:
+            hsv = cv2.cvtColor(pink_roi, cv2.COLOR_BGR2HSV)
+            pink_mask = (
+                ((hsv[:, :, 0] >= 150) | (hsv[:, :, 0] <= 5))
+                & (hsv[:, :, 1] >= 120)
+                & (hsv[:, :, 2] >= 120)
+            ).astype(np.uint8) * 255
+            contours, _ = cv2.findContours(pink_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            best_box: tuple[int, int, int, int] | None = None
+            best_area = 0
+            min_w = max(24, round(68 * scale))
+            min_h = max(20, round(50 * scale))
+            for cnt in contours:
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+                if bw >= min_w and bh >= min_h and (bw * bh) > best_area:
+                    best_area = bw * bh
+                    best_box = (bx, by, bw, bh)
+            if best_box is not None:
+                bx, by, bw, bh = best_box
+                return (
+                    pink_rect[0] + bx + bw // 2,
+                    pink_rect[1] + by + bh // 2,
+                )
+
+        # 3) State-aware calibrated YAML fallback
+        if self.is_team_edit_pending_decide(frame):
+            if "team_party_edit_btn_unsaved" in self.mapper.layout.get("points", {}):
+                return self.mapper.get_point("team_party_edit_btn_unsaved")
+            return self.mapper.map_point((518, 1017), "left")
+        if "team_party_edit_btn" in self.mapper.layout.get("points", {}):
+            return self.mapper.get_point("team_party_edit_btn")
+        return self.mapper.map_point((561, 1017), "left")
+
+    def detect_party_edit_clear_ces_button(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Locate 'パーティの概念礼装をすべて解除' inside the open 'パーティ編集' modal.
+
+        Strictly rejects '解散' buttons so it can never accidentally disband a party.
+        """
+        modal_rect = self.mapper.map_rect((240, 100, 1680, 940), "center")
+        modal_roi = crop_roi(frame, modal_rect)
+        if modal_roi.size == 0:
+            return None
+        scale = max(0.2, self.mapper.metrics.scale)
+
+        # 1) OCR verification on the modal body (supports 2-line wrapped JP/CN labels)
+        if LocalOcrEngine.is_available(self.server):
+            raw_boxes = LocalOcrEngine.read_boxes(modal_roi, server=self.server)
+            if raw_boxes:
+                merged = self._merge_filter_modal_button_boxes(raw_boxes, scale)
+                for text, rect, _score in merged:
+                    cleaned = self._clean_filter_ocr_text(text)
+                    if "解散" in cleaned:
+                        continue
+                    if (
+                        ("概念礼装" in cleaned and "解除" in cleaned)
+                        or ("礼装" in cleaned and ("解除" in cleaned or "卸除" in cleaned))
+                        or "すべて解除" in cleaned
+                        or "全部解除" in cleaned
+                    ):
+                        abs_rect = _offset_rect(modal_rect, rect)
+                        return (
+                            (abs_rect[0] + abs_rect[2]) // 2,
+                            (abs_rect[1] + abs_rect[3]) // 2,
+                        )
+
+        # 2) Structural fallback: confirm the 5-pill Party Edit modal layout (including mid-right
+        # white pill at (991..1493, 541..633) and bottom-center Cancel at (775..1146, 808..890))
+        hsv = cv2.cvtColor(modal_roi, cv2.COLOR_BGR2HSV)
+        white = ((hsv[:, :, 1] <= 35) & (hsv[:, :, 2] >= 205)).astype(np.uint8)
+        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(white)
+        mid_right_hit = False
+        bottom_cancel_hit = False
+        wide_pills = 0
+        for i in range(1, n_lbl):
+            x, y, w, h, _ = stats[i]
+            if w < round(220 * scale) or h < round(45 * scale):
+                continue
+            wide_pills += 1
+            acx = modal_rect[0] + x + w // 2
+            acy = modal_rect[1] + y + h // 2
+            mr_pt = self.mapper.map_point((1242, 587), "center")
+            cn_pt = self.mapper.map_point((960, 849), "center")
+            if abs(acx - mr_pt[0]) <= round(90 * scale) and abs(acy - mr_pt[1]) <= round(
+                45 * scale
+            ):
+                mid_right_hit = True
+            if abs(acx - cn_pt[0]) <= round(90 * scale) and abs(acy - cn_pt[1]) <= round(
+                55 * scale
+            ):
+                bottom_cancel_hit = True
+        if wide_pills >= 5 and mid_right_hit and bottom_cancel_hit:
+            if "party_edit_clear_ces_btn" in self.mapper.layout.get("points", {}):
+                return self.mapper.get_point("party_edit_clear_ces_btn")
+            return self.mapper.map_point((1242, 587), "center")
+        return None
+
+    def detect_party_clear_ces_confirm_button(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Locate '決定 / 确定' on the '概念礼装選択解除' confirmation dialog (strictly rejects '解散')."""
+        modal_rect = self.mapper.map_rect((240, 100, 1680, 980), "center")
+        modal_roi = crop_roi(frame, modal_rect)
+        if modal_roi.size == 0:
+            return None
+        scale = max(0.2, self.mapper.metrics.scale)
+
+        if LocalOcrEngine.is_available(self.server):
+            boxes = LocalOcrEngine.read_boxes(modal_roi, server=self.server)
+            if boxes:
+                all_text = "".join(self._clean_filter_ocr_text(t) for t, _, _ in boxes)
+                # Safety guard: NEVER confirm if the dialog mentions disbanding the party!
+                if "解散" in all_text:
+                    return None
+                is_clear_ce_dialog = (
+                    ("概念礼装" in all_text and "解除" in all_text)
+                    or "すべて解除" in all_text
+                    or "全部解除" in all_text
+                )
+                if is_clear_ce_dialog:
+                    mid_x, y_split = self.mapper.map_point((960, 760), "center")
+                    for text, rect, _score in boxes:
+                        cleaned = self._clean_filter_ocr_text(text)
+                        cy = modal_rect[1] + (rect[1] + rect[3]) // 2
+                        cx = modal_rect[0] + (rect[0] + rect[2]) // 2
+                        if (
+                            cy >= y_split
+                            and cx >= mid_x
+                            and cleaned in ("決定", "决定", "确定", "確定", "はい", "是")
+                        ):
+                            abs_rect = _offset_rect(modal_rect, rect)
+                            return (
+                                (abs_rect[0] + abs_rect[2]) // 2,
+                                (abs_rect[1] + abs_rect[3]) // 2,
+                            )
+                    if "party_clear_ces_confirm_btn" in self.mapper.layout.get("points", {}):
+                        return self.mapper.get_point("party_clear_ces_confirm_btn")
+                    return self.mapper.map_point((1256, 900), "center")
+
+        # Structural fallback (when OCR unavailable): two symmetric bottom white pills at y≈900
+        # (Cancel left x≈664, Decide right x≈1256) and no 5-pill Party Edit grid above
+        hsv = cv2.cvtColor(modal_roi, cv2.COLOR_BGR2HSV)
+        white = ((hsv[:, :, 1] <= 35) & (hsv[:, :, 2] >= 205)).astype(np.uint8)
+        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(white)
+        left_ok = False
+        right_ok = False
+        upper_pills = 0
+        l_ref = self.mapper.map_point((664, 900), "center")
+        r_ref = self.mapper.map_point((1256, 900), "center")
+        y_split = self.mapper.map_point((960, 760), "center")[1]
+        for i in range(1, n_lbl):
+            x, y, w, h, _ = stats[i]
+            if w < round(220 * scale) or h < round(45 * scale):
+                continue
+            acx = modal_rect[0] + x + w // 2
+            acy = modal_rect[1] + y + h // 2
+            if acy < y_split:
+                upper_pills += 1
+            elif abs(acx - l_ref[0]) <= round(90 * scale) and abs(acy - l_ref[1]) <= round(
+                55 * scale
+            ):
+                left_ok = True
+            elif abs(acx - r_ref[0]) <= round(90 * scale) and abs(acy - r_ref[1]) <= round(
+                55 * scale
+            ):
+                right_ok = True
+        if left_ok and right_ok and upper_pills == 0:
+            if "party_clear_ces_confirm_btn" in self.mapper.layout.get("points", {}):
+                return self.mapper.get_point("party_clear_ces_confirm_btn")
+            return self.mapper.map_point((1256, 900), "center")
+        return None
 
     def find_filter_checkbox_left_of_rect(
         self, frame: np.ndarray, text_abs_rect: Rect
@@ -3095,6 +3340,55 @@ class TeamFormationBuilder:
                 with self._lock:
                     self._status.slots_updated.append(slot)
 
+            # 5.5) If every currently-equipped CE belongs to a slot we are about to configure
+            # (fixed CEs and/or auto bond CEs), clear all party CEs in one shot via
+            # 'パーティ編集 -> パーティの概念礼装をすべて解除 -> 決定' so CE Box scanning and
+            # equipping never suffer from '装備中' dimming, transfer popups, or temporary COST caps.
+            bond_slot_set = set(effective_bond_slots)
+            fixed_ce_members = [
+                (s, m)
+                for s, m in sorted(own_by_slot.items())
+                if s not in bond_slot_set
+                and cfg.sync_ce
+                and m.ce_id is not None
+                and (not cfg.respect_member_ce_toggle or m.check_ce)
+            ]
+            fixed_ce_slots = {s for s, _ in fixed_ce_members}
+            covered_ce_slots = fixed_ce_slots | bond_slot_set
+            has_ce_work = bool(sync_plan.ces_to_pick) or has_bond_work
+            if has_ce_work and not self._stop_event.is_set():
+                pre_ce_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                if pre_ce_frame is not None:
+                    equipped_ce_slots: set[int] = set()
+                    for s in range(6):
+                        if s == game_support_slot:
+                            continue
+                        ce_cost_s = self.team_vision.read_team_slot_ce_cost(pre_ce_frame, s)
+                        if (ce_cost_s is not None and ce_cost_s > 0) or (
+                            self.team_vision.is_team_ce_slot_equipped(pre_ce_frame, s)
+                        ):
+                            equipped_ce_slots.add(s)
+                    if (
+                        equipped_ce_slots
+                        and equipped_ce_slots.issubset(covered_ce_slots)
+                        and self._clear_all_party_ces(cfg)
+                    ):
+                        # All CEs are now empty -> schedule every fixed CE slot (MLB-first)
+                        for s in range(6):
+                            current_ce_ok[s] = False
+                        fixed_ce_members.sort(
+                            key=lambda item: (
+                                not (cfg.require_mlb_ce and item[1].ce_limit_break),
+                                item[0],
+                            )
+                        )
+                        sync_plan.ces_to_pick = list(fixed_ce_members)
+                        total_steps = max(
+                            total_steps,
+                            step_idx + len(sync_plan.ces_to_pick) + bond_step_budget + 1,
+                        )
+                        self._update_status(total_steps=total_steps)
+
             # 6) Sync fixed Craft Essences from local CE Box (MLB-requiring slots run first;
             # protect CEs already equipped on earlier plan slots from being stolen by later copies)
             ce_slots_to_pick = {s for s, _ in sync_plan.ces_to_pick}
@@ -4093,10 +4387,23 @@ class TeamFormationBuilder:
             rar_pt: tuple[int, int] | None = None
             rar_tag = ""
             if ocr_ready:
-                rar_hit = self.team_vision.find_filter_rarity_button(cur_modal, rar)
-                if rar_hit is not None:
-                    rar_pt, lbl = rar_hit
-                    rar_tag = f"{rar}★(OCR:{lbl})"
+                for r_scroll in range(2):
+                    if self._stop_event.is_set():
+                        return False
+                    scan_modal = self.device.capture() if r_scroll > 0 else cur_modal
+                    rar_hit = self.team_vision.find_filter_rarity_button(scan_modal, rar)
+                    if rar_hit is not None:
+                        rar_pt, lbl = rar_hit
+                        rar_tag = f"{rar}★(OCR:{lbl})"
+                        cur_modal = scan_modal
+                        break
+                    if r_scroll == 0:
+                        sx, sy1 = self.device.mapper.map_point((960, 700), "center")
+                        _, sy2 = self.device.mapper.map_point((960, 460), "center")
+                        self.device.swipe(sx, sy1, sx, sy2, duration_ms=360)
+                        self._sleep(max(0.40, cfg.action_delay_sec))
+                if rar_pt is None:
+                    cur_modal = self._scroll_filter_modal_to_top(cfg, self.device.capture())
             if rar_pt is None and (
                 (not ocr_ready) or self.team_vision.is_filter_modal_at_top(cur_modal)
             ):
@@ -4109,22 +4416,30 @@ class TeamFormationBuilder:
 
             was_blue = self.team_vision.is_filter_button_blue(cur_modal, rar_pt)
             self.device.tap(*rar_pt)
-            self._sleep(max(0.32, cfg.action_delay_sec * 0.85))
+            self._sleep(max(0.35, cfg.action_delay_sec * 0.9))
             if was_blue:
                 after_rar = self.device.capture()
-                if not self.team_vision.is_filter_button_selected(after_rar, rar_pt):
+                toggled = self.team_vision.is_filter_button_toggled_from_blue(
+                    cur_modal, after_rar, rar_pt
+                )
+                # Only retry when the button remained blue & unchanged (NEVER double-tap an already-toggled pill!)
+                if not toggled and self.team_vision.is_filter_button_blue(after_rar, rar_pt):
                     self.device.tap(*rar_pt)
-                    self._sleep(max(0.35, cfg.action_delay_sec * 0.85))
+                    self._sleep(max(0.38, cfg.action_delay_sec * 0.9))
                     after_rar = self.device.capture()
-                if self.team_vision.is_filter_button_selected(after_rar, rar_pt):
-                    applied_rarities.append(rar_tag)
+                    toggled = self.team_vision.is_filter_button_toggled_from_blue(
+                        cur_modal, after_rar, rar_pt
+                    )
+                if toggled:
+                    applied_rarities.append(f"{rar_tag}@{rar_pt[0]},{rar_pt[1]}")
                 else:
                     self._emit(
                         "log",
-                        f"礼装筛选器点击「{rar_tag}」后未确认变为选中态，将继续勾选羁绊词条",
+                        f"礼装筛选器点击「{rar_tag}」({rar_pt[0]},{rar_pt[1]}) 后未确认变为选中态，"
+                        "将继续勾选羁绊词条",
                     )
             else:
-                applied_rarities.append(rar_tag)
+                applied_rarities.append(f"{rar_tag}@{rar_pt[0]},{rar_pt[1]}")
 
         if applied_rarities:
             self._emit("log", "礼装筛选器已选择星级：" + " / ".join(applied_rarities))
@@ -4464,6 +4779,101 @@ class TeamFormationBuilder:
                 return False, filter_reset
         return True, filter_reset
 
+    def _clear_all_party_ces(self, cfg: TeamSyncConfig) -> bool:
+        """Clear all equipped CEs in the current party via 'パーティ編集 -> パーティの概念礼装をすべて解除 -> 決定'."""
+        team_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+        if team_frame is None:
+            return False
+
+        edit_pt = self.team_vision.detect_party_edit_button(team_frame)
+        self._emit(
+            "log",
+            f"配装前先通过「パーティ編集」({edit_pt[0]},{edit_pt[1]}) 一键解除全队概念礼装，"
+            "避免「装備中」遮罩干扰识图与临时 COST 超限",
+        )
+        self.device.tap(*edit_pt)
+
+        # Wait for 'パーティ編集' modal and locate 'パーティの概念礼装をすべて解除'
+        clear_pt: tuple[int, int] | None = None
+        deadline = time.monotonic() + min(4.0, cfg.screen_wait_timeout_sec)
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            self._sleep(0.28)
+            cur = self.device.capture()
+            clear_pt = self.team_vision.detect_party_edit_clear_ces_button(cur)
+            if clear_pt is not None:
+                break
+
+        if clear_pt is None:
+            self._emit("log", "未检测到「パーティ編集」弹窗中的礼装全解除按钮，改用逐槽替换模式")
+            cancel_pt = (
+                self.device.mapper.get_point("party_edit_cancel_btn")
+                if "party_edit_cancel_btn" in self.device.mapper.layout.get("points", {})
+                else self.device.mapper.map_point((960, 849), "center")
+            )
+            cur_chk = self.device.capture()
+            if not self.battle_vision.is_stage(cur_chk, "team"):
+                self.device.tap(*cancel_pt)
+                self._wait_for_team_screen(min(3.0, cfg.screen_wait_timeout_sec))
+            return False
+
+        self.device.tap(*clear_pt)
+
+        # Wait for '概念礼装選択解除' confirmation dialog and tap '決定'
+        confirm_pt: tuple[int, int] | None = None
+        deadline = time.monotonic() + min(4.0, cfg.screen_wait_timeout_sec)
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            self._sleep(0.28)
+            cur = self.device.capture()
+            confirm_pt = self.team_vision.detect_party_clear_ces_confirm_button(cur)
+            if confirm_pt is not None:
+                break
+
+        if confirm_pt is None:
+            self._emit("log", "未检测到「概念礼装選択解除」确认弹窗，已取消并改用逐槽替换模式")
+            cancel_pt = self.device.mapper.map_point((664, 900), "center")
+            self.device.tap(*cancel_pt)
+            self._wait_for_team_screen(min(3.0, cfg.screen_wait_timeout_sec))
+            return False
+
+        self.device.tap(*confirm_pt)
+        returned = self._wait_for_team_screen(max(5.0, cfg.screen_wait_timeout_sec))
+        if returned is None:
+            return False
+        self._sleep(max(0.35, cfg.action_delay_sec))
+        self._emit("log", "已一键解除当前队伍全部概念礼装")
+        return True
+
+    def _wait_servant_detail_ready(
+        self, initial_frame: np.ndarray, cfg: TeamSyncConfig
+    ) -> np.ndarray:
+        """Wait until bottom-right Loading/Connecting and dark fade finish on Servant Detail."""
+        cur = initial_frame
+        deadline = time.monotonic() + max(12.0, cfg.screen_wait_timeout_sec * 2.5)
+        stable_clean = 0
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            is_loading = self.team_vision.is_bottom_right_loading_or_connecting(cur)
+            is_dark = self.team_vision.is_transition_dark_frame(cur)
+            on_team = self.battle_vision.is_stage(cur, "team")
+            if is_loading or is_dark or on_team:
+                stable_clean = 0
+                self._sleep(0.35)
+                cur = self.device.capture()
+                continue
+            # Detail view has top-left '◀ 閉じる' rendered once asset load finishes
+            if self.battle_vision.detect_top_left_close(cur) is not None:
+                self._sleep(max(0.25, cfg.action_delay_sec * 0.7))
+                settled = self.device.capture()
+                if not self.team_vision.is_bottom_right_loading_or_connecting(settled):
+                    return settled
+                cur = settled
+                continue
+            stable_clean += 1
+            if stable_clean >= 2:
+                return cur
+            self._sleep(max(0.28, cfg.action_delay_sec))
+            cur = self.device.capture()
+        return cur
+
     def _close_servant_detail_to_team(self, detail_frame: np.ndarray, cfg: TeamSyncConfig) -> np.ndarray | None:
         """Close FGO's Servant Detail (or accidental Servant Box) cleanly back to Team screen."""
         close_pt = self.battle_vision.detect_top_left_close(detail_frame)
@@ -4510,12 +4920,28 @@ class TeamFormationBuilder:
             if self._stop_event.is_set():
                 break
             self.device.swipe(sx, sy, sx, sy, duration_ms=hold_ms)
-            detail_frame = self._wait_leave_team_screen(min(2.5, cfg.screen_wait_timeout_sec))
+            # Wait to leave Team screen, extending automatically if bottom-right Loading/Connecting
+            # is visible (newly pulled/rarely opened servants can take several seconds to load!)
+            leave_deadline = time.monotonic() + min(3.0, cfg.screen_wait_timeout_sec)
+            max_load_deadline = time.monotonic() + max(15.0, cfg.screen_wait_timeout_sec * 3.0)
+            detail_frame: np.ndarray | None = None
+            while not self._stop_event.is_set() and time.monotonic() < leave_deadline:
+                self._sleep(0.22)
+                cur = self.device.capture()
+                if self.team_vision.is_bottom_right_loading_or_connecting(cur):
+                    leave_deadline = min(max_load_deadline, time.monotonic() + 4.0)
+                    continue
+                if not self.battle_vision.is_stage(cur, "team"):
+                    detail_frame = cur
+                    break
             if detail_frame is None:
                 continue
 
+            # Wait until bottom-right Loading/Connecting & fade transition fully clear
+            settled_detail = self._wait_servant_detail_ready(detail_frame, cfg)
+
             # Guard: if a laggy short hold opened Servant Box instead of Servant Detail, back out & retry
-            if self.team_vision.is_servant_box_screen(detail_frame):
+            if self.team_vision.is_servant_box_screen(settled_detail):
                 bx, by = self.device.mapper.get_point("box_back_btn")
                 self.device.tap(bx, by)
                 back_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
@@ -4523,9 +4949,6 @@ class TeamFormationBuilder:
                     cur_team = back_frame
                 continue
 
-            # Let Servant Detail transition finish before OCR
-            self._sleep(max(0.28, cfg.action_delay_sec))
-            settled_detail = self.device.capture()
             matched_profile, raw_cands = self.team_vision.identify_servant_from_detail_screen(
                 settled_detail,
                 slot,
@@ -4534,6 +4957,18 @@ class TeamFormationBuilder:
                 preferred_cost=svt_cost,
                 excluded_svt_ids=excluded_svt_ids,
             )
+            # If the detail UI was still fading in and produced no text, wait briefly & retry once
+            if matched_profile is None and not raw_cands and not self._stop_event.is_set():
+                self._sleep(0.65)
+                settled_detail = self._wait_servant_detail_ready(self.device.capture(), cfg)
+                matched_profile, raw_cands = self.team_vision.identify_servant_from_detail_screen(
+                    settled_detail,
+                    slot,
+                    directory=directory,
+                    preferred_class=None,
+                    preferred_cost=svt_cost,
+                    excluded_svt_ids=excluded_svt_ids,
+                )
             if matched_profile is not None:
                 self.team_vision.save_learned_team_portrait(cur_team, slot, matched_profile.svt_id)
 

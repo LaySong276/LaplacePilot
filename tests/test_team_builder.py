@@ -1592,3 +1592,157 @@ def test_sync_optimal_bond_ces_unequips_unallocated_slot_before_equipping_empty_
     ]
     assert assigned[4][0] == 9407480  # NFF Love on ATK priority slot 5 (index 4)
     assert assigned[3][0] == 9408800  # Alien God on slot 4 (index 3)
+
+
+def test_filter_orange_selected_star5_never_double_tapped_and_detail_waits_for_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1) Orange/gold selected ★5 filter button must NOT be double-tapped back off.
+    2) Long-press Servant Detail must wait until bottom-right Loading/Connecting clears before OCR."""
+    from backend.core.engine.bond_ce import ServantDirectoryEntry
+    from backend.core.vision.ocr import LocalOcrEngine
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+
+    # 1) Blue unselected ★5 pill at (397, 362) turns bright orange/gold (BGR ~(20, 165, 245)) when tapped
+    f_blue = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+    cv2.rectangle(f_blue, (340, 330), (455, 395), (190, 95, 30), -1)  # vivid blue in BGR
+    f_orange = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+    cv2.rectangle(f_orange, (340, 330), (455, 395), (20, 165, 245), -1)  # bright orange/gold in BGR
+
+    assert vision.is_filter_button_blue(f_blue, (397, 362)) is True
+    assert vision.is_filter_button_selected(f_orange, (397, 362)) is True
+    assert vision.is_filter_button_toggled_from_blue(f_blue, f_orange, (397, 362)) is True
+
+    # 2) _inspect_empty_slot_via_detail waits through bottom-right Loading frames before running OCR
+    f_team = _make_team_frame(mapper, support_slot=1)
+    f_loading = np.full((1080, 1920, 3), 12, dtype=np.uint8)  # dark loading transition
+    f_detail = np.full((1080, 1920, 3), 42, dtype=np.uint8)
+    # Draw bright white patch in bottom-right on f_loading to simulate 'Loading...'
+    cv2.rectangle(f_loading, (1400, 1005), (1650, 1055), (240, 240, 240), -1)
+
+    directory = {
+        304800: ServantDirectoryEntry(
+            304800, "妖精騎士ランスロット", "妖精骑士兰斯洛特", "妖精騎士ランスロット",
+            "lancer", 5, 16, (101, 102, 2821, 2858),
+        ),
+    }
+
+    monkeypatch.setattr(LocalOcrEngine, "is_available", classmethod(lambda cls, server="JP": True))
+    monkeypatch.setattr(
+        LocalOcrEngine, "read_line", classmethod(lambda cls, img, server="JP": ("", 0.0))
+    )
+
+    def _ocr_boxes(_cls, img, server="JP"):
+        h, w = img.shape[:2]
+        # Bottom-right Loading ROI check: bright white patch on f_loading returns 'Loading...'
+        if w >= 550 and h <= 140 and float(img.mean()) < 100 and (img[:, :, 2] > 200).sum() > 200:
+            return [("Loading...", (140, 45, 390, 95), 0.99)]
+        if w >= 1000 and h <= 120:
+            return [("メリュジーヌ", (420, 14, 960, 78), 0.98)]
+        if 440 <= w <= 560 and h <= 60:
+            return [("ランサー", (260, 8, 420, 36), 0.99)]
+        if 360 <= w <= 460 and h <= 105:
+            return [("COST 16", (60, 15, 220, 55), 0.99)]
+        return []
+
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_ocr_boxes))
+
+    # Sequence on captures: 1st & 2nd after swipe return f_loading, 3rd+ return f_detail!
+    cap_seq = {"n": 0}
+    driver = _ScriptedDriver([f_team, f_detail, f_team])
+    orig_capture = driver.capture
+
+    def _seq_capture() -> np.ndarray:
+        if len(driver.swipes) == 1 and len(driver.taps) == 0:
+            cap_seq["n"] += 1
+            if cap_seq["n"] <= 2:
+                return f_loading
+            return f_detail
+        return orig_capture()
+
+    driver.capture = _seq_capture  # type: ignore[method-assign]
+    builder = TeamFormationBuilder(driver, cache)
+    prof, _cands, _ret = builder._inspect_empty_slot_via_detail(
+        f_team,
+        4,
+        TeamSyncConfig(action_delay_sec=0.01, screen_wait_timeout_sec=1.5),
+        directory=directory,
+        excluded_svt_ids=set(),
+    )
+    assert cap_seq["n"] >= 3  # Proves we waited through both Loading frames before OCR
+    assert prof is not None and prof.svt_id == 304800
+
+
+def test_party_edit_clear_all_ces_button_detection_and_disband_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Detect magenta 'パーティ編集' in both saved (x≈561) & unsaved (x≈518) states,
+    run 'パーティの概念礼装をすべて解除 -> 決定', and strictly reject '解散' dialogs."""
+    from backend.core.vision.ocr import LocalOcrEngine
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+    monkeypatch.setattr(LocalOcrEngine, "is_available", classmethod(lambda cls, server="JP": False))
+
+    # 1) Saved 'パーティ確認' state: magenta button at (508..614, 975..1060) -> center (561, 1017)
+    f_saved = _make_team_frame(mapper, support_slot=1)
+    cv2.rectangle(f_saved, (508, 975), (614, 1060), (75, 15, 200), -1)  # magenta/crimson in BGR
+    pt_saved = vision.detect_party_edit_button(f_saved)
+    assert 540 <= pt_saved[0] <= 580 and 1000 <= pt_saved[1] <= 1035
+
+    # 2) Unsaved 'パーティ編成' state: Cancel on far left (85..345) + magenta Party Edit shifted to (444..592)
+    f_unsaved = _make_team_frame(mapper, support_slot=1)
+    cv2.rectangle(f_unsaved, (85, 975), (345, 1060), (75, 15, 200), -1)  # Cancel (must be ignored!)
+    cv2.rectangle(f_unsaved, (444, 975), (592, 1060), (75, 15, 200), -1)  # Shifted パーティ編集
+    pt_unsaved = vision.detect_party_edit_button(f_unsaved)
+    assert 495 <= pt_unsaved[0] <= 540 and 1000 <= pt_unsaved[1] <= 1035
+
+    # 3) Synthetic 'パーティ編集' modal (5 white pills) & '概念礼装選択解除' confirm dialog (2 bottom pills)
+    f_modal = np.full((1080, 1920, 3), (110, 60, 20), dtype=np.uint8)
+    for (x1, y1, x2, y2) in (
+        (428, 409, 931, 502),
+        (991, 409, 1494, 502),
+        (428, 541, 931, 633),
+        (991, 541, 1493, 633),
+        (709, 672, 1212, 764),
+        (775, 808, 1146, 890),
+    ):
+        cv2.rectangle(f_modal, (x1, y1), (x2, y2), (240, 240, 240), -1)
+
+    f_confirm = np.full((1080, 1920, 3), (110, 60, 20), dtype=np.uint8)
+    cv2.rectangle(f_confirm, (479, 859), (849, 942), (240, 240, 240), -1)
+    cv2.rectangle(f_confirm, (1070, 859), (1443, 942), (240, 240, 240), -1)
+
+    clear_pt = vision.detect_party_edit_clear_ces_button(f_modal)
+    assert clear_pt is not None and 1200 <= clear_pt[0] <= 1280 and 560 <= clear_pt[1] <= 615
+
+    confirm_pt = vision.detect_party_clear_ces_confirm_button(f_confirm)
+    assert confirm_pt is not None and 1210 <= confirm_pt[0] <= 1300 and 875 <= confirm_pt[1] <= 925
+
+    # 4) End-to-end _clear_all_party_ces taps: Party Edit -> Clear All CEs -> Decide
+    driver = _ScriptedDriver([f_unsaved, f_modal, f_confirm, f_unsaved])
+    builder = TeamFormationBuilder(driver, cache)
+    ok = builder._clear_all_party_ces(TeamSyncConfig(action_delay_sec=0.01, screen_wait_timeout_sec=1.0))
+    assert ok is True
+    assert len(driver.taps) == 3
+    assert 495 <= driver.taps[0][0] <= 540   # パーティ編集 (unsaved shift)
+    assert 1200 <= driver.taps[1][0] <= 1280 and 560 <= driver.taps[1][1] <= 615  # 概念礼装すべて解除
+    assert 1210 <= driver.taps[2][0] <= 1300 and 875 <= driver.taps[2][1] <= 925  # 決定
+
+    # 5) Safety guard: OCR detecting 'パーティを解散' MUST NEVER be confirmed!
+    monkeypatch.setattr(LocalOcrEngine, "is_available", classmethod(lambda cls, server="JP": True))
+    monkeypatch.setattr(
+        LocalOcrEngine,
+        "read_boxes",
+        classmethod(
+            lambda cls, img, server="JP": [
+                ("パーティを解散します", (400, 200, 900, 260), 0.99),
+                ("決定", (900, 780, 1080, 830), 0.99),
+            ]
+        ),
+    )
+    assert vision.detect_party_clear_ces_confirm_button(f_confirm) is None

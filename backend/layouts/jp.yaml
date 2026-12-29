@@ -109,6 +109,11 @@ points:
 
   team_mc_btn:             { pos: [140, 1018], anchor: left }
   team_party_swap_btn:     { pos: [336, 1018], anchor: left }
+  team_party_edit_btn:     { pos: [561, 1017], anchor: left }
+  team_party_edit_btn_unsaved: { pos: [518, 1017], anchor: left }
+  party_edit_clear_ces_btn:    { pos: [1242, 587], anchor: center }
+  party_edit_cancel_btn:       { pos: [960, 849], anchor: center }
+  party_clear_ces_confirm_btn: { pos: [1256, 900], anchor: center }
   team_party_swap_cancel:  { pos: [212, 1018], anchor: left }
   team_party_swap_confirm: { pos: [1760, 1005], anchor: start }
   box_filter_btn:          { pos: [1458, 192], anchor: classIcon }
@@ -142,11 +147,11 @@ points:
     beast:      { pos: [1524, 840], anchor: center }
 
   box_filter_rarities:
-    "5": { pos: [397, 362], anchor: center }
-    "4": { pos: [680, 362], anchor: center }
-    "3": { pos: [961, 362], anchor: center }
-    "2": { pos: [1243, 362], anchor: center }
-    "1": { pos: [1524, 362], anchor: center }
+    "5": { pos: [400, 352], anchor: center }
+    "4": { pos: [682, 352], anchor: center }
+    "3": { pos: [963, 352], anchor: center }
+    "2": { pos: [1245, 352], anchor: center }
+    "1": { pos: [1527, 352], anchor: center }
 
 # Detection ROIs [x1, y1, x2, y2] on 1920x1080
 rois:
