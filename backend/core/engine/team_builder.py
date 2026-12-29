@@ -2299,32 +2299,51 @@ class TeamVision:
         txt, _ = LocalOcrEngine.read_line(patch, server=self.server)
         return self._detect_class_from_ocr_text(txt)
 
-    def read_servant_detail_identity(
-        self, frame: np.ndarray
-    ) -> tuple[list[str], str | None, int | None]:
-        """OCR `(name_candidates, detected_class, detected_cost)` from FGO's Servant Detail screen."""
-        scale = self.mapper.metrics.scale
-        if scale <= 0:
-            return [], None, None
+    @staticmethod
+    def _extract_detail_white_name_strip(band_bgr: np.ndarray) -> np.ndarray | None:
+        """Tight-crop bright white servant name glyphs from the top-right Servant Detail header."""
+        if band_bgr is None or band_bgr.size == 0:
+            return None
+        hsv = cv2.cvtColor(band_bgr, cv2.COLOR_BGR2HSV)
+        wmask = (hsv[:, :, 2] > 205) & (hsv[:, :, 1] < 60)
+        if int(wmask.sum()) < 40:
+            return None
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 5))
+        dil = cv2.dilate(wmask.astype(np.uint8) * 255, kernel, iterations=1)
+        ys, xs = np.where(dil > 0)
+        if xs.size < 20:
+            return None
+        x1 = max(0, int(xs.min()) - 10)
+        x2 = min(band_bgr.shape[1], int(xs.max()) + 12)
+        y1 = max(0, int(ys.min()) - 6)
+        y2 = min(band_bgr.shape[0], int(ys.max()) + 6)
+        if x2 - x1 < 16 or y2 - y1 < 14:
+            return None
+        return band_bgr[y1:y2, x1:x2]
 
-        # Right-panel upper header on 1920x1080 Servant Detail ('サーヴァント詳細 / 从者详情')
-        # holds class label + large official servant name + Lv/COST strip.
-        roi_rect = self.mapper.map_rect((680, 45, 1890, 355), "center")
+    def _crop_1080_roi(self, frame: np.ndarray, vrect: Rect, anchor: str = "center") -> np.ndarray:
+        roi_rect = self.mapper.map_rect(vrect, anchor)
         roi_raw = crop_roi(frame, roi_rect)
-        if roi_raw.size == 0:
-            return [], None, None
+        scale = self.mapper.metrics.scale
+        if roi_raw.size == 0 or scale <= 0:
+            return roi_raw
         if abs(scale - 1.0) > 1e-3:
-            roi = cv2.resize(
+            return cv2.resize(
                 roi_raw,
                 (
-                    max(32, round(roi_raw.shape[1] / scale)),
-                    max(32, round(roi_raw.shape[0] / scale)),
+                    max(16, round(roi_raw.shape[1] / scale)),
+                    max(16, round(roi_raw.shape[0] / scale)),
                 ),
                 interpolation=cv2.INTER_AREA,
             )
-        else:
-            roi = roi_raw
+        return roi_raw
 
+    def _collect_name_candidates_from_strip(
+        self, strip_bgr: np.ndarray, ocr_server: ServerRegion
+    ) -> list[str]:
+        """Extract cleaned servant name strings from a dedicated name band using both det+rec and rec-only."""
+        if strip_bgr is None or strip_bgr.size == 0:
+            return []
         noise_substrings = (
             "サーヴァント詳細",
             "サーヴァント",
@@ -2332,75 +2351,136 @@ class TeamVision:
             "從者詳情",
             "ステータス",
             "プロフィール",
+            "バトルキャラ",
+            "ボイス",
             "スキル",
             "宝具",
             "寶具",
-            "灵基",
-            "霊基",
-            "详情",
-            "詳細",
-            "status",
-            "profile",
-            "skill",
-            "class",
+            "能力",
+            "资料",
+            "資料",
+            "战斗形象",
+            "戰鬥形象",
+            "语音",
+            "語音",
+            "new!",
+            "new",
+            "新!",
         )
         noise_prefixes = ("lv.", "lv", "hp", "atk", "cost", "exp", "next", "np", "★", "☆")
 
-        ocr_servers: tuple[ServerRegion, ...] = (
-            ("JP", "CN") if self.server == "JP" else ("CN",)
-        )
-        candidates: list[str] = []
-        detected_class: str | None = None
-        detected_cost: int | None = None
+        def _accept(raw: str) -> str | None:
+            cleaned = unicodedata.normalize("NFKC", raw or "").strip()
+            if not cleaned:
+                return None
+            low = cleaned.lower()
+            if cleaned.isdigit() or re.fullmatch(r"[\d,/.\-+★☆%\s!！]+", cleaned):
+                return None
+            if any(low.startswith(tok) for tok in noise_prefixes):
+                return None
+            if any(bad in low for bad in noise_substrings):
+                return None
+            if self._detect_class_from_ocr_text(cleaned) is not None and len(cleaned) <= 12:
+                return None
+            return cleaned
 
-        for ocr_srv in ocr_servers:
-            boxes = LocalOcrEngine.read_boxes(roi, server=ocr_srv)
-            if not boxes:
-                continue
-            boxes.sort(key=lambda item: (item[1][1] // 22, item[1][0]))
-
-            name_boxes: list[tuple[str, Rect]] = []
-            for text, rect, _score in boxes:
-                cleaned = unicodedata.normalize("NFKC", text or "").strip()
-                if not cleaned:
+        out: list[str] = []
+        boxes = LocalOcrEngine.read_boxes(strip_bgr, server=ocr_server)
+        if boxes:
+            boxes.sort(key=lambda item: (item[1][1] // 26, item[1][0]))
+            parts: list[str] = []
+            for text, _rect, _score in boxes:
+                c = _accept(text)
+                if c is None:
                     continue
-                low = cleaned.lower()
+                parts.append(c)
+                if c not in out:
+                    out.append(c)
+            if len(parts) >= 2:
+                joined = "".join(parts)
+                if joined not in out:
+                    out.insert(0, joined)
 
-                m_cost = re.search(r"cost\s*[:：]?\s*(\d{1,2})\b", low)
-                if m_cost and detected_cost is None:
+        # Also run fast rec-only line OCR on tight-cropped white name text (handles short/split names)
+        tight = self._extract_detail_white_name_strip(strip_bgr)
+        if tight is not None:
+            line_txt, _ = LocalOcrEngine.read_line(tight, server=ocr_server)
+            c_line = _accept(line_txt)
+            if c_line and c_line not in out:
+                out.insert(0, c_line)
+
+        return out
+
+    def read_servant_detail_identity(
+        self,
+        frame: np.ndarray,
+        *,
+        include_secondary_server: bool = True,
+        include_card_nameplate: bool = False,
+    ) -> tuple[list[str], str | None, int | None]:
+        """OCR `(name_candidates, detected_class, detected_cost)` from FGO's Servant Detail screen.
+
+        Calibrated on live 1920x1080 JP & CN Servant Detail screenshots:
+        - Top-right Servant Name sits at y = 12..83 (`(680, 0, 1915, 96)`), cleanly above tabs.
+        - Right-aligned Class Label sits at y = 98..126 (`(1420, 90, 1910, 134)`), strictly right of
+          the 'NEW! / 新!' badge (x<=1340) and strictly above the tab strip (y>=140).
+        - Right-panel COST ('COST 16' / '消耗 16') sits at `(1480, 435, 1890, 520)`.
+        - Left Saint Graph card bottom nameplate sits at `(115, 916, 665, 976)`.
+        """
+        if self.mapper.metrics.scale <= 0:
+            return [], None, None
+
+        name_band = self._crop_1080_roi(frame, (680, 0, 1915, 96), "center")
+        class_band = self._crop_1080_roi(frame, (1420, 90, 1910, 134), "center")
+        cost_band = self._crop_1080_roi(frame, (1480, 435, 1890, 520), "center")
+
+        ocr_servers: tuple[ServerRegion, ...] = (
+            ("JP", "CN")
+            if (self.server == "JP" and include_secondary_server)
+            else (self.server,)
+        )
+
+        candidates: list[str] = []
+        for ocr_srv in ocr_servers:
+            for c in self._collect_name_candidates_from_strip(name_band, ocr_srv):
+                if c not in candidates:
+                    candidates.append(c)
+
+        if include_card_nameplate:
+            card_name_band = self._crop_1080_roi(frame, (115, 916, 665, 976), "center")
+            for ocr_srv in ocr_servers:
+                for c in self._collect_name_candidates_from_strip(card_name_band, ocr_srv):
+                    if c not in candidates:
+                        candidates.append(c)
+
+        # Class label strictly below servant name and strictly above 'NEW!' / tabs
+        detected_class: str | None = None
+        if class_band.size > 0:
+            for text, _rect, _score in LocalOcrEngine.read_boxes(class_band, server=self.server):
+                ck = self._detect_class_from_ocr_text(text)
+                if ck is not None:
+                    detected_class = ck
+                    break
+            if detected_class is None:
+                cls_line, _ = LocalOcrEngine.read_line(class_band, server=self.server)
+                detected_class = self._detect_class_from_ocr_text(cls_line)
+
+        # COST 16 on the status panel
+        detected_cost: int | None = None
+        if cost_band.size > 0:
+            cost_texts = [t for t, _, _ in LocalOcrEngine.read_boxes(cost_band, server=self.server)]
+            if not cost_texts:
+                ct, _ = LocalOcrEngine.read_line(cost_band, server=self.server)
+                if ct:
+                    cost_texts.append(ct)
+            for ct in cost_texts:
+                norm_ct = unicodedata.normalize("NFKC", ct).strip().lower()
+                m_cost = re.search(r"(?:cost|消耗値?|消耗)\s*[:：]?\s*(\d{1,2})\b", norm_ct)
+                if m_cost:
                     c_val = int(m_cost.group(1))
                     if 0 <= c_val <= 20:
                         detected_cost = c_val
-
-                cls_hit = self._detect_class_from_ocr_text(cleaned)
-                if cls_hit is not None:
-                    if detected_class is None:
-                        detected_class = cls_hit
-                    # Pure class token (e.g. 'Saber', 'キャスター') is not a servant name
-                    if len(cleaned) <= 12:
-                        continue
-
-                if cleaned.isdigit() or re.fullmatch(r"[\d,/.\-+★☆%\s]+", cleaned):
-                    continue
-                if any(low.startswith(tok) for tok in noise_prefixes):
-                    continue
-                if any(bad in low for bad in noise_substrings):
-                    continue
-                # Servant name sits in the upper ~240px of this header ROI (above Lv/HP/ATK tabs)
-                if rect[1] <= 245:
-                    name_boxes.append((cleaned, rect))
-                if cleaned not in candidates:
-                    candidates.append(cleaned)
-
-            # Join same-line fragments or wrapped 2-line servant names
-            if len(name_boxes) >= 2:
-                for i in range(len(name_boxes) - 1):
-                    t1, r1 = name_boxes[i]
-                    t2, r2 = name_boxes[i + 1]
-                    if -42 <= (r2[1] - r1[3]) <= 52:
-                        joined = f"{t1}{t2}"
-                        if joined not in candidates:
-                            candidates.insert(0, joined)
+                        break
 
         return candidates, detected_class, detected_cost
 
@@ -2415,7 +2495,12 @@ class TeamVision:
         excluded_svt_ids: set[int] | None = None,
     ) -> tuple[BondServantProfile | None, list[str]]:
         """Identify the servant shown on FGO's Servant Detail screen against `directory`."""
-        cands, det_cls, det_cost = self.read_servant_detail_identity(frame)
+        # Fast pass: primary server OCR on top-right Name + Class + COST bands
+        cands, det_cls, det_cost = self.read_servant_detail_identity(
+            frame,
+            include_secondary_server=False,
+            include_card_nameplate=False,
+        )
         eff_cls = det_cls or preferred_class
         eff_cost = det_cost if det_cost is not None else preferred_cost
         matched = match_servant_in_directory(
@@ -2426,6 +2511,34 @@ class TeamVision:
             preferred_cost=eff_cost,
             excluded_svt_ids=excluded_svt_ids,
         )
+
+        # Fallback pass (rare-kanji JP names or bright glow): also query CN model + left card nameplate
+        if matched is None or matched[1] < 0.80:
+            cands2, det_cls2, det_cost2 = self.read_servant_detail_identity(
+                frame,
+                include_secondary_server=(self.server == "JP"),
+                include_card_nameplate=True,
+            )
+            for c in cands2:
+                if c not in cands:
+                    cands.append(c)
+            eff_cls = det_cls or det_cls2 or preferred_class
+            eff_cost = (
+                det_cost
+                if det_cost is not None
+                else (det_cost2 if det_cost2 is not None else preferred_cost)
+            )
+            matched2 = match_servant_in_directory(
+                cands,
+                directory,
+                min_ratio=0.68,
+                preferred_class=eff_cls,
+                preferred_cost=eff_cost,
+                excluded_svt_ids=excluded_svt_ids,
+            )
+            if matched2 is not None and (matched is None or matched2[1] > matched[1]):
+                matched = matched2
+
         if matched is None:
             return None, cands
         entry, _sim = matched
@@ -4200,18 +4313,19 @@ class TeamFormationBuilder:
         """Close FGO's Servant Detail (or accidental Servant Box) cleanly back to Team screen."""
         close_pt = self.battle_vision.detect_top_left_close(detail_frame)
         if close_pt is None:
-            close_pt = self.device.mapper.get_point("box_back_btn")
+            # Calibrated on live JP Servant Detail: '◀ 閉じる' sits at (60, 62), left of Saint Graph border
+            close_pt = self.device.mapper.map_point((60, 62), "left")
         self.device.tap(*close_pt)
-        returned = self._wait_for_team_screen(min(3.5, cfg.screen_wait_timeout_sec))
+        returned = self._wait_for_team_screen(min(3.0, cfg.screen_wait_timeout_sec))
         if returned is not None:
             return returned
 
-        # Retry fallback: check top-right modal close X or standard top-left close point
+        # Retry fallback: check top-left close, box_back_btn, or modal close X
         cur = self.device.capture()
         alt_pt = (
             self.battle_vision.detect_top_left_close(cur)
             or self.battle_vision.detect_modal_close_x(cur)
-            or self.device.mapper.map_point((105, 68), "left")
+            or self.device.mapper.get_point("box_back_btn")
         )
         self.device.tap(*alt_pt)
         return self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
@@ -4231,7 +4345,6 @@ class TeamFormationBuilder:
 
         cost_pair = self.team_vision.read_team_slot_cost_pair(team_frame, slot)
         svt_cost = cost_pair[0] if cost_pair is not None else None
-        card_class = self.team_vision.read_team_slot_class_hint(team_frame, slot)
         sx, sy = self.device.mapper.get_point("team_servant_slots", slot)
 
         raw_cands: list[str] = []
@@ -4256,13 +4369,13 @@ class TeamFormationBuilder:
                 continue
 
             # Let Servant Detail transition finish before OCR
-            self._sleep(max(0.30, cfg.action_delay_sec))
+            self._sleep(max(0.28, cfg.action_delay_sec))
             settled_detail = self.device.capture()
             matched_profile, raw_cands = self.team_vision.identify_servant_from_detail_screen(
                 settled_detail,
                 slot,
                 directory=directory,
-                preferred_class=card_class,
+                preferred_class=None,
                 preferred_cost=svt_cost,
                 excluded_svt_ids=excluded_svt_ids,
             )

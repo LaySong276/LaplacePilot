@@ -1363,6 +1363,10 @@ def test_empty_slot_servant_detail_long_press_class_disambiguation_and_learned_p
             504500, "アルトリア・キャスター", "阿尔托莉雅·卡斯特", "アルトリア・キャスター",
             "caster", 5, 16, (104, 203, 302, 303),
         ),
+        304800: ServantDirectoryEntry(
+            304800, "妖精騎士ランスロット", "妖精骑士兰斯洛特", "妖精騎士ランスロット",
+            "lancer", 5, 16, (101, 102, 2002, 2858),
+        ),
     }
 
     # 1) Class disambiguation picks Lancer Artoria (302000) over Saber Artoria (100100) despite identical name
@@ -1370,6 +1374,12 @@ def test_empty_slot_servant_detail_long_press_class_disambiguation_and_learned_p
         ["アルトリア・ペンドラゴン"], directory, preferred_class="lancer", preferred_cost=16
     )
     assert hit_lancer is not None and hit_lancer[0].svt_id == 302000
+
+    # 1b) Unlocked True Name ('メリュジーヌ') resolves to spoiler-titled directory entry 304800
+    hit_melusine = match_servant_in_directory(
+        ["メリュジーヌ"], directory, preferred_class="lancer", preferred_cost=16
+    )
+    assert hit_melusine is not None and hit_melusine[0].svt_id == 304800
 
     # 2) is_servant_box_screen distinguishes Servant Detail ('サーヴァント詳細') vs Servant Box ('サーヴァント選択')
     cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
@@ -1401,13 +1411,14 @@ def test_empty_slot_servant_detail_long_press_class_disambiguation_and_learned_p
     )
 
     def _detail_boxes(_cls, img, server="JP"):
-        # Large header ROI (w > 600) is Servant Detail; small slot ROIs return COST / class hints
-        if img.shape[1] >= 600:
-            return [
-                ("Lancer", (100, 70, 240, 105), 0.99),
-                ("アルトリア・ペンドラゴン", (120, 130, 560, 175), 0.98),
-                ("COST 16", (120, 260, 260, 295), 0.99),
-            ]
+        # Band 1: top-right Name band (w≈1235, h≈96); Band 2: Class band (w≈490, h≈44); Band 3: COST (w≈410, h≈85)
+        h, w = img.shape[:2]
+        if w >= 1000 and h <= 120:
+            return [("アルトリア・ペンドラゴン", (420, 14, 960, 78), 0.98)]
+        if 440 <= w <= 560 and h <= 60:
+            return [("ランサー", (260, 8, 420, 36), 0.99)]
+        if 360 <= w <= 460 and h <= 105:
+            return [("COST 16", (60, 15, 220, 55), 0.99)]
         return [("16+12", (10, 5, 110, 35), 0.99)]
 
     monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_detail_boxes))
@@ -1427,9 +1438,12 @@ def test_empty_slot_servant_detail_long_press_class_disambiguation_and_learned_p
     assert 101 in profile.trait_ids and 2795 in profile.trait_ids
     assert cands
     assert returned_team is f_team
-    # Verify a true stationary long-press (x1==x2, y1==y2) was sent on slot 4
+    # Verify a true stationary long-press (x1==x2, y1==y2) was sent on slot 4,
+    # and close tap targeted top-left '◀ 閉じる' (x≈60, y≈62)
     assert len(driver.swipes) == 1
     assert driver.swipes[0][0] == driver.swipes[0][2] and driver.swipes[0][1] == driver.swipes[0][3]
+    assert len(driver.taps) == 1
+    assert 20 <= driver.taps[0][0] <= 110 and 20 <= driver.taps[0][1] <= 110
 
     # 4) Next run: zero-tap identify_live_empty_slot_servant hits learned portrait cache immediately!
     cached_hit = builder.team_vision.identify_live_empty_slot_servant(

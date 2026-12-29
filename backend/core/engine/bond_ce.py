@@ -213,6 +213,20 @@ class BondServantProfile:
     identified: bool = True
 
 
+# FGO servants whose in-game Servant Detail displays an unlocked True Name (or ascension
+# alternate name) that differs from the spoiler-masked title in Atlas `basic_servant.json`.
+SERVANT_TRUE_NAME_ALIASES: dict[int, tuple[str, ...]] = {
+    105000: ("バーゲスト", "巴格斯特"),                                # 妖精騎士ガウェイン
+    204300: ("バーヴァン・シー", "芭万・希", "芭万希", "巴万希"),         # 妖精騎士トリスタン
+    304800: ("メリュジーヌ", "梅柳齐娜", "美露莘"),                      # 妖精騎士ランスロット
+    504500: ("アルトリア・アヴァロン", "阿尔托莉雅·阿瓦隆"),              # アルトリア・キャスター Asc3/4
+    505300: ("水妃モルガン", "雨の魔女トネリコ", "水妃摩根", "雨之魔女托内莉可"),  # 救世主トネリコ
+    2800001: ("オベロン・ヴォーティガーン", "奥伯龙·沃提庚"),             # オベロン
+    3300100: ("ドラコー", "德拉科"),                                     # ソドムズビースト／ドラコー
+    3300200: ("エレシュキガル", "埃列什基伽勒"),                          # スペース・エレシュキガル (Beast)
+}
+
+
 @dataclass(frozen=True, slots=True)
 class ServantDirectoryEntry:
     """Compact servant lookup record (from Atlas `basic_servant.json`) for empty-slot recognition."""
@@ -235,6 +249,9 @@ class ServantDirectoryEntry:
         for n in (self.name, self.original_name, self.name_cn):
             if n and n not in names:
                 names.append(n)
+        for alias in SERVANT_TRUE_NAME_ALIASES.get(self.svt_id, ()):
+            if alias and alias not in names:
+                names.append(alias)
         return names
 
     def to_dict(self) -> dict[str, Any]:
