@@ -369,14 +369,33 @@ class AtlasService:
         need_export_fetch = force_refresh
 
         if not force_refresh:
-            cached = load_bond_ce_catalog(
-                cache_root, region, max_age_seconds=catalog_ttl_seconds
+            from backend.core.engine.bond_ce import (
+                BOND_CE_CATALOG_SCHEMA_VERSION,
+                catalog_cache_path,
             )
-            # Only treat as fresh if disk cache file itself exists and was valid
-            from backend.core.engine.bond_ce import catalog_cache_path
 
-            if catalog_cache_path(cache_root, region).is_file() and cached:
-                specs = cached
+            cpath = catalog_cache_path(cache_root, region)
+            if cpath.is_file():
+                try:
+                    import json
+
+                    raw_meta = json.loads(cpath.read_text(encoding="utf-8"))
+                    schema_ok = (
+                        int(raw_meta.get("schema_version") or 1) >= BOND_CE_CATALOG_SCHEMA_VERSION
+                    )
+                except (OSError, ValueError):
+                    schema_ok = False
+                cached = (
+                    load_bond_ce_catalog(
+                        cache_root, region, max_age_seconds=catalog_ttl_seconds
+                    )
+                    if schema_ok
+                    else {}
+                )
+                if schema_ok and cached:
+                    specs = cached
+                else:
+                    need_export_fetch = True
             else:
                 need_export_fetch = True
 
@@ -428,7 +447,10 @@ class AtlasService:
             missing_url_ids = [
                 s.ce_id
                 for s in target_specs
-                if not self.cache.list_entity_assets("equip", s.ce_id, "equip_face")
+                if (
+                    not self.cache.list_entity_assets("equip", s.ce_id, "equip_face")
+                    or not self.cache.list_entity_assets("equip", s.ce_id, "box_face")
+                )
             ]
             if missing_url_ids:
                 sem = asyncio.Semaphore(self.settings.asset_concurrency)
@@ -437,8 +459,11 @@ class AtlasService:
 
                     async def _ensure_bond_face(cid: int) -> None:
                         spec = specs[cid]
-                        url = spec.equip_face_url
-                        if not url:
+                        eq_url = spec.equip_face_url
+                        box_url = spec.box_face_url
+                        need_eq = not self.cache.list_entity_assets("equip", cid, "equip_face")
+                        need_box = not self.cache.list_entity_assets("equip", cid, "box_face")
+                        if (need_eq and not eq_url) or (need_box and not box_url):
                             try:
                                 _, meta = await self._ensure_entity(
                                     client,
@@ -447,12 +472,14 @@ class AtlasService:
                                     region,
                                     fetch_cn_name=False,
                                 )
-                                asset_specs = extract_equip_assets(meta)
-                                if asset_specs:
-                                    url = asset_specs[0].url
+                                for a_spec in extract_equip_assets(meta):
+                                    if a_spec.category == "equip_face" and not eq_url:
+                                        eq_url = a_spec.url
+                                    elif a_spec.category == "box_face" and not box_url:
+                                        box_url = a_spec.url
                             except AtlasAPIError:
                                 return
-                        if url:
+                        if need_eq and eq_url:
                             await self._ensure_asset(
                                 client,
                                 sem,
@@ -461,7 +488,20 @@ class AtlasService:
                                 AssetDownloadSpec(
                                     category="equip_face",
                                     variant_key=f"equip_{cid}",
-                                    url=url,
+                                    url=eq_url,
+                                ),
+                                dummy_result,
+                            )
+                        if need_box and box_url:
+                            await self._ensure_asset(
+                                client,
+                                sem,
+                                "equip",
+                                cid,
+                                AssetDownloadSpec(
+                                    category="box_face",
+                                    variant_key=f"box_{cid}",
+                                    url=box_url,
                                 ),
                                 dummy_result,
                             )
@@ -550,6 +590,7 @@ class AtlasService:
                                 rarity=entry.rarity,
                                 cost=entry.cost,
                                 trait_ids=merged_tids,
+                                costume_names=entry.costume_names,
                             )
                         entries[entry.svt_id] = entry
                 if entries:
@@ -559,6 +600,30 @@ class AtlasService:
             pass
 
         return load_servant_directory(cache_root, region)
+
+    async def ensure_servant_meta(
+        self,
+        svt_id: int,
+        *,
+        server: ServerRegion | None = None,
+    ) -> dict[str, Any] | None:
+        """Ensure authoritative `nice/{region}/servant/{svt_id}` JSON is cached in SQLite."""
+        region: ServerRegion = server or self.settings.server
+        cached = self.cache.get_entity("servant", svt_id, region)
+        if cached is not None:
+            return cached.load_meta()
+        try:
+            async with self.build_client() as client:
+                _, meta = await self._ensure_entity(
+                    client,
+                    "servant",
+                    svt_id,
+                    region,
+                    fetch_cn_name=(region == "JP"),
+                )
+                return meta
+        except AtlasAPIError:
+            return None
 
     async def _ensure_entity(
         self,

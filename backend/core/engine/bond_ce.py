@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import time
 from dataclasses import asdict, dataclass, field
@@ -55,8 +56,9 @@ TRAIT_ID_LABELS_CN: dict[int, str] = {
     2883: "FSN",
 }
 
-# Bump whenever servant directory schema or trait enrichment changes so cached files refresh once
-SERVANT_DIRECTORY_SCHEMA_VERSION = 2
+# Bump whenever servant directory or bond CE catalog schema changes so cached files refresh once
+SERVANT_DIRECTORY_SCHEMA_VERSION = 3
+BOND_CE_CATALOG_SCHEMA_VERSION = 2
 
 # Permanent bond-CE traits that FGO retroactively grants via `traitAdd` (missing in `basic_servant.json`)
 SUPPLEMENTAL_TRAIT_ADD_IDS: tuple[int, ...] = (2821, 2654, 2883)
@@ -125,6 +127,7 @@ class BondCeSpec:
     non_mlb_effect: BondCeEffect
     trait_label_cn: str = ""
     equip_face_url: str | None = None
+    box_face_url: str | None = None
     cn_available: bool = True
 
     @property
@@ -170,6 +173,7 @@ class BondCeSpec:
             "non_mlb_effect": self.non_mlb_effect.to_dict(),
             "trait_label_cn": self.trait_label_cn,
             "equip_face_url": self.equip_face_url,
+            "box_face_url": self.box_face_url,
             "cn_available": self.cn_available,
         }
 
@@ -189,6 +193,7 @@ class BondCeSpec:
             non_mlb_effect=BondCeEffect.from_dict(raw.get("non_mlb_effect") or {}),
             trait_label_cn=str(raw.get("trait_label_cn") or ""),
             equip_face_url=raw.get("equip_face_url"),
+            box_face_url=raw.get("box_face_url"),
             cn_available=bool(raw.get("cn_available", True)),
         )
 
@@ -202,6 +207,17 @@ class ScannedOwnedCe:
     is_equipped: bool = False
     score: float = 1.0
     page_index: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ServantBondForm:
+    """One physically selectable battle-character form (ascension stage or Spiritron Dress)."""
+
+    form_key: str
+    label_cn: str
+    trait_ids: frozenset[int]
+    is_default: bool = False
+    is_costume: bool = False
 
 
 @dataclass(slots=True)
@@ -218,6 +234,7 @@ class BondServantProfile:
     limit_count: int = 4
     from_empty_slot: bool = False
     identified: bool = True
+    forms: tuple[ServantBondForm, ...] = ()
 
 
 # FGO servants whose in-game Servant Detail displays an unlocked True Name (or ascension
@@ -246,6 +263,7 @@ class ServantDirectoryEntry:
     rarity: int
     cost: int
     trait_ids: tuple[int, ...]
+    costume_names: dict[int, str] = field(default_factory=dict)
 
     @property
     def display_name(self) -> str:
@@ -262,7 +280,7 @@ class ServantDirectoryEntry:
         return names
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "svt_id": self.svt_id,
             "name": self.name,
             "name_cn": self.name_cn,
@@ -272,9 +290,21 @@ class ServantDirectoryEntry:
             "cost": self.cost,
             "trait_ids": list(self.trait_ids),
         }
+        if self.costume_names:
+            out["costume_names"] = {str(k): v for k, v in self.costume_names.items()}
+        return out
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> ServantDirectoryEntry:
+        raw_cos = raw.get("costume_names")
+        cos_map: dict[int, str] = {}
+        if isinstance(raw_cos, dict):
+            for k, v in raw_cos.items():
+                try:
+                    if v:
+                        cos_map[int(k)] = str(v)
+                except (TypeError, ValueError):
+                    continue
         return cls(
             svt_id=int(raw["svt_id"]),
             name=str(raw.get("name") or f"#{raw['svt_id']}"),
@@ -284,6 +314,7 @@ class ServantDirectoryEntry:
             rarity=int(raw.get("rarity") or 5),
             cost=int(raw.get("cost") or 16),
             trait_ids=tuple(int(t) for t in (raw.get("trait_ids") or [])),
+            costume_names=cos_map,
         )
 
 
@@ -331,6 +362,7 @@ class BondOptimizationResult:
     eligible_servant_slots: list[int] = field(default_factory=list)
     counted_servants: list[dict[str, Any]] = field(default_factory=list)
     unallocated_slots: list[int] = field(default_factory=list)
+    form_hints: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -343,6 +375,7 @@ class BondOptimizationResult:
             "eligible_servant_slots": list(self.eligible_servant_slots),
             "counted_servants": list(self.counted_servants),
             "unallocated_slots": list(self.unallocated_slots),
+            "form_hints": list(self.form_hints),
             "warnings": list(self.warnings),
         }
 
@@ -577,12 +610,13 @@ def parse_bond_ce_from_atlas(
         (u for u in equip_face_map.values() if isinstance(u, str) and u.startswith("http")),
         None,
     )
+    faces_map = (extra.get("faces") or {}).get("equip") or {}
+    box_face_url = next(
+        (u for u in faces_map.values() if isinstance(u, str) and u.startswith("http")),
+        None,
+    )
     if face_url is None:
-        faces_map = (extra.get("faces") or {}).get("equip") or {}
-        face_url = next(
-            (u for u in faces_map.values() if isinstance(u, str) and u.startswith("http")),
-            None,
-        )
+        face_url = box_face_url
 
     builtin = BUILTIN_BOND_CE_MAP.get(ce_id)
     resolved_cn = cn_name or (builtin.name_cn if builtin else None)
@@ -606,6 +640,7 @@ def parse_bond_ce_from_atlas(
         non_mlb_effect=non_mlb_effect,
         trait_label_cn=trait_label,
         equip_face_url=face_url,
+        box_face_url=box_face_url,
     )
 
 
@@ -626,7 +661,11 @@ def load_bond_ce_catalog(
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 fetched_at = float(raw.get("fetched_at") or 0.0)
-                if max_age_seconds is None or (time.time() - fetched_at) <= max_age_seconds:
+                schema_ver = int(raw.get("schema_version") or 1)
+                if max_age_seconds is None or (
+                    schema_ver >= BOND_CE_CATALOG_SCHEMA_VERSION
+                    and (time.time() - fetched_at) <= max_age_seconds
+                ):
                     items = raw.get("items") or []
                     parsed = {
                         int(item["ce_id"]): BondCeSpec.from_dict(item)
@@ -654,6 +693,7 @@ def save_bond_ce_catalog(
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "server": server,
+        "schema_version": BOND_CE_CATALOG_SCHEMA_VERSION,
         "fetched_at": time.time(),
         "items": [spec.to_dict() for spec in sorted(specs.values(), key=lambda s: s.ce_id)],
     }
@@ -692,6 +732,19 @@ def parse_servant_directory_entry(
         else (0 if sid == 800100 else RARITY_DEFAULT_COST.get(rarity, 16))
     )
     trait_ids = extract_servant_trait_ids(raw, limit_count=4)
+    costume_names: dict[int, str] = {}
+    raw_cos = raw.get("costume")
+    if isinstance(raw_cos, dict):
+        for ck, cv in raw_cos.items():
+            if not isinstance(cv, dict) or int(cv.get("costumeCollectionNo") or 0) <= 0:
+                continue
+            cname = str(cv.get("shortName") or cv.get("name") or "").strip()
+            try:
+                cid = int(cv.get("battleCharaId") or ck)
+            except (TypeError, ValueError):
+                continue
+            if cname:
+                costume_names[cid] = cname
     return ServantDirectoryEntry(
         svt_id=sid,
         name=str(raw.get("name") or f"#{sid}"),
@@ -701,6 +754,7 @@ def parse_servant_directory_entry(
         rarity=rarity,
         cost=cost,
         trait_ids=tuple(sorted(trait_ids)),
+        costume_names=costume_names,
     )
 
 
@@ -868,13 +922,156 @@ def extract_servant_trait_ids(
     if not isinstance(costumes, dict):
         costumes = (servant_meta.get("profile") or {}).get("costume")
     if isinstance(costumes, dict):
+        # In Atlas `basic_servant.json`, ordinary Ascension 1/2/3 battle sprites appear inside
+        # `costume` with `id = 0, 1, 3` and `costumeCollectionNo = 0`. Only real Spiritron Dresses
+        # (霊衣) carry `costumeCollectionNo > 0`.
         has_real_costume = any(
-            isinstance(v, dict) and int(v.get("id") or 0) > 0 for v in costumes.values()
+            isinstance(v, dict) and int(v.get("costumeCollectionNo") or 0) > 0
+            for v in costumes.values()
         )
         if has_real_costume:
             ids.add(2780)
 
     return frozenset(ids)
+
+
+def _format_ascension_stage_label(stages: list[int]) -> str:
+    """Format Atlas battle stage indices (`0=第1阶段`, `1=第2阶段`, `3=第3阶段`) in concise CN."""
+    nums: list[int] = []
+    for st in stages:
+        display = 1 if st == 0 else (2 if st in (1, 2) else 3)
+        if display not in nums:
+            nums.append(display)
+    nums.sort()
+    if nums == [1, 2, 3]:
+        return "任意阶段"
+    if nums == [1, 2]:
+        return "第1~2阶段"
+    if nums == [2, 3]:
+        return "第2~3阶段"
+    if len(nums) == 1:
+        return f"第{nums[0]}阶段"
+    return "或".join(f"第{n}阶段" for n in nums)
+
+
+def extract_servant_bond_forms(
+    servant_meta: dict[str, Any],
+    *,
+    default_limit_count: int = 4,
+    fallback_class_name: str | None = None,
+    costume_names: dict[int, str] | None = None,
+) -> tuple[ServantBondForm, ...]:
+    """Extract all physically selectable battle forms (ascension stages + costumes) for a servant.
+
+    Returns deduplicated `ServantBondForm` entries with the default form (`default_limit_count`)
+    placed first. Only servants with stage- or costume-dependent traits produce multiple forms.
+    """
+    default_tids = extract_servant_trait_ids(
+        servant_meta,
+        limit_count=default_limit_count,
+        fallback_class_name=fallback_class_name,
+    )
+    default_stage = 0 if default_limit_count == 0 else (1 if default_limit_count in (1, 2) else 3)
+    if not servant_meta:
+        return (
+            ServantBondForm(
+                form_key=f"asc_{default_stage}",
+                label_cn=_format_ascension_stage_label([default_stage]),
+                trait_ids=default_tids,
+                is_default=True,
+                is_costume=False,
+            ),
+        )
+
+    asc_indiv = (servant_meta.get("ascensionAdd") or {}).get("individuality") or {}
+    cos_map = asc_indiv.get("costume") if isinstance(asc_indiv, dict) else None
+
+    # 1) Group battle ascension stages (0 = Stage 1, 1 = Stage 2, 3 = Stage 3) by exact trait set
+    stage_groups: dict[frozenset[int], list[int]] = {}
+    for st in (default_stage, 0, 1, 3):
+        tids = (
+            default_tids
+            if st == default_stage
+            else extract_servant_trait_ids(
+                servant_meta,
+                limit_count=st,
+                fallback_class_name=fallback_class_name,
+            )
+        )
+        grp = stage_groups.setdefault(tids, [])
+        if st not in grp:
+            grp.append(st)
+
+    forms: list[ServantBondForm] = []
+    seen_sets: set[frozenset[int]] = set()
+    for tids, stages in stage_groups.items():
+        is_def = default_stage in stages
+        forms.append(
+            ServantBondForm(
+                form_key=f"asc_{stages[0]}",
+                label_cn=_format_ascension_stage_label(stages),
+                trait_ids=tids,
+                is_default=is_def,
+                is_costume=False,
+            )
+        )
+        seen_sets.add(tids)
+
+    # 2) Add Spiritron Dress costume forms from `ascensionAdd.individuality.costume`
+    if isinstance(cos_map, dict) and cos_map:
+        perm_add: set[int] = set()
+        for ta in servant_meta.get("traitAdd") or []:
+            if not isinstance(ta, dict) or int(ta.get("eventId") or 0) != 0:
+                continue
+            if int(ta.get("limitCount", -1)) == -1:
+                for t in ta.get("trait") or []:
+                    if isinstance(t, dict) and isinstance(t.get("id"), int):
+                        perm_add.add(int(t["id"]))
+        cls_name = str(servant_meta.get("className") or fallback_class_name or "").strip().lower()
+        cls_tids = set(CLASS_NAME_TO_TRAIT_IDS.get(cls_name, ()))
+        cos_name_lookup: dict[int, str] = dict(costume_names or {})
+        raw_prof_cos = (servant_meta.get("profile") or {}).get("costume")
+        if isinstance(raw_prof_cos, dict):
+            for ck, cv in raw_prof_cos.items():
+                if isinstance(cv, dict):
+                    nm = str(cv.get("shortName") or cv.get("name") or "").strip()
+                    if nm:
+                        try:
+                            cos_name_lookup.setdefault(int(ck), nm)
+                        except (TypeError, ValueError):
+                            pass
+
+        for raw_cid, clist in cos_map.items():
+            if not isinstance(clist, list) or not clist:
+                continue
+            cos_tids = {
+                int(t["id"]) for t in clist if isinstance(t, dict) and isinstance(t.get("id"), int)
+            }
+            cos_tids |= perm_add | cls_tids
+            cos_tids.add(2780)
+            frozen_cos = frozenset(cos_tids)
+            if frozen_cos in seen_sets:
+                continue
+            seen_sets.add(frozen_cos)
+            try:
+                cid_int = int(raw_cid)
+            except (TypeError, ValueError):
+                cid_int = 0
+            cname = cos_name_lookup.get(cid_int, "")
+            label = f"穿戴灵衣「{cname}」" if cname else "穿戴对应灵衣"
+            forms.append(
+                ServantBondForm(
+                    form_key=f"cos_{raw_cid}",
+                    label_cn=label,
+                    trait_ids=frozen_cos,
+                    is_default=False,
+                    is_costume=True,
+                )
+            )
+
+    # Ensure default form is strictly first
+    forms.sort(key=lambda f: (not f.is_default, f.is_costume))
+    return tuple(forms)
 
 
 def resolve_plan_base_bond(
@@ -942,20 +1139,28 @@ def build_servant_profiles(
                 if ent is not None:
                     meta = ent.load_meta()
                     break
+        dir_entry = directory.get(member.svt_id) if directory else None
         if meta:
             trait_ids = extract_servant_trait_ids(
                 meta,
                 limit_count=member.limit_count,
                 fallback_class_name=member.class_name,
             )
+            forms = extract_servant_bond_forms(
+                meta,
+                default_limit_count=member.limit_count,
+                fallback_class_name=member.class_name,
+                costume_names=dir_entry.costume_names if dir_entry else None,
+            )
             raw_cost = meta.get("cost")
             cost = int(raw_cost) if isinstance(raw_cost, int) and raw_cost >= 0 else 16
-        elif directory and member.svt_id in directory:
-            entry = directory[member.svt_id]
-            trait_ids = frozenset(entry.trait_ids)
-            cost = entry.cost
+        elif dir_entry is not None:
+            trait_ids = frozenset(dir_entry.trait_ids)
+            forms = ()
+            cost = dir_entry.cost
         else:
             trait_ids = extract_servant_trait_ids({}, fallback_class_name=member.class_name)
+            forms = ()
             cost = 16
 
         is_sup = member.is_support or (resolved_sup is not None and member.slot == resolved_sup)
@@ -970,6 +1175,7 @@ def build_servant_profiles(
             limit_count=member.limit_count,
             from_empty_slot=False,
             identified=True,
+            forms=forms,
         )
 
     # Incorporate live-inspected servants sitting in plan-empty non-support slots
@@ -989,6 +1195,7 @@ def build_servant_profiles(
                     limit_count=detected.limit_count,
                     from_empty_slot=True,
                     identified=detected.identified,
+                    forms=detected.forms,
                 )
             else:
                 profiles_by_slot[slot] = BondServantProfile(
@@ -1155,8 +1362,7 @@ def optimize_bond_ces(
         owned_ces,
         key=lambda o: (o.ce_id, not o.is_mlb, not o.is_equipped),
     )
-    candidates: list[tuple[BondCeSpec, bool, float, list[int]]] = []
-    # Keep track of portrait series uniqueness (in FGO only 1 Heroic Spirit Portrait can be owned)
+    available_pool: list[tuple[BondCeSpec, bool]] = []
     for item in ordered_owned:
         spec = catalog.get(item.ce_id)
         if spec is None:
@@ -1166,22 +1372,163 @@ def optimize_bond_ces(
         if excluded_counts.get(item.ce_id, 0) > 0:
             excluded_counts[item.ce_id] -= 1
             continue
-        gain, matched = compute_ce_marginal_gain(spec, item.is_mlb, servants, base_bond)
-        if gain <= 0.0 and not eligible_slots:
-            # If no servants are eligible (e.g., all plan servants marked full bond or only empty
-            # slots targeted), fall back to ranking universal CEs by raw base_bond value so we
-            # still pick the best general bond CEs (Lunchtime > Teatime/Holmes > +50) instead of 0.
-            eff = spec.effect_for(item.is_mlb)
-            if not eff.trait_groups and eff.is_nonzero():
-                gain = base_bond * (eff.rate_permille / 1000.0) + eff.add_flat
-                matched = []
-        if gain > 0.0:
-            candidates.append((spec, item.is_mlb, gain, matched))
+        available_pool.append((spec, item.is_mlb))
 
-    if not eligible_slots and candidates:
+    # Build physically selectable concrete form options per eligible servant (projected onto the
+    # trait IDs actually referenced by bond CEs in `catalog`, so non-bond traits collapse cleanly).
+    relevant_tids: set[int] = {
+        tid
+        for spec in catalog.values()
+        for eff in (spec.mlb_effect, spec.non_mlb_effect)
+        for grp in eff.trait_groups
+        for tid in grp
+    }
+    servant_form_choices: list[tuple[BondServantProfile, list[ServantBondForm]]] = []
+    for s in eligible_servants:
+        def_form = next((f for f in s.forms if f.is_default), None)
+        if def_form is None:
+            def_form = ServantBondForm(
+                form_key="default",
+                label_cn="第3阶段" if s.limit_count >= 3 else f"第{max(1, s.limit_count)}阶段",
+                trait_ids=s.trait_ids,
+                is_default=True,
+                is_costume=False,
+            )
+        dedup_forms: list[ServantBondForm] = [def_form]
+        seen_proj: set[frozenset[int]] = {frozenset(def_form.trait_ids & relevant_tids)}
+        for form in s.forms:
+            if form is def_form or form.is_default:
+                continue
+            proj = frozenset(form.trait_ids & relevant_tids)
+            if proj in seen_proj:
+                continue
+            seen_proj.add(proj)
+            dedup_forms.append(form)
+        servant_form_choices.append((s, dedup_forms))
+
+    # Enumerate joint concrete party form combinations (always ≤ 64; typically 1..4 in FGO)
+    if servant_form_choices:
+        raw_combos = itertools.product(*(choices for _, choices in servant_form_choices))
+        form_combos: list[tuple[ServantBondForm, ...]] = list(itertools.islice(raw_combos, 64))
+    else:
+        form_combos = [()]
+
+    # Exact 2D 0/1 Knapsack DP solver for one concrete party form assignment
+    DpScore = tuple[int, int, int, int]
+    GlobalRank = tuple[int, int, int, int, int, int]
+    best_global_rank: GlobalRank | None = None
+    best_chosen_items: list[tuple[BondCeSpec, bool, float, list[int]]] = []
+    best_combo: tuple[ServantBondForm, ...] = form_combos[0] if form_combos else ()
+    any_candidates = False
+
+    for combo in form_combos:
+        if combo:
+            form_by_slot = {
+                svt.slot: chosen_form
+                for (svt, _), chosen_form in zip(servant_form_choices, combo, strict=False)
+            }
+            eff_servants = [
+                BondServantProfile(
+                    slot=s.slot,
+                    svt_id=s.svt_id,
+                    name=s.name,
+                    cost=s.cost,
+                    trait_ids=form_by_slot[s.slot].trait_ids
+                    if s.slot in form_by_slot
+                    else s.trait_ids,
+                    is_support=s.is_support,
+                    is_full_bond=s.is_full_bond,
+                    limit_count=s.limit_count,
+                    from_empty_slot=s.from_empty_slot,
+                    identified=s.identified,
+                    forms=s.forms,
+                )
+                for s in servants
+            ]
+        else:
+            eff_servants = servants
+
+        candidates: list[tuple[BondCeSpec, bool, float, list[int]]] = []
+        for spec, is_mlb in available_pool:
+            gain, matched = compute_ce_marginal_gain(spec, is_mlb, eff_servants, base_bond)
+            if gain <= 0.0 and not eligible_slots:
+                eff = spec.effect_for(is_mlb)
+                if not eff.trait_groups and eff.is_nonzero():
+                    gain = base_bond * (eff.rate_permille / 1000.0) + eff.add_flat
+                    matched = []
+            if gain > 0.0:
+                candidates.append((spec, is_mlb, gain, matched))
+
+        if not candidates:
+            continue
+        any_candidates = True
+
+        max_k = min(len(clean_slots), len(candidates))
+        max_cost = (
+            available_cost_budget
+            if available_cost_budget is not None
+            else sum(sorted((c[0].cost for c in candidates), reverse=True)[:max_k])
+        )
+
+        dp: list[dict[int, tuple[DpScore, tuple[int, ...]]]] = [{} for _ in range(max_k + 1)]
+        dp[0][0] = ((0, 0, 0, 0), ())
+
+        for idx, (spec, _is_mlb, gain, _matched) in enumerate(candidates):
+            ce_cost = max(0, spec.cost)
+            if ce_cost > max_cost:
+                continue
+            gain_milli = round(gain * 1000)
+            atk_tier = spec.atk_tier
+            atk_max = spec.atk_max
+
+            for k in range(max_k - 1, -1, -1):
+                cur_states = list(dp[k].items())
+                nxt_layer = dp[k + 1]
+                for used_cost, (sc, chosen) in cur_states:
+                    new_cost = used_cost + ce_cost
+                    if new_cost > max_cost:
+                        continue
+                    new_sc: DpScore = (
+                        sc[0] + gain_milli,
+                        sc[1] + atk_tier,
+                        sc[2] + atk_max,
+                        sc[3] - ce_cost,
+                    )
+                    prev = nxt_layer.get(new_cost)
+                    if prev is None or new_sc > prev[0]:
+                        nxt_layer[new_cost] = (new_sc, (*chosen, idx))
+
+        best_dp_score: DpScore = (-1, -1, -1, -999999)
+        best_indices: tuple[int, ...] = ()
+        for k in range(1, max_k + 1):
+            for sc, chosen in dp[k].values():
+                if sc > best_dp_score:
+                    best_dp_score = sc
+                    best_indices = chosen
+
+        if not best_indices:
+            continue
+
+        # Equal bond gain strictly prefers default Stage 3 (and ascension stages over costumes)
+        costume_switches = sum(1 for f in combo if not f.is_default and f.is_costume)
+        asc_switches = sum(1 for f in combo if not f.is_default and not f.is_costume)
+        global_rank: GlobalRank = (
+            best_dp_score[0],
+            -costume_switches,
+            -asc_switches,
+            best_dp_score[1],
+            best_dp_score[2],
+            best_dp_score[3],
+        )
+        if best_global_rank is None or global_rank > best_global_rank:
+            best_global_rank = global_rank
+            best_chosen_items = [candidates[i] for i in best_indices]
+            best_combo = combo
+
+    if not eligible_slots and any_candidates:
         warnings.append("剧本内所有参战从者均已标记满绊或为空，将按全队通用羁绊加成优先推荐")
 
-    if not candidates:
+    if not any_candidates:
         warnings.append("未找到可提供正羁绊收益的剩余候选礼装")
         return BondOptimizationResult(
             base_bond=base_bond,
@@ -1192,55 +1539,7 @@ def optimize_bond_ces(
             warnings=warnings,
         )
 
-    max_k = min(len(clean_slots), len(candidates))
-    # Budget cap: if None, unbounded (use sum of top-k costs)
-    max_cost = (
-        available_cost_budget
-        if available_cost_budget is not None
-        else sum(sorted((c[0].cost for c in candidates), reverse=True)[:max_k])
-    )
-
-    # Exact 2D 0/1 Knapsack DP:
-    # dp[k][c] = (score_tuple, chosen_candidate_indices)
-    # score_tuple = (gain_milli, atk_tier_sum, atk_max_sum, -cost_sum)
-    ScoreTuple = tuple[int, int, int, int]
-    dp: list[dict[int, tuple[ScoreTuple, tuple[int, ...]]]] = [{} for _ in range(max_k + 1)]
-    dp[0][0] = ((0, 0, 0, 0), ())
-
-    for idx, (spec, _is_mlb, gain, _matched) in enumerate(candidates):
-        ce_cost = max(0, spec.cost)
-        if ce_cost > max_cost:
-            continue
-        gain_milli = round(gain * 1000)
-        atk_tier = spec.atk_tier
-        atk_max = spec.atk_max
-
-        for k in range(max_k - 1, -1, -1):
-            cur_states = list(dp[k].items())
-            nxt_layer = dp[k + 1]
-            for used_cost, (sc, chosen) in cur_states:
-                new_cost = used_cost + ce_cost
-                if new_cost > max_cost:
-                    continue
-                new_sc: ScoreTuple = (
-                    sc[0] + gain_milli,
-                    sc[1] + atk_tier,
-                    sc[2] + atk_max,
-                    sc[3] - ce_cost,
-                )
-                prev = nxt_layer.get(new_cost)
-                if prev is None or new_sc > prev[0]:
-                    nxt_layer[new_cost] = (new_sc, (*chosen, idx))
-
-    best_score: ScoreTuple = (-1, -1, -1, -999999)
-    best_indices: tuple[int, ...] = ()
-    for k in range(1, max_k + 1):
-        for sc, chosen in dp[k].values():
-            if sc > best_score:
-                best_score = sc
-                best_indices = chosen
-
-    if not best_indices:
+    if not best_chosen_items:
         warnings.append(
             f"在剩余 COST 上限（{available_cost_budget}）内无法装备任何候选羁绊礼装"
         )
@@ -1253,7 +1552,58 @@ def optimize_bond_ces(
             warnings=warnings,
         )
 
-    chosen_items = [candidates[i] for i in best_indices]
+    chosen_items = list(best_chosen_items)
+
+    # Record explicit form-adjustment hints for any servant whose winning form differs from default
+    form_hints: list[dict[str, Any]] = []
+    for (svt, choices), selected_form in zip(servant_form_choices, best_combo, strict=False):
+        if selected_form.is_default or not choices:
+            continue
+        default_form = choices[0]
+        def_prof = BondServantProfile(
+            slot=svt.slot,
+            svt_id=svt.svt_id,
+            name=svt.name,
+            cost=svt.cost,
+            trait_ids=default_form.trait_ids,
+        )
+        sel_prof = BondServantProfile(
+            slot=svt.slot,
+            svt_id=svt.svt_id,
+            name=svt.name,
+            cost=svt.cost,
+            trait_ids=selected_form.trait_ids,
+        )
+        triggered_ces: list[str] = []
+        extra_gain = 0.0
+        for spec, is_mlb, _gain, _matched in chosen_items:
+            eff = spec.effect_for(is_mlb)
+            sel_hit = effect_matches_servant(eff, sel_prof)
+            def_hit = effect_matches_servant(eff, def_prof)
+            per_svt = base_bond * (eff.rate_permille / 1000.0) + eff.add_flat
+            if sel_hit and not def_hit:
+                triggered_ces.append(spec.display_name)
+                extra_gain += per_svt
+            elif def_hit and not sel_hit:
+                extra_gain -= per_svt
+        if triggered_ces and extra_gain > 0.0:
+            form_hints.append(
+                {
+                    "slot": svt.slot,
+                    "svt_id": svt.svt_id,
+                    "name": svt.name,
+                    "recommended_form": selected_form.label_cn,
+                    "is_costume": selected_form.is_costume,
+                    "triggered_ces": triggered_ces,
+                    "extra_bond_gain": round(extra_gain, 1),
+                }
+            )
+            ce_str = "、".join(f"「{c}」" for c in triggered_ces)
+            costume_note = "（若未解锁该灵衣则本次加成不生效）" if selected_form.is_costume else ""
+            warnings.append(
+                f"形态调整提示：{svt.slot + 1}号位「{svt.name}」需切换为【{selected_form.label_cn}】"
+                f"{costume_note}，以吃满{ce_str}的羁绊加成（+{extra_gain:.0f}）"
+            )
     # Step B: Assign highest-ATK CEs to user-marked ATK priority slots, then frontline (0..2)
     chosen_items.sort(
         key=lambda item: (item[0].atk_tier, item[0].atk_max, item[0].atk_base, item[2]),
@@ -1301,6 +1651,7 @@ def optimize_bond_ces(
         eligible_servant_slots=eligible_slots,
         counted_servants=counted_servants,
         unallocated_slots=unallocated,
+        form_hints=form_hints,
         warnings=warnings,
     )
 

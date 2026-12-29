@@ -1411,12 +1411,12 @@ def test_empty_slot_servant_detail_long_press_class_disambiguation_and_learned_p
     )
 
     def _detail_boxes(_cls, img, server="JP"):
-        # Band 1: top-right Name band (w≈1235, h≈96); Band 2: Class band (w≈490, h≈44); Band 3: COST (w≈410, h≈85)
+        # Band 1 (padded): w≈1275, h≈256; Band 2 (padded Class): w≈530, h≈124; Band 3 (COST): w≈410, h≈85
         h, w = img.shape[:2]
-        if w >= 1000 and h <= 120:
-            return [("アルトリア・ペンドラゴン", (420, 14, 960, 78), 0.98)]
-        if 440 <= w <= 560 and h <= 60:
-            return [("ランサー", (260, 8, 420, 36), 0.99)]
+        if w >= 1000:
+            return [("アルトリア・ペンドラゴン", (440, 94, 980, 158), 0.98)]
+        if 460 <= w <= 580:
+            return [("ランサー", (280, 48, 440, 76), 0.99)]
         if 360 <= w <= 460 and h <= 105:
             return [("COST 16", (60, 15, 220, 55), 0.99)]
         return [("16+12", (10, 5, 110, 35), 0.99)]
@@ -1481,6 +1481,11 @@ def test_sync_optimal_bond_ces_unequips_unallocated_slot_before_equipping_empty_
     monkeypatch.setattr(builder.battle_vision, "is_team_slot_loaded", lambda _f, _s: True)
     monkeypatch.setattr(
         builder.team_vision, "read_total_cost", lambda _f, on_box_screen=False: (115, 115)
+    )
+    monkeypatch.setattr(
+        builder.team_vision,
+        "is_team_ce_slot_equipped",
+        lambda _f, slot: slot_costs.get(slot, 0) > 0,
     )
     monkeypatch.setattr(
         builder.team_vision,
@@ -1640,10 +1645,10 @@ def test_filter_orange_selected_star5_never_double_tapped_and_detail_waits_for_l
         # Bottom-right Loading ROI check: bright white patch on f_loading returns 'Loading...'
         if w >= 550 and h <= 140 and float(img.mean()) < 100 and (img[:, :, 2] > 200).sum() > 200:
             return [("Loading...", (140, 45, 390, 95), 0.99)]
-        if w >= 1000 and h <= 120:
-            return [("メリュジーヌ", (420, 14, 960, 78), 0.98)]
-        if 440 <= w <= 560 and h <= 60:
-            return [("ランサー", (260, 8, 420, 36), 0.99)]
+        if w >= 1000:
+            return [("メリュジーヌ", (440, 94, 980, 158), 0.98)]
+        if 440 <= w <= 580:
+            return [("ランサー", (280, 48, 440, 76), 0.99)]
         if 360 <= w <= 460 and h <= 105:
             return [("COST 16", (60, 15, 220, 55), 0.99)]
         return []
@@ -1746,3 +1751,129 @@ def test_party_edit_clear_all_ces_button_detection_and_disband_guard(
         ),
     )
     assert vision.detect_party_clear_ces_confirm_button(f_confirm) is None
+
+
+def test_box_face_preferred_for_ce_box_and_cleared_empty_slot_never_hallucinates_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1) CE Box scan prefers 128x128 `box_face` over 150x68 `equip_face`.
+    2) When party CEs were cleared (or slot is visually empty), noisy OCR '3+9' must NEVER trigger
+       a false unequip or reset the active 5★+絆アップ CE Box filter."""
+    from backend.core.engine.bond_ce import BondServantProfile, ScannedOwnedCe
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+
+    # Register a mismatched dummy equip_face AND a true 128x128 box_face for CE #9407480 (NFF Love)
+    wrong_ef = _write_synthetic_patch(tmp_path / "wrong_ef.png", seed=1, size=(150, 68), cool_palette=True)
+    true_bf = _write_synthetic_patch(tmp_path / "true_bf.png", seed=7480, size=(128, 128), cool_palette=True)
+    cache.upsert_asset("equip", 9407480, "equip_face", "equip_9407480", "http://x/ef", wrong_ef)
+    cache.upsert_asset("equip", 9407480, "box_face", "box_9407480", "http://x/bf", true_bf)
+
+    # Render scaled 208x208 box_face card in CE Box grid (like real 1080p FGO 7-col grid)
+    bf_img = load_image(true_bf)
+    assert bf_img is not None
+    bf_card = cv2.resize(bf_img, (211, 211), interpolation=cv2.INTER_AREA)
+    f_box = np.full((1080, 1920, 3), 25, dtype=np.uint8)
+    f_box[570 : 570 + 211, 220 : 220 + 211] = bf_card
+    cv2.circle(f_box, (220 + 190, 570 + 190), 14, (20, 220, 250), -1)  # golden MLB star
+
+    found, _ = vision.scan_bond_ces_on_page(f_box, [9407480])
+    assert len(found) == 1 and found[0].ce_id == 9407480 and found[0].is_mlb is True
+    box_hit = vision.find_ce_in_box(f_box, 9407480, require_mlb=True)
+    assert box_hit.match is not None and box_hit.match.score >= 0.90
+
+    # 2) Empty slot 5 with noisy OCR returning CE cost 9 MUST be ignored when all_party_ces_cleared=True,
+    #    keeping skip_filter=True (5★+絆アップ intact) across all bond CE equips!
+    f_team = _make_team_frame(mapper, support_slot=1)
+    driver = _ScriptedDriver([f_team, f_box, f_team, f_team])
+    builder = TeamFormationBuilder(driver, cache)
+
+    monkeypatch.setattr(builder, "_wait_for_team_screen", lambda _t: f_team)
+    monkeypatch.setattr(builder, "_wait_leave_team_screen", lambda _t: f_box)
+    monkeypatch.setattr(builder.battle_vision, "is_team_slot_loaded", lambda _f, _s: True)
+    monkeypatch.setattr(
+        builder.team_vision, "read_total_cost", lambda _f, on_box_screen=False: (67, 115)
+    )
+    # Simulate noisy OCR hallucinating CE cost 9 on empty slot 5!
+    monkeypatch.setattr(builder.team_vision, "read_team_slot_ce_cost", lambda _f, slot: 9 if slot == 5 else 0)
+    monkeypatch.setattr(builder.team_vision, "is_team_ce_slot_equipped", lambda _f, _s: False)
+    monkeypatch.setattr(
+        builder.team_vision,
+        "identify_live_empty_slot_servant",
+        lambda _f, slot, **_kw: {
+            3: BondServantProfile(3, 500300, "玉藻前", 16, frozenset({2821, 304})),
+            4: BondServantProfile(4, 302400, "玉藻前", 16, frozenset({2821})),
+            5: BondServantProfile(5, 700900, "阿斯忒里俄斯", 3, frozenset({2821, 304})),
+        }.get(slot),
+    )
+    monkeypatch.setattr(builder, "_apply_bond_ce_box_filter", lambda _cfg: True)
+    monkeypatch.setattr(
+        builder,
+        "_scan_owned_bond_ces_in_box",
+        lambda _cat, _cfg, bond_filter_applied=True: [
+            ScannedOwnedCe(9407480, is_mlb=True),  # NFF Love (Beast-like +20%, 5/5 = +1318)
+            ScannedOwnedCe(9408800, is_mlb=True),  # Alien God (Evil +20%, 4/5 = +1054)
+        ],
+    )
+
+    unequip_calls: list[int] = []
+    pick_skip_flags: list[bool] = []
+    monkeypatch.setattr(
+        builder,
+        "_unequip_ce_on_slot",
+        lambda slot, _cfg: (unequip_calls.append(slot) or True, False),
+    )
+
+    def _rec_pick(slot: int, ce_id: int, _name: str, **kw: object) -> str:
+        pick_skip_flags.append(bool(kw.get("skip_filter")))
+        return "ok"
+
+    monkeypatch.setattr(builder, "_pick_ce_by_id_for_slot", _rec_pick)
+
+    cache.upsert_entity(
+        "servant", 3300100, "JP", {"id": 3300100, "cost": 16, "traits": [{"id": 2821}, {"id": 304}]}
+    )
+    cache.upsert_entity(
+        "servant",
+        604200,
+        "JP",
+        {
+            "id": 604200,
+            "cost": 16,
+            "traits": [{"id": 105}, {"id": 304}],
+            "traitAdd": [{"idx": 1, "trait": [{"id": 2821}], "limitCount": -1, "eventId": 0}],
+        },
+    )
+    plan = BattlePlan(
+        plan_id="p-kemono-clear",
+        name="全解除兽科测试",
+        server="JP",
+        team=[
+            TeamMember(slot=0, svt_id=3300100, name_cn="德拉科"),
+            TeamMember(slot=1, svt_id=2801400, name_cn="助战", is_support=True),
+            TeamMember(slot=2, svt_id=604200, name_cn="光狐"),
+        ],
+    )
+    ok, assigned, _ = builder._sync_optimal_bond_ces(
+        plan,
+        TeamSyncConfig(
+            auto_bond_ce=True,
+            bond_ce_slots=[0, 2, 3, 4, 5],
+            bond_atk_priority_slots=[0],
+            bond_include_4star=False,
+            action_delay_sec=0.01,
+        ),
+        game_support_slot=1,
+        target_slots=[0, 2, 3, 4, 5],
+        own_by_slot={m.slot: m for m in plan.team if not m.is_support},
+        step_idx=0,
+        total_steps=10,
+        all_party_ces_cleared=True,
+    )
+    assert ok is True
+    assert unequip_calls == []  # Never tries to unequip empty slot 5!
+    assert pick_skip_flags == [True, True]  # 5★+絆アップ filter stayed active for every bond CE!
+    assert assigned[0][0] == 9407480  # NFF Love on ATK-priority slot 1 (index 0)
+    assert assigned[2][0] == 9408800  # Alien God on frontline slot 3 (index 2)

@@ -51,14 +51,18 @@ def parse_slot_cost_pair(text: str) -> tuple[int, int] | None:
 
 
 def _preprocess_cost_roi(roi_bgr: np.ndarray) -> np.ndarray | None:
-    """Upscale and isolate bright white/crimson COST digits onto a clean high-contrast strip."""
+    """Isolate bright white/crimson COST digits onto a generously padded high-contrast canvas."""
     if roi_bgr is None or roi_bgr.size == 0:
         return None
     h, w = roi_bgr.shape[:2]
-    up = cv2.resize(roi_bgr, (max(4, w * 2), max(4, h * 2)), interpolation=cv2.INTER_CUBIC)
-    hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
+    src = (
+        cv2.resize(roi_bgr, (max(4, w * 2), max(4, h * 2)), interpolation=cv2.INTER_CUBIC)
+        if h < 52
+        else roi_bgr
+    )
+    hsv = cv2.cvtColor(src, cv2.COLOR_BGR2HSV)
     # Normal white/gold digits OR crimson over-limit digits
-    white_mask = (hsv[:, :, 1] < 85) & (hsv[:, :, 2] > 165)
+    white_mask = (hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 180)
     red_mask = (
         ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 168))
         & (hsv[:, :, 1] >= 110)
@@ -67,16 +71,16 @@ def _preprocess_cost_roi(roi_bgr: np.ndarray) -> np.ndarray | None:
     fg = (white_mask | red_mask).astype(np.uint8) * 255
     ys, xs = np.where(fg > 0)
     if len(xs) < 10:
-        return up
-    pad = 8
-    x1 = max(0, int(xs.min()) - pad)
-    x2 = min(up.shape[1], int(xs.max()) + pad)
-    y1 = max(0, int(ys.min()) - pad)
-    y2 = min(up.shape[0], int(ys.max()) + pad)
+        return cv2.copyMakeBorder(src, 36, 36, 36, 36, cv2.BORDER_REPLICATE)
+    x1 = max(0, int(xs.min()) - 6)
+    x2 = min(src.shape[1], int(xs.max()) + 6)
+    y1 = max(0, int(ys.min()) - 6)
+    y2 = min(src.shape[0], int(ys.max()) + 6)
     crop = fg[y1:y2, x1:x2]
-    # Dark text on white background works best for PP-OCR recognition
+    # Dark text on generously padded white background gives crisp PP-OCR digit accuracy
     inv = 255 - crop
-    return cv2.cvtColor(inv, cv2.COLOR_GRAY2BGR)
+    padded = cv2.copyMakeBorder(inv, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255)
+    return cv2.cvtColor(padded, cv2.COLOR_GRAY2BGR)
 
 
 def normalize_servant_name(text: str) -> str:
@@ -261,11 +265,18 @@ class LocalOcrEngine:
         if not res:
             return "", 0.0
         first = res[0]
-        if isinstance(first, (list, tuple)) and len(first) >= 2:
-            # rec-only mode returns [[text, score]]
-            text = str(first[0] or "").strip()
+        if isinstance(first, (list, tuple)):
+            # RapidOCR may return [[text, score]] (2-tuple) or [[poly, text, score]] (3-tuple)
+            if len(first) >= 3 and isinstance(first[0], (list, tuple)):
+                text = str(first[1] or "").strip()
+                raw_conf = first[2]
+            elif len(first) >= 2:
+                text = str(first[0] or "").strip()
+                raw_conf = first[1]
+            else:
+                return "", 0.0
             try:
-                conf = float(first[1])
+                conf = float(raw_conf)
             except (TypeError, ValueError):
                 conf = 0.0
             return text, conf
@@ -317,36 +328,58 @@ class LocalOcrEngine:
         """Read `current/max` party COST digits from a cropped Team or CE-Box COST ROI."""
         if roi_bgr is None or roi_bgr.size == 0:
             return None
-        # 1) Fast det+rec scan handles 2-line layouts ('TOTAL COST' stacked above '98/114')
-        boxes = cls.read_boxes(roi_bgr, server=server)
-        for text, _rect, _score in boxes:
-            parsed = parse_cost_fraction(text)
-            if parsed is not None:
-                return parsed
-        if boxes:
-            joined = " ".join(t for t, _, _ in boxes)
-            parsed = parse_cost_fraction(joined)
-            if parsed is not None:
-                return parsed
 
-        # 2) Direct rec-only line pass
+        # 1) High-contrast padded digit pass first (~5ms, avoids DBNet splitting '115/115' into '11' + '5/115')
+        prep = _preprocess_cost_roi(roi_bgr)
+        if prep is not None:
+            txt_p, _ = cls.read_line(prep, server=server)
+            parsed_p = parse_cost_fraction(txt_p)
+            if parsed_p is not None:
+                return parsed_p
+
+        # 2) Det+rec scan (handles 2-line layouts like 'TOTAL COST' stacked above '98/114')
+        def _parse_boxes(boxes: list[tuple[str, Rect, float]]) -> tuple[int, int] | None:
+            if not boxes:
+                return None
+            # Group boxes on the same horizontal row left-to-right before individual fallback
+            ordered = sorted(boxes, key=lambda b: ((b[1][1] + b[1][3]) // 2, b[1][0]))
+            rows: list[list[tuple[str, Rect, float]]] = []
+            for box in ordered:
+                cy = (box[1][1] + box[1][3]) // 2
+                bh = max(12, box[1][3] - box[1][1])
+                if rows and abs(cy - (rows[-1][0][1][1] + rows[-1][0][1][3]) // 2) <= bh * 0.6:
+                    rows[-1].append(box)
+                else:
+                    rows.append([box])
+            for row in rows:
+                row.sort(key=lambda b: b[1][0])
+                tight = "".join(t for t, _, _ in row)
+                parsed_row = parse_cost_fraction(tight)
+                if parsed_row is not None:
+                    return parsed_row
+            for text, _rect, _score in ordered:
+                parsed_one = parse_cost_fraction(text)
+                if parsed_one is not None:
+                    return parsed_one
+            return parse_cost_fraction(" ".join(t for t, _, _ in ordered))
+
+        parsed_b = _parse_boxes(cls.read_boxes(roi_bgr, server=server))
+        if parsed_b is not None:
+            return parsed_b
+
+        # 3) Direct rec-only line pass on raw ROI
         txt, _ = cls.read_line(roi_bgr, server=server)
         parsed = parse_cost_fraction(txt)
         if parsed is not None:
             return parsed
 
-        # 3) High-contrast upscaled digit preprocessing fallback
-        prep = _preprocess_cost_roi(roi_bgr)
+        # 4) Padded det+rec fallbacks (prep + raw) for border-clipped fractions
         if prep is not None:
-            txt2, _ = cls.read_line(prep, server=server)
-            parsed2 = parse_cost_fraction(txt2)
-            if parsed2 is not None:
-                return parsed2
-            for text, _rect, _score in cls.read_boxes(prep, server=server):
-                parsed3 = parse_cost_fraction(text)
-                if parsed3 is not None:
-                    return parsed3
-        return None
+            parsed_pb = _parse_boxes(cls.read_boxes(prep, server=server))
+            if parsed_pb is not None:
+                return parsed_pb
+        raw_pad = cv2.copyMakeBorder(roi_bgr, 40, 40, 40, 40, cv2.BORDER_REPLICATE)
+        return _parse_boxes(cls.read_boxes(raw_pad, server=server))
 
     @classmethod
     def read_slot_cost_pair(

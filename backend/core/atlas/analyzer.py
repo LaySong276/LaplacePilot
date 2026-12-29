@@ -121,10 +121,11 @@ def extract_servant_assets(servant_json: dict[str, Any]) -> list[AssetDownloadSp
 
 
 def extract_equip_assets(equip_json: dict[str, Any]) -> list[AssetDownloadSpec]:
-    """Extract Craft Essence face/thumbnail URLs used in assist & team views."""
+    """Extract Craft Essence Team/Assist banners (`equip_face`) AND CE Box square icons (`box_face`)."""
     extra = equip_json.get("extraAssets") or {}
     specs: list[AssetDownloadSpec] = []
     specs.extend(_collect_variant_map(extra, "equipFace", "equip_face"))
+    specs.extend(_collect_variant_map(extra, "faces", "box_face"))
     if not specs:
         specs.extend(_collect_variant_map(extra, "faces", "equip_face"))
     return specs

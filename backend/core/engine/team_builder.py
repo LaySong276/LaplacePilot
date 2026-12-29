@@ -26,6 +26,7 @@ from backend.core.engine.bond_ce import (
     ScannedOwnedCe,
     ServantDirectoryEntry,
     build_servant_profiles,
+    extract_servant_bond_forms,
     extract_servant_trait_ids,
     load_bond_ce_catalog,
     load_servant_directory,
@@ -660,6 +661,11 @@ class TeamVision:
             roi = crop_roi(frame, self.mapper.get_roi("box_header_title"))
             if match_template(roi, tpl, threshold=0.76, scale=scale) is not None:
                 return True
+        filter_tpl = self._ui_tpl("box_filter.png")
+        if filter_tpl is not None and scale > 0:
+            f_roi = crop_roi(frame, self.mapper.get_roi("box_filter_btn"))
+            if match_template(f_roi, filter_tpl, threshold=0.74, scale=scale) is not None:
+                return True
         if not LocalOcrEngine.is_available(self.server):
             return False
         title_roi = crop_roi(frame, self.mapper.get_roi("box_header_title"))
@@ -667,6 +673,13 @@ class TeamVision:
         if any(k in title_txt for k in ("詳細", "详情", "詳情")):
             return False
         if any(k in title_txt for k in ("選択", "选择", "選擇")):
+            return True
+        # Also check det+rec boxes on header title (catches 'サーヴァン卜選択' / multi-line headers)
+        title_boxes = LocalOcrEngine.read_boxes(title_roi, server=self.server)
+        joined_title = "".join(t for t, _, _ in title_boxes)
+        if any(k in joined_title for k in ("詳細", "详情", "詳情")):
+            return False
+        if any(k in joined_title for k in ("選択", "选择", "選擇")):
             return True
         filter_roi = crop_roi(frame, self.mapper.get_roi("box_filter_btn"))
         filter_txt, _ = LocalOcrEngine.read_line(filter_roi, server=self.server)
@@ -729,18 +742,112 @@ class TeamVision:
         return mean_v < 92.0
 
     def _check_ce_mlb_star(
-        self, frame: np.ndarray, ce_rect: Rect, *, matched_top_band: bool = False
+        self,
+        frame: np.ndarray,
+        ce_rect: Rect,
+        *,
+        matched_top_band: bool = False,
+        matched_box_band: bool = False,
     ) -> bool:
-        """Check whether a Craft Essence icon in Box is Max Limit Broken (MLB).
+        """Check whether a Craft Essence icon in Box is Max Limit Broken (MLB)."""
+        return bool(
+            self._check_ce_mlb_status(
+                frame,
+                ce_rect,
+                matched_top_band=matched_top_band,
+                matched_box_band=matched_box_band,
+            )
+        )
 
-        Supports both:
-        1. FGO CE Box 4 bright yellow-green limit-break diamonds in the card's lower-right band
-           (all 4 lit spans >= 45% of card width, clearly distinguishing MLB from 0..3 LB);
-        2. Classic golden MLB star icon in the bottom-right corner (fallback & synthetic tests).
+    def _check_ce_mlb_status(
+        self,
+        frame: np.ndarray,
+        ce_rect: Rect,
+        *,
+        matched_top_band: bool = False,
+        matched_box_band: bool = False,
+    ) -> bool | None:
+        """Return True (MLB), False (non-MLB), or None if the MLB diamond row is clipped off-screen.
+
+        Supports:
+        1. `matched_box_band=True`: true 128x128 `box_face` clean band `[y=0.22..0.54, x=0.14..0.88]`
+           -> inspects the exact 4th limit-break diamond (`x=78%..97%, y=62%..79%`) for bright
+           lime-yellow MLB glow, returning `None` when the card's diamond row is clipped at bottom.
+        2. FGO CE Box 4 bright yellow-green limit-break diamonds in the card's lower-right band;
+        3. Classic golden MLB star icon in the bottom-right corner (fallback & synthetic tests).
         """
         h, w = frame.shape[:2]
         cw = max(1, ce_rect[2] - ce_rect[0])
         ch = max(1, ce_rect[3] - ce_rect[1])
+
+        if matched_box_band:
+            card_w = cw / 0.74
+            card_h = ch / 0.32
+            card_x1 = round(ce_rect[0] - 0.14 * card_w)
+            card_y1 = round(ce_rect[1] - 0.22 * card_h)
+            if card_y1 + round(card_h * 0.77) > h - 4:
+                return None  # Bottom-clipped card; MLB diamond row is cut off on this page
+            d4_x1 = max(0, min(w - 1, card_x1 + round(card_w * 0.78)))
+            d4_x2 = max(d4_x1 + 1, min(w, card_x1 + round(card_w * 0.97)))
+            d4_y1 = max(0, min(h - 1, card_y1 + round(card_h * 0.62)))
+            d4_y2 = max(d4_y1 + 1, min(h, card_y1 + round(card_h * 0.79)))
+            d4 = frame[d4_y1:d4_y2, d4_x1:d4_x2]
+            if d4.size > 0:
+                hsv4 = cv2.cvtColor(d4, cv2.COLOR_BGR2HSV)
+                lime4 = (
+                    (hsv4[:, :, 0] >= 24)
+                    & (hsv4[:, :, 0] <= 68)
+                    & (hsv4[:, :, 1] >= 80)
+                    & (hsv4[:, :, 2] >= 180)
+                )
+                if float(lime4.mean()) >= 0.045:
+                    return True
+            # Fallback for synthetic golden MLB dot (only when NOT a 5★ rarity star row)
+            c_x1 = max(0, min(w - 1, card_x1 + round(card_w * 0.74)))
+            c_x2 = max(c_x1 + 1, min(w, card_x1 + round(card_w * 1.02)))
+            c_y1 = max(0, min(h - 1, card_y1 + round(card_h * 0.74)))
+            c_y2 = max(c_y1 + 1, min(h, card_y1 + round(card_h * 1.02)))
+            corner = frame[c_y1:c_y2, c_x1:c_x2]
+            if corner.size > 0:
+                star_tpl = self._ui_tpl("full_equip_star.png")
+                if star_tpl is not None:
+                    for mul in (0.75, 0.9, 1.05, 1.2):
+                        if (
+                            match_template(
+                                corner,
+                                star_tpl,
+                                threshold=0.72,
+                                scale=self.mapper.metrics.scale * mul,
+                            )
+                            is not None
+                        ):
+                            return True
+                l_x1 = max(0, min(w - 1, card_x1 + round(card_w * 0.42)))
+                l_x2 = max(l_x1 + 1, min(w, card_x1 + round(card_w * 0.72)))
+                l_y1 = max(0, min(h - 1, card_y1 + round(card_h * 0.78)))
+                l_y2 = max(l_y1 + 1, min(h, card_y1 + round(card_h * 0.94)))
+                star_row = frame[l_y1:l_y2, l_x1:l_x2]
+                has_rarity_stars = False
+                if star_row.size > 0:
+                    shsv = cv2.cvtColor(star_row, cv2.COLOR_BGR2HSV)
+                    sgold = (
+                        (shsv[:, :, 0] >= 14)
+                        & (shsv[:, :, 0] <= 34)
+                        & (shsv[:, :, 1] >= 140)
+                        & (shsv[:, :, 2] >= 180)
+                    )
+                    has_rarity_stars = float(sgold.mean()) >= 0.08
+                if not has_rarity_stars:
+                    chsv = cv2.cvtColor(corner, cv2.COLOR_BGR2HSV)
+                    gold = (
+                        (chsv[:, :, 0] >= 16)
+                        & (chsv[:, :, 0] <= 34)
+                        & (chsv[:, :, 1] >= 150)
+                        & (chsv[:, :, 2] >= 200)
+                    )
+                    if float(gold.mean()) >= 0.045:
+                        return True
+            return False
 
         # 1) 4-diamond yellow-green MLB band in FGO CE Box card (sits below the art crop)
         if matched_top_band:
@@ -917,6 +1024,45 @@ class TeamVision:
                 return True
         return False
 
+    def _get_ce_box_template_paths(self, ce_id: int) -> tuple[dict[str, Path], bool]:
+        """Return `(paths, is_box_face)` preferring true 128x128 `box_face` over `equip_face`."""
+        box_paths = self.atlas_cache.list_entity_assets("equip", ce_id, "box_face")
+        if box_paths:
+            return box_paths, True
+        return self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face"), False
+
+    @staticmethod
+    def _build_ce_box_crops(
+        tpl: np.ndarray, *, is_box_face: bool
+    ) -> list[tuple[np.ndarray, Literal["box_band", "top_band", "full"]]]:
+        """Build overlay-dodging crops for CE Box matching.
+
+        For true 128x128 `box_face` icons, the clean upper-middle band `[y=0.22..0.54, x=0.14..0.88]`
+        sits strictly below 'NEW! Lv.100/100' and strictly above 'COST 12 / 4 LB diamonds / ★★★★★',
+        yielding 0.94..0.98 correlation on live FGO CE Box cards.
+        """
+        th, tw = tpl.shape[:2]
+        if is_box_face and tw < int(th * 1.4):
+            return [
+                (
+                    tpl[int(th * 0.22) : int(th * 0.54), int(tw * 0.14) : int(tw * 0.88)],
+                    "box_band",
+                ),
+                (
+                    tpl[int(th * 0.14) : int(th * 0.80), int(tw * 0.12) : int(tw * 0.78)],
+                    "full",
+                ),
+            ]
+        crops: list[tuple[np.ndarray, Literal["box_band", "top_band", "full"]]] = [
+            (tpl[int(th * 0.14) : int(th * 0.80), int(tw * 0.12) : int(tw * 0.78)], "full"),
+        ]
+        if tw >= int(th * 1.4):
+            crops.insert(
+                0,
+                (tpl[int(th * 0.10) : int(th * 0.52), int(tw * 0.10) : int(tw * 0.88)], "top_band"),
+            )
+        return crops
+
     def find_ce_in_box(
         self,
         frame: np.ndarray,
@@ -926,9 +1072,9 @@ class TeamVision:
         exclude_in_party: bool = False,
         threshold: float = 0.76,
     ) -> BoxSearchOutcome:
-        """Search cached `equip_face` templates of `ce_id` across the CE Box grid."""
+        """Search cached `box_face` (128x128) or fallback `equip_face` templates across the CE Box grid."""
         outcome = BoxSearchOutcome()
-        ce_paths = self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face")
+        ce_paths, is_box_face = self._get_ce_box_template_paths(ce_id)
         if not ce_paths:
             return outcome
 
@@ -940,8 +1086,8 @@ class TeamVision:
             return outcome
 
         base_scale = self.mapper.metrics.scale
-        # Put exact 1080p CE Box equipFace scale (~1.65) first for faster & sharper matching
-        scale_candidates = (1.65, 1.85, 1.45, 2.05, 1.30, 1.0)
+        # 1.85 = 6-col large CE grid (237px card on 1080p); 1.65 = 7-col; 1.45/1.30 = 8-col
+        scale_candidates = (1.85, 1.65, 2.00, 1.45, 1.30, 1.0)
 
         def _ce_rank(m: BoxMatch) -> tuple[bool, bool, float]:
             # Always prefer unequipped copies over equipped ones; when MLB is NOT required,
@@ -954,19 +1100,11 @@ class TeamVision:
             tpl = load_image(path)
             if tpl is None:
                 continue
-            th, tw = tpl.shape[:2]
-            # For Atlas 150x68 wide equipFace banners, top-half crop dodges '装備中' & 'COST' text;
-            # keep center crop too for square/synthetic templates.
-            crops: list[tuple[np.ndarray, bool]] = [
-                (tpl[int(th * 0.14) : int(th * 0.80), int(tw * 0.12) : int(tw * 0.78)], False),
-            ]
-            if tw >= int(th * 1.4):
-                crops.insert(
-                    0,
-                    (tpl[int(th * 0.10) : int(th * 0.52), int(tw * 0.10) : int(tw * 0.88)], True),
-                )
+            crops = self._build_ce_box_crops(tpl, is_box_face=is_box_face)
 
-            for crop, is_top_band in crops:
+            for crop, crop_kind in crops:
+                is_top_band = crop_kind == "top_band"
+                is_box_band = crop_kind == "box_band"
                 scales = (1.85, 2.05, 1.65, 1.35) if is_top_band else scale_candidates
                 min_cc = max(threshold, 0.78) if is_top_band else threshold
                 min_color = 0.72 if is_top_band else 0.70
@@ -988,15 +1126,20 @@ class TeamVision:
                         if score < min_cc or color_sim < min_color or combined < min_combined:
                             continue
                         is_equipped = self._is_ce_equipped_in_box(
-                            frame, abs_rect, matched_top_band=is_top_band
+                            frame, abs_rect, matched_top_band=(is_top_band or is_box_band)
                         )
                         if exclude_in_party and is_equipped:
                             continue
-                        is_mlb = self._check_ce_mlb_star(
-                            frame, abs_rect, matched_top_band=is_top_band
+                        mlb_status = self._check_ce_mlb_status(
+                            frame,
+                            abs_rect,
+                            matched_top_band=is_top_band,
+                            matched_box_band=is_box_band,
                         )
+                        is_mlb = bool(mlb_status)
                         if require_mlb and not is_mlb:
-                            outcome.found_non_mlb = True
+                            if mlb_status is False:
+                                outcome.found_non_mlb = True
                             continue
                         cx = (abs_rect[0] + abs_rect[2]) // 2
                         cy = (abs_rect[1] + abs_rect[3]) // 2
@@ -1010,6 +1153,10 @@ class TeamVision:
                         )
                         if best_match is None or _ce_rank(cand) > _ce_rank(best_match):
                             best_match = cand
+                if best_match is not None and best_match.score >= 0.88:
+                    break
+            if best_match is not None and best_match.score >= 0.88:
+                break
                 if (
                     best_match is not None
                     and not best_match.is_in_party
@@ -1199,7 +1346,7 @@ class TeamVision:
         if roi_name in rois_cfg:
             roi_rect = self.mapper.get_roi(roi_name)
         else:
-            vrect = (290, 145, 680, 235) if on_box_screen else (1300, 990, 1625, 1078)
+            vrect = (345, 145, 705, 235) if on_box_screen else (1355, 992, 1625, 1076)
             anchor = "left" if on_box_screen else "start"
             roi_rect = self.mapper.map_rect(vrect, anchor)
         patch = crop_roi(frame, roi_rect)
@@ -1658,6 +1805,62 @@ class TeamVision:
             if "party_clear_ces_confirm_btn" in self.mapper.layout.get("points", {}):
                 return self.mapper.get_point("party_clear_ces_confirm_btn")
             return self.mapper.map_point((1256, 900), "center")
+        return None
+
+    def detect_party_modal_cancel_button(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Locate the 'キャンセル / 取消' pill on any open Party Edit or confirmation modal."""
+        modal_rect = self.mapper.map_rect((240, 100, 1680, 980), "center")
+        modal_roi = crop_roi(frame, modal_rect)
+        if modal_roi.size == 0:
+            return None
+        scale = max(0.2, self.mapper.metrics.scale)
+        y_split = self.mapper.map_point((960, 740), "center")[1]
+
+        if LocalOcrEngine.is_available(self.server):
+            boxes = LocalOcrEngine.read_boxes(modal_roi, server=self.server)
+            for text, rect, _score in boxes:
+                cleaned = self._clean_filter_ocr_text(text)
+                cy = modal_rect[1] + (rect[1] + rect[3]) // 2
+                cx = modal_rect[0] + (rect[0] + rect[2]) // 2
+                if cy >= y_split and any(kw in cleaned for kw in ("キャンセル", "取消", "戻る")):
+                    return (cx, cy)
+
+        # Structural fallback: bottom-center pill (960, 849) on 'パーティ編集' OR
+        # bottom-left pill (664, 900) on 2-button confirmation modals
+        hsv = cv2.cvtColor(modal_roi, cv2.COLOR_BGR2HSV)
+        white = ((hsv[:, :, 1] <= 35) & (hsv[:, :, 2] >= 205)).astype(np.uint8)
+        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(white)
+        c_edit = self.mapper.map_point((960, 849), "center")
+        c_conf = self.mapper.map_point((664, 900), "center")
+        r_conf = self.mapper.map_point((1256, 900), "center")
+        found_center: tuple[int, int] | None = None
+        found_left: tuple[int, int] | None = None
+        found_right = False
+        upper_pills = 0
+        for i in range(1, n_lbl):
+            x, y, w, h, _ = stats[i]
+            if w < round(220 * scale) or h < round(45 * scale):
+                continue
+            acx = modal_rect[0] + x + w // 2
+            acy = modal_rect[1] + y + h // 2
+            if acy < y_split:
+                upper_pills += 1
+            elif abs(acx - c_edit[0]) <= round(90 * scale) and abs(acy - c_edit[1]) <= round(
+                55 * scale
+            ):
+                found_center = (acx, acy)
+            elif abs(acx - c_conf[0]) <= round(90 * scale) and abs(acy - c_conf[1]) <= round(
+                55 * scale
+            ):
+                found_left = (acx, acy)
+            elif abs(acx - r_conf[0]) <= round(90 * scale) and abs(acy - r_conf[1]) <= round(
+                55 * scale
+            ):
+                found_right = True
+        if upper_pills >= 4 and found_center is not None:
+            return found_center
+        if found_left is not None and found_right:
+            return found_left
         return None
 
     def find_filter_checkbox_left_of_rect(
@@ -2547,25 +2750,36 @@ class TeamVision:
 
     @staticmethod
     def _extract_detail_white_name_strip(band_bgr: np.ndarray) -> np.ndarray | None:
-        """Tight-crop bright white servant name glyphs from the top-right Servant Detail header."""
+        """Tight-crop black-outlined white servant name glyphs (ignoring bright sky glow)."""
         if band_bgr is None or band_bgr.size == 0:
             return None
         hsv = cv2.cvtColor(band_bgr, cv2.COLOR_BGR2HSV)
-        wmask = (hsv[:, :, 2] > 205) & (hsv[:, :, 1] < 60)
-        if int(wmask.sum()) < 40:
-            return None
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 5))
-        dil = cv2.dilate(wmask.astype(np.uint8) * 255, kernel, iterations=1)
+        # FGO detail header text is crisp pure white bordered by a dark drop-shadow;
+        # requiring nearby dark pixels cleanly excludes bright sky/lens-flare background.
+        white = ((hsv[:, :, 2] >= 220) & (hsv[:, :, 1] <= 40)).astype(np.uint8)
+        dark = (hsv[:, :, 2] <= 120).astype(np.uint8)
+        k_shadow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        near_dark = cv2.dilate(dark, k_shadow, iterations=1)
+        glyph_mask = (white & near_dark) * 255
+        if int(glyph_mask.sum() // 255) < 25:
+            # Fallback for flat synthetic test images without drop shadow
+            wmask = (hsv[:, :, 2] > 205) & (hsv[:, :, 1] < 60)
+            if int(wmask.sum()) < 40:
+                return None
+            glyph_mask = wmask.astype(np.uint8) * 255
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 7))
+        dil = cv2.dilate(glyph_mask, kernel, iterations=1)
         ys, xs = np.where(dil > 0)
         if xs.size < 20:
             return None
-        x1 = max(0, int(xs.min()) - 10)
-        x2 = min(band_bgr.shape[1], int(xs.max()) + 12)
-        y1 = max(0, int(ys.min()) - 6)
-        y2 = min(band_bgr.shape[0], int(ys.max()) + 6)
+        x1 = max(0, int(xs.min()) - 14)
+        x2 = min(band_bgr.shape[1], int(xs.max()) + 16)
+        y1 = max(0, int(ys.min()) - 8)
+        y2 = min(band_bgr.shape[0], int(ys.max()) + 8)
         if x2 - x1 < 16 or y2 - y1 < 14:
             return None
-        return band_bgr[y1:y2, x1:x2]
+        crop = band_bgr[y1:y2, x1:x2]
+        return cv2.copyMakeBorder(crop, 16, 16, 24, 24, cv2.BORDER_CONSTANT, value=(30, 20, 15))
 
     def _crop_1080_roi(self, frame: np.ndarray, vrect: Rect, anchor: str = "center") -> np.ndarray:
         roi_rect = self.mapper.map_rect(vrect, anchor)
@@ -2631,7 +2845,13 @@ class TeamVision:
             return cleaned
 
         out: list[str] = []
-        boxes = LocalOcrEngine.read_boxes(strip_bgr, server=ocr_server)
+        # Pad thin wide strips vertically so PP-OCR's DBNet detector preserves full character height
+        det_input = (
+            cv2.copyMakeBorder(strip_bgr, 80, 80, 20, 20, cv2.BORDER_CONSTANT, value=(30, 20, 15))
+            if strip_bgr.shape[0] < 160 and strip_bgr.shape[1] >= 400
+            else strip_bgr
+        )
+        boxes = LocalOcrEngine.read_boxes(det_input, server=ocr_server)
         if boxes:
             boxes.sort(key=lambda item: (item[1][1] // 26, item[1][0]))
             parts: list[str] = []
@@ -2702,13 +2922,19 @@ class TeamVision:
         # Class label strictly below servant name and strictly above 'NEW!' / tabs
         detected_class: str | None = None
         if class_band.size > 0:
-            for text, _rect, _score in LocalOcrEngine.read_boxes(class_band, server=self.server):
+            cls_padded = cv2.copyMakeBorder(
+                class_band, 40, 40, 20, 20, cv2.BORDER_CONSTANT, value=(30, 20, 15)
+            )
+            for text, _rect, _score in LocalOcrEngine.read_boxes(cls_padded, server=self.server):
                 ck = self._detect_class_from_ocr_text(text)
                 if ck is not None:
                     detected_class = ck
                     break
             if detected_class is None:
-                cls_line, _ = LocalOcrEngine.read_line(class_band, server=self.server)
+                cls_tight = self._extract_detail_white_name_strip(class_band)
+                cls_line, _ = LocalOcrEngine.read_line(
+                    cls_tight if cls_tight is not None else class_band, server=self.server
+                )
                 detected_class = self._detect_class_from_ocr_text(cls_line)
 
         # COST 16 on the status panel
@@ -2788,19 +3014,7 @@ class TeamVision:
         if matched is None:
             return None, cands
         entry, _sim = matched
-        return (
-            BondServantProfile(
-                slot=slot,
-                svt_id=entry.svt_id,
-                name=entry.display_name,
-                cost=entry.cost,
-                trait_ids=frozenset(entry.trait_ids),
-                is_support=False,
-                from_empty_slot=True,
-                identified=True,
-            ),
-            cands,
-        )
+        return self._build_profile_from_svt_id(slot, entry.svt_id, directory=directory), cands
 
     def _build_profile_from_svt_id(
         self,
@@ -2828,6 +3042,15 @@ class TeamVision:
             if meta
             else (frozenset(entry.trait_ids) if entry else frozenset())
         )
+        forms = (
+            extract_servant_bond_forms(
+                meta,
+                default_limit_count=4,
+                costume_names=entry.costume_names if entry else None,
+            )
+            if meta
+            else ()
+        )
         raw_cost = meta.get("cost")
         cost = (
             int(raw_cost)
@@ -2843,6 +3066,7 @@ class TeamVision:
             is_support=False,
             from_empty_slot=True,
             identified=True,
+            forms=forms,
         )
 
     def identify_live_empty_slot_servant(
@@ -2917,34 +3141,27 @@ class TeamVision:
             return [], []
 
         # Put exact 1080p CE Box equipFace scale (~1.65) first for faster & sharper matching
-        scale_candidates = (1.65, 1.85, 1.45, 2.05, 1.30, 1.0)
+        # 1.85 = 6-col large CE grid (237px card on 1080p); 1.65 = 7-col; 1.45/1.30 = 8-col
+        scale_candidates = (1.85, 1.65, 2.00, 1.45, 1.30, 1.0)
         # Collect per-CE hits, then run global cross-CE spatial NMS so one card cannot match 2 CEs
-        all_candidates: list[tuple[float, int, Rect, bool, bool]] = []
+        # Tuple: (score, ce_id, abs_rect, mlb_status, is_equipped) where mlb_status is bool | None
+        all_candidates: list[tuple[float, int, Rect, bool | None, bool]] = []
 
         for ce_id in candidate_ce_ids:
-            ce_paths = self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face")
+            ce_paths, is_box_face = self._get_ce_box_template_paths(ce_id)
             if not ce_paths:
                 continue
 
             # Collect non-overlapping hits across scales for this CE ID on this page
-            ce_hits: list[tuple[float, Rect, bool, bool]] = []
+            ce_hits: list[tuple[float, Rect, bool | None, bool]] = []
             for path in ce_paths.values():
                 tpl = load_image(path)
                 if tpl is None:
                     continue
-                th, tw = tpl.shape[:2]
-                crops: list[tuple[np.ndarray, bool]] = [
-                    (tpl[int(th * 0.14) : int(th * 0.80), int(tw * 0.12) : int(tw * 0.78)], False),
-                ]
-                if tw >= int(th * 1.4):
-                    crops.insert(
-                        0,
-                        (
-                            tpl[int(th * 0.10) : int(th * 0.52), int(tw * 0.10) : int(tw * 0.88)],
-                            True,
-                        ),
-                    )
-                for crop, is_top_band in crops:
+                crops = self._build_ce_box_crops(tpl, is_box_face=is_box_face)
+                for crop, crop_kind in crops:
+                    is_top_band = crop_kind == "top_band"
+                    is_box_band = crop_kind == "box_band"
                     scales = (1.85, 2.05, 1.65, 1.35) if is_top_band else scale_candidates
                     min_cc = max(threshold, 0.78) if is_top_band else threshold
                     min_color = 0.74 if is_top_band else 0.72
@@ -2976,33 +3193,43 @@ class TeamVision:
                                 ) < max(36, (abs_rect[3] - abs_rect[1]) // 2):
                                     dup_idx = hi
                                     if combined > h_sc:
-                                        is_mlb = self._check_ce_mlb_star(
-                                            frame, abs_rect, matched_top_band=is_top_band
+                                        mlb_st = self._check_ce_mlb_status(
+                                            frame,
+                                            abs_rect,
+                                            matched_top_band=is_top_band,
+                                            matched_box_band=is_box_band,
                                         )
                                         is_eq = self._is_ce_equipped_in_box(
-                                            frame, abs_rect, matched_top_band=is_top_band
+                                            frame,
+                                            abs_rect,
+                                            matched_top_band=(is_top_band or is_box_band),
                                         )
-                                        ce_hits[hi] = (combined, abs_rect, is_mlb, is_eq)
+                                        ce_hits[hi] = (combined, abs_rect, mlb_st, is_eq)
                                     break
                             if dup_idx is None:
-                                is_mlb = self._check_ce_mlb_star(
-                                    frame, abs_rect, matched_top_band=is_top_band
+                                mlb_st = self._check_ce_mlb_status(
+                                    frame,
+                                    abs_rect,
+                                    matched_top_band=is_top_band,
+                                    matched_box_band=is_box_band,
                                 )
                                 is_eq = self._is_ce_equipped_in_box(
-                                    frame, abs_rect, matched_top_band=is_top_band
+                                    frame,
+                                    abs_rect,
+                                    matched_top_band=(is_top_band or is_box_band),
                                 )
-                                ce_hits.append((combined, abs_rect, is_mlb, is_eq))
-                    if ce_hits and max(h[0] for h in ce_hits) >= 0.86:
+                                ce_hits.append((combined, abs_rect, mlb_st, is_eq))
+                    if ce_hits and max(h[0] for h in ce_hits) >= 0.88:
                         break
-                if ce_hits and max(h[0] for h in ce_hits) >= 0.86:
+                if ce_hits and max(h[0] for h in ce_hits) >= 0.88:
                     break
 
-            for combined, abs_rect, is_mlb, is_eq in ce_hits:
-                all_candidates.append((combined, ce_id, abs_rect, is_mlb, is_eq))
+            for combined, abs_rect, mlb_st, is_eq in ce_hits:
+                all_candidates.append((combined, ce_id, abs_rect, mlb_st, is_eq))
 
         # Global cross-CE spatial NMS: keep only the best-matching bond CE per physical card slot
         all_candidates.sort(key=lambda item: item[0], reverse=True)
-        accepted: list[tuple[float, int, Rect, bool, bool]] = []
+        accepted: list[tuple[float, int, Rect, bool | None, bool]] = []
         for cand in all_candidates:
             _sc, _cid, rect, _mlb, _eq = cand
             cx = (rect[0] + rect[2]) // 2
@@ -3023,16 +3250,18 @@ class TeamVision:
 
         found: list[ScannedOwnedCe] = []
         boxes: list[DetectionBox] = []
-        for score, ce_id, abs_rect, is_mlb, is_eq in accepted:
+        for score, ce_id, abs_rect, mlb_st, is_eq in accepted:
+            is_mlb = bool(mlb_st)
             found.append(
                 ScannedOwnedCe(
                     ce_id=ce_id,
                     is_mlb=is_mlb,
                     is_equipped=is_eq,
                     score=score,
+                    page_index=-1 if mlb_st is None else 0,
                 )
             )
-            tag = " MLB" if is_mlb else ""
+            tag = " MLB" if is_mlb else (" (clipped)" if mlb_st is None else "")
             boxes.append(
                 DetectionBox(
                     label=f"Bond CE #{ce_id}{tag}",
@@ -3093,10 +3322,12 @@ class TeamFormationBuilder:
         atlas_cache: AtlasCacheStore,
         *,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        atlas_service: Any | None = None,
     ) -> None:
         self.device = device
         self.atlas_cache = atlas_cache
         self._on_event = on_event
+        self.atlas_service = atlas_service
 
         self.battle_vision = BattleVision(device.mapper, atlas_cache=atlas_cache)
         self.team_vision = TeamVision(
@@ -3356,6 +3587,7 @@ class TeamFormationBuilder:
             fixed_ce_slots = {s for s, _ in fixed_ce_members}
             covered_ce_slots = fixed_ce_slots | bond_slot_set
             has_ce_work = bool(sync_plan.ces_to_pick) or has_bond_work
+            all_party_ces_cleared = False
             if has_ce_work and not self._stop_event.is_set():
                 pre_ce_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
                 if pre_ce_frame is not None:
@@ -3363,16 +3595,14 @@ class TeamFormationBuilder:
                     for s in range(6):
                         if s == game_support_slot:
                             continue
-                        ce_cost_s = self.team_vision.read_team_slot_ce_cost(pre_ce_frame, s)
-                        if (ce_cost_s is not None and ce_cost_s > 0) or (
-                            self.team_vision.is_team_ce_slot_equipped(pre_ce_frame, s)
-                        ):
+                        if self.team_vision.is_team_ce_slot_equipped(pre_ce_frame, s):
                             equipped_ce_slots.add(s)
                     if (
                         equipped_ce_slots
                         and equipped_ce_slots.issubset(covered_ce_slots)
                         and self._clear_all_party_ces(cfg)
                     ):
+                        all_party_ces_cleared = True
                         # All CEs are now empty -> schedule every fixed CE slot (MLB-first)
                         for s in range(6):
                             current_ce_ok[s] = False
@@ -3428,6 +3658,7 @@ class TeamFormationBuilder:
                     own_by_slot=own_by_slot,
                     step_idx=step_idx,
                     total_steps=total_steps,
+                    all_party_ces_cleared=all_party_ces_cleared,
                 )
                 if not ok_bond:
                     return
@@ -3512,6 +3743,24 @@ class TeamFormationBuilder:
                     f"{slot + 1}号位「{name}」" for slot, (_cid, name) in sorted(assigned_bond_ces.items())
                 )
                 summary_lines.append(f"已装备最优羁绊礼装：{bond_desc}")
+            raw_form_hints = (
+                st.bond_optimization.get("form_hints")
+                if isinstance(st.bond_optimization, dict)
+                else None
+            )
+            if isinstance(raw_form_hints, list) and raw_form_hints:
+                summary_lines.append("⚠️ 形态调整提示（请手动调整战斗形象以吃满本次羁绊加成）：")
+                for fh in raw_form_hints:
+                    if not isinstance(fh, dict):
+                        continue
+                    fh_slot = int(fh.get("slot", 0)) + 1
+                    fh_name = str(fh.get("name") or "")
+                    fh_form = str(fh.get("recommended_form") or "")
+                    fh_ces = "、".join(f"「{c}」" for c in (fh.get("triggered_ces") or []))
+                    fh_cos = "（若未解锁该灵衣则加成不生效）" if fh.get("is_costume") else ""
+                    summary_lines.append(
+                        f"  · {fh_slot}号位「{fh_name}」→ 【{fh_form}】{fh_cos}（触发 {fh_ces}）"
+                    )
             summary_lines.append("当前已停留在编队确认页，确认无误后即可开始刷本。")
 
         if cfg.post_sync_action == "start_battle":
@@ -3888,36 +4137,39 @@ class TeamFormationBuilder:
 
         # 1) Always select rarity FIRST (e.g. 5★) before class/enhancement/effect rows
         if rarity is not None:
-            rar_clicked = False
             if ocr_ready:
-                for r_scroll in range(2):
-                    if self._stop_event.is_set():
-                        return False
-                    cur_modal = self.device.capture() if r_scroll > 0 else modal_frame
-                    rar_hit = self.team_vision.find_filter_rarity_button(cur_modal, rarity)
-                    if rar_hit is not None:
-                        (px, py), lbl = rar_hit
-                        self.device.tap(px, py)
-                        applied_parts.append(f"{rarity}★(OCR:{lbl})")
-                        rar_clicked = True
-                        modal_frame = cur_modal
-                        self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
-                        break
-                    if r_scroll == 0:
-                        sx, sy1 = self.device.mapper.map_point((960, 700), "center")
-                        _, sy2 = self.device.mapper.map_point((960, 460), "center")
-                        self.device.swipe(sx, sy1, sx, sy2, duration_ms=360)
-                        self._sleep(max(0.40, cfg.action_delay_sec))
-                if not rar_clicked:
-                    # Return modal to top and only use YAML point if top scrollbar is confirmed
-                    modal_frame = self._scroll_filter_modal_to_top(cfg, self.device.capture())
+                rar_hit = self.team_vision.find_filter_rarity_button(modal_frame, rarity)
+                if rar_hit is not None:
+                    (px, py), lbl = rar_hit
+                    self.device.tap(px, py)
+                    applied_parts.append(f"{rarity}★(OCR:{lbl})")
+                    self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
+                elif self.team_vision.is_filter_modal_at_top(modal_frame):
+                    # Modal was just reset & confirmed at top -> tap calibrated rarity coord directly
+                    # without scrolling down and risking losing top position.
                     rar_pt = self.device.mapper.get_group_point(
                         "box_filter_rarities", str(rarity)
                     )
-                    if rar_pt is not None and self.team_vision.is_filter_modal_at_top(modal_frame):
+                    if rar_pt is not None:
                         self.device.tap(*rar_pt)
                         applied_parts.append(f"{rarity}★(顶部坐标)")
                         self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
+                else:
+                    modal_frame = self._scroll_filter_modal_to_top(cfg, self.device.capture())
+                    rar_hit2 = self.team_vision.find_filter_rarity_button(modal_frame, rarity)
+                    if rar_hit2 is not None:
+                        (px, py), lbl = rar_hit2
+                        self.device.tap(px, py)
+                        applied_parts.append(f"{rarity}★(OCR:{lbl})")
+                        self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
+                    else:
+                        rar_pt = self.device.mapper.get_group_point(
+                            "box_filter_rarities", str(rarity)
+                        )
+                        if rar_pt is not None:
+                            self.device.tap(*rar_pt)
+                            applied_parts.append(f"{rarity}★(顶部坐标)")
+                            self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
             else:
                 rar_pt = self.device.mapper.get_group_point("box_filter_rarities", str(rarity))
                 if rar_pt is not None:
@@ -4180,11 +4432,12 @@ class TeamFormationBuilder:
         require_mlb: bool,
         cfg: TeamSyncConfig,
         skip_filter: bool = False,
+        apply_bond_filter: bool = False,
         alert_on_missing: bool = True,
         max_scrolls_override: int | None = None,
         exclude_in_party: bool = False,
     ) -> Literal["ok", "not_found", "cost_exceeded", "error"]:
-        if not self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face"):
+        if not self.team_vision._get_ce_box_template_paths(ce_id)[0]:
             if alert_on_missing:
                 self._trigger_alert(
                     reason="auto_team_missing_template",
@@ -4210,13 +4463,16 @@ class TeamFormationBuilder:
 
         mlb_filter_applied = False
         if not skip_filter:
-            _, rarity = self.team_vision.resolve_entity_filter_meta("equip", ce_id)
-            mlb_filter_applied = self._apply_box_filter(
-                class_key=None,
-                rarity=rarity,
-                cfg=cfg,
-                require_mlb=require_mlb,
-            )
+            if apply_bond_filter:
+                self._apply_bond_ce_box_filter(cfg)
+            else:
+                _, rarity = self.team_vision.resolve_entity_filter_meta("equip", ce_id)
+                mlb_filter_applied = self._apply_box_filter(
+                    class_key=None,
+                    rarity=rarity,
+                    cfg=cfg,
+                    require_mlb=require_mlb,
+                )
         self._scroll_box_to_top(cfg, is_ce=True)
         # When FGO's own '最大進化済み' filter is active, every displayed CE is guaranteed MLB
         check_mlb_in_box = bool(require_mlb and not mlb_filter_applied)
@@ -4609,9 +4865,11 @@ class TeamFormationBuilder:
             if cfg.bond_include_4star or spec.rarity >= 5
         ]
         # Merge per-(ce_id, is_mlb) via max copies seen on any single page to prevent
-        # scroll-overlap double counting while still supporting multiple real copies on one page.
+        # scroll-overlap double counting; keep bottom-clipped sightings (page_index == -1)
+        # separate so a clipped MLB card never creates a phantom non-MLB duplicate once seen unclipped.
         max_copies: dict[tuple[int, bool], ScannedOwnedCe] = {}
         max_counts: dict[tuple[int, bool], int] = {}
+        clipped_fallback: dict[int, ScannedOwnedCe] = {}
 
         max_pages = 12 if bond_filter_applied else min(cfg.max_box_scrolls, 12)
         prev_sig: np.ndarray | None = None
@@ -4628,6 +4886,17 @@ class TeamFormationBuilder:
 
             page_counts: dict[tuple[int, bool], int] = {}
             for hit in page_hits:
+                if hit.page_index < 0:
+                    prev_clip = clipped_fallback.get(hit.ce_id)
+                    if prev_clip is None or hit.score > prev_clip.score:
+                        clipped_fallback[hit.ce_id] = ScannedOwnedCe(
+                            ce_id=hit.ce_id,
+                            is_mlb=False,
+                            is_equipped=hit.is_equipped,
+                            score=hit.score,
+                            page_index=page_idx,
+                        )
+                    continue
                 hit.page_index = page_idx
                 key = (hit.ce_id, hit.is_mlb)
                 page_counts[key] = page_counts.get(key, 0) + 1
@@ -4642,20 +4911,23 @@ class TeamFormationBuilder:
             cur_sig = self.team_vision.grid_signature(frame, roi_name="ce_box_grid")
             if page_idx > 0 and self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
                 unchanged_streak += 1
-                # Break immediately if confirmed at scrollbar bottom (or no scrollbar),
+                # Break immediately once confirmed unchanged at bottom (or no scrollbar),
                 # otherwise retry with a firmer swipe so a single dropped swipe never cuts off CEs.
                 required_streak = 3 if at_bottom is False else 1
                 if unchanged_streak >= required_streak:
                     break
             else:
                 unchanged_streak = 0
-                if at_bottom is True:
-                    break
             prev_sig = cur_sig
             if page_idx < max_pages:
                 self._scroll_box_down(cfg, is_ce=True, firm=(unchanged_streak > 0))
 
         self._emit("log", f"礼装 Box 已扫描 {scanned_pages} 页（含当前可见页）")
+        seen_unclipped_ids = {cid for cid, _mlb in max_copies}
+        for cid, clip_rep in clipped_fallback.items():
+            if cid not in seen_unclipped_ids:
+                max_copies[(cid, False)] = clip_rep
+                max_counts[(cid, False)] = 1
 
         owned: list[ScannedOwnedCe] = []
         for key, rep in sorted(max_copies.items(), key=lambda kv: (kv[0][0], not kv[0][1])):
@@ -4779,6 +5051,25 @@ class TeamFormationBuilder:
                 return False, filter_reset
         return True, filter_reset
 
+    def _dismiss_party_modal(self, cfg: TeamSyncConfig) -> None:
+        """Close any lingering Party Edit / confirmation modal by tapping its actual Cancel button."""
+        for _ in range(3):
+            if self._stop_event.is_set():
+                return
+            cur = self.device.capture()
+            cancel_pt = self.team_vision.detect_party_modal_cancel_button(cur)
+            if cancel_pt is None:
+                if self.team_vision.detect_party_edit_clear_ces_button(cur) is not None:
+                    cancel_pt = (
+                        self.device.mapper.get_point("party_edit_cancel_btn")
+                        if "party_edit_cancel_btn" in self.device.mapper.layout.get("points", {})
+                        else self.device.mapper.map_point((960, 849), "center")
+                    )
+                else:
+                    return
+            self.device.tap(*cancel_pt)
+            self._sleep(max(0.45, cfg.action_delay_sec))
+
     def _clear_all_party_ces(self, cfg: TeamSyncConfig) -> bool:
         """Clear all equipped CEs in the current party via 'パーティ編集 -> パーティの概念礼装をすべて解除 -> 決定'."""
         team_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
@@ -4795,9 +5086,9 @@ class TeamFormationBuilder:
 
         # Wait for 'パーティ編集' modal and locate 'パーティの概念礼装をすべて解除'
         clear_pt: tuple[int, int] | None = None
-        deadline = time.monotonic() + min(4.0, cfg.screen_wait_timeout_sec)
+        deadline = time.monotonic() + min(4.5, cfg.screen_wait_timeout_sec)
         while not self._stop_event.is_set() and time.monotonic() < deadline:
-            self._sleep(0.28)
+            self._sleep(0.32)
             cur = self.device.capture()
             clear_pt = self.team_vision.detect_party_edit_clear_ces_button(cur)
             if clear_pt is not None:
@@ -4805,36 +5096,39 @@ class TeamFormationBuilder:
 
         if clear_pt is None:
             self._emit("log", "未检测到「パーティ編集」弹窗中的礼装全解除按钮，改用逐槽替换模式")
-            cancel_pt = (
-                self.device.mapper.get_point("party_edit_cancel_btn")
-                if "party_edit_cancel_btn" in self.device.mapper.layout.get("points", {})
-                else self.device.mapper.map_point((960, 849), "center")
-            )
-            cur_chk = self.device.capture()
-            if not self.battle_vision.is_stage(cur_chk, "team"):
-                self.device.tap(*cancel_pt)
-                self._wait_for_team_screen(min(3.0, cfg.screen_wait_timeout_sec))
+            self._dismiss_party_modal(cfg)
+            self._wait_for_team_screen(min(3.0, cfg.screen_wait_timeout_sec))
             return False
 
+        # Let modal open zoom-in animation finish so the button tap is never swallowed
+        self._sleep(max(0.35, cfg.action_delay_sec * 0.9))
         self.device.tap(*clear_pt)
 
-        # Wait for '概念礼装選択解除' confirmation dialog and tap '決定'
+        # Wait for '概念礼装選択解除' confirmation dialog and tap '決定'; retry once if the first
+        # tap landed mid-animation and 'パーティ編集' is still visible.
         confirm_pt: tuple[int, int] | None = None
-        deadline = time.monotonic() + min(4.0, cfg.screen_wait_timeout_sec)
+        tapped_at = time.monotonic()
+        retried_clear_tap = False
+        deadline = tapped_at + min(4.5, cfg.screen_wait_timeout_sec)
         while not self._stop_event.is_set() and time.monotonic() < deadline:
-            self._sleep(0.28)
+            self._sleep(0.30)
             cur = self.device.capture()
             confirm_pt = self.team_vision.detect_party_clear_ces_confirm_button(cur)
             if confirm_pt is not None:
                 break
+            if (not retried_clear_tap) and (time.monotonic() - tapped_at) >= 1.2:
+                still_edit_pt = self.team_vision.detect_party_edit_clear_ces_button(cur)
+                if still_edit_pt is not None:
+                    retried_clear_tap = True
+                    self.device.tap(*still_edit_pt)
 
         if confirm_pt is None:
             self._emit("log", "未检测到「概念礼装選択解除」确认弹窗，已取消并改用逐槽替换模式")
-            cancel_pt = self.device.mapper.map_point((664, 900), "center")
-            self.device.tap(*cancel_pt)
+            self._dismiss_party_modal(cfg)
             self._wait_for_team_screen(min(3.0, cfg.screen_wait_timeout_sec))
             return False
 
+        self._sleep(max(0.25, cfg.action_delay_sec * 0.6))
         self.device.tap(*confirm_pt)
         returned = self._wait_for_team_screen(max(5.0, cfg.screen_wait_timeout_sec))
         if returned is None:
@@ -4851,21 +5145,30 @@ class TeamFormationBuilder:
         deadline = time.monotonic() + max(12.0, cfg.screen_wait_timeout_sec * 2.5)
         stable_clean = 0
         while not self._stop_event.is_set() and time.monotonic() < deadline:
-            is_loading = self.team_vision.is_bottom_right_loading_or_connecting(cur)
             is_dark = self.team_vision.is_transition_dark_frame(cur)
             on_team = self.battle_vision.is_stage(cur, "team")
+            # Fast template check first (~2ms); only run heavier bottom-right OCR when '◀ 閉じる'
+            # is not yet visible or a dark/connecting curtain is suspected.
+            has_close = (
+                not is_dark
+                and not on_team
+                and self.battle_vision.detect_top_left_close(cur) is not None
+            )
+            fast_loading = self.battle_vision.is_stage(
+                cur, "connecting"
+            ) or self.battle_vision.is_stage(cur, "loading")
+            if has_close and not fast_loading:
+                self._sleep(max(0.25, cfg.action_delay_sec * 0.7))
+                settled = self.device.capture()
+                if not self.battle_vision.is_stage(settled, "connecting"):
+                    return settled
+                cur = settled
+                continue
+            is_loading = fast_loading or self.team_vision.is_bottom_right_loading_or_connecting(cur)
             if is_loading or is_dark or on_team:
                 stable_clean = 0
                 self._sleep(0.35)
                 cur = self.device.capture()
-                continue
-            # Detail view has top-left '◀ 閉じる' rendered once asset load finishes
-            if self.battle_vision.detect_top_left_close(cur) is not None:
-                self._sleep(max(0.25, cfg.action_delay_sec * 0.7))
-                settled = self.device.capture()
-                if not self.team_vision.is_bottom_right_loading_or_connecting(settled):
-                    return settled
-                cur = settled
                 continue
             stable_clean += 1
             if stable_clean >= 2:
@@ -4876,23 +5179,29 @@ class TeamFormationBuilder:
 
     def _close_servant_detail_to_team(self, detail_frame: np.ndarray, cfg: TeamSyncConfig) -> np.ndarray | None:
         """Close FGO's Servant Detail (or accidental Servant Box) cleanly back to Team screen."""
-        close_pt = self.battle_vision.detect_top_left_close(detail_frame)
-        if close_pt is None:
-            # Calibrated on live JP Servant Detail: '◀ 閉じる' sits at (60, 62), left of Saint Graph border
-            close_pt = self.device.mapper.map_point((60, 62), "left")
-        self.device.tap(*close_pt)
-        returned = self._wait_for_team_screen(min(3.0, cfg.screen_wait_timeout_sec))
-        if returned is not None:
-            return returned
-
-        # Retry fallback: check top-left close, box_back_btn, or modal close X
-        cur = self.device.capture()
-        alt_pt = (
-            self.battle_vision.detect_top_left_close(cur)
-            or self.battle_vision.detect_modal_close_x(cur)
-            or self.device.mapper.get_point("box_back_btn")
-        )
-        self.device.tap(*alt_pt)
+        cur = detail_frame
+        for _retry in range(3):
+            if self._stop_event.is_set():
+                return None
+            if self.battle_vision.is_stage(cur, "team"):
+                return cur
+            close_pt = (
+                self.battle_vision.detect_top_left_close(cur)
+                or self.device.mapper.map_point((60, 62), "left")
+            )
+            self.device.tap(*close_pt)
+            returned = self._wait_for_team_screen(min(3.5, cfg.screen_wait_timeout_sec))
+            if returned is not None:
+                return returned
+            cur = self.device.capture()
+            # Also try standard box_back_btn if we somehow landed in Servant Box
+            if self.team_vision.is_servant_box_screen(cur):
+                bx, by = self.device.mapper.get_point("box_back_btn")
+                self.device.tap(bx, by)
+                returned2 = self._wait_for_team_screen(min(3.5, cfg.screen_wait_timeout_sec))
+                if returned2 is not None:
+                    return returned2
+                cur = self.device.capture()
         return self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
 
     def _inspect_empty_slot_via_detail(
@@ -4928,12 +5237,18 @@ class TeamFormationBuilder:
             while not self._stop_event.is_set() and time.monotonic() < leave_deadline:
                 self._sleep(0.22)
                 cur = self.device.capture()
-                if self.team_vision.is_bottom_right_loading_or_connecting(cur):
+                if self.battle_vision.is_stage(cur, "connecting") or self.battle_vision.is_stage(
+                    cur, "loading"
+                ):
                     leave_deadline = min(max_load_deadline, time.monotonic() + 4.0)
                     continue
                 if not self.battle_vision.is_stage(cur, "team"):
                     detail_frame = cur
                     break
+                if (leave_deadline - time.monotonic()) < 1.2 and (
+                    self.team_vision.is_bottom_right_loading_or_connecting(cur)
+                ):
+                    leave_deadline = min(max_load_deadline, time.monotonic() + 4.0)
             if detail_frame is None:
                 continue
 
@@ -4979,6 +5294,39 @@ class TeamFormationBuilder:
 
         return matched_profile, raw_cands, cur_team
 
+    def _hydrate_empty_slot_profile(
+        self,
+        slot: int,
+        profile: BondServantProfile,
+        *,
+        directory: dict[int, ServantDirectoryEntry] | None = None,
+    ) -> BondServantProfile:
+        """Fetch & cache authoritative `nice/{region}/servant/{svt_id}` JSON for an empty-slot servant.
+
+        Ensures exact `ascensionAdd.individuality` and permanent `traitAdd` parity with Atlas
+        `nice_servant` (avoiding `basic_servant.json` omissions or costume-only search hits).
+        """
+        if self.atlas_service is None or profile.svt_id <= 0:
+            return profile
+        server = self.device.mapper.server
+        if self.atlas_cache.get_entity("servant", profile.svt_id, server) is not None:
+            return self.team_vision._build_profile_from_svt_id(
+                slot, profile.svt_id, directory=directory
+            )
+        try:
+            import asyncio
+
+            meta = asyncio.run(
+                self.atlas_service.ensure_servant_meta(profile.svt_id, server=server)
+            )
+            if meta:
+                return self.team_vision._build_profile_from_svt_id(
+                    slot, profile.svt_id, directory=directory
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Hydrate empty-slot servant %s failed: %s", profile.svt_id, exc)
+        return profile
+
     def _sync_optimal_bond_ces(
         self,
         plan: BattlePlan,
@@ -4989,6 +5337,7 @@ class TeamFormationBuilder:
         own_by_slot: dict[int, TeamMember],
         step_idx: int,
         total_steps: int,
+        all_party_ces_cleared: bool = False,
     ) -> tuple[bool, dict[int, tuple[int, str]], int]:
         """Scan owned bond CEs via in-game filter, solve optimal loadout under OCR COST, and equip."""
         cache_root = self.atlas_cache.db_path.parent
@@ -5038,6 +5387,10 @@ class TeamFormationBuilder:
                             )
                         )
                         via_detail = detected_svt is not None
+                    if detected_svt is not None:
+                        detected_svt = self._hydrate_empty_slot_profile(
+                            slot, detected_svt, directory=directory
+                        )
                     live_empty_slot_servants[slot] = detected_svt
                     if detected_svt is not None:
                         plan_svt_ids.add(detected_svt.svt_id)
@@ -5081,10 +5434,19 @@ class TeamFormationBuilder:
         for slot in range(6):
             if slot == game_support_slot:
                 continue
-            detected_cid = self.team_vision.detect_team_slot_ce_id(
-                team_frame, slot, candidate_all_ids
-            )
             if slot in target_set:
+                # If all party CEs were just cleared via 'パーティの概念礼装をすべて解除',
+                # or the CE slot is visually empty, NEVER let noisy OCR (e.g. '3+0' -> '3+9')
+                # hallucinate an equipped CE and trigger a spurious unequip/filter-reset!
+                if all_party_ces_cleared or not self.team_vision.is_team_ce_slot_equipped(
+                    team_frame, slot
+                ):
+                    current_target_ce_ids[slot] = None
+                    current_target_ce_costs[slot] = 0
+                    continue
+                detected_cid = self.team_vision.detect_team_slot_ce_id(
+                    team_frame, slot, candidate_all_ids
+                )
                 current_target_ce_ids[slot] = detected_cid
                 slot_ce_cost = 0
                 if detected_cid is not None:
@@ -5101,16 +5463,18 @@ class TeamFormationBuilder:
                                     slot_ce_cost = rc
                                 break
                 else:
-                    # Target slot may hold an unknown non-bond CE (e.g. event CE or Black Grail):
-                    # read exact CE COST from the card's 'COST svt+ce' row, else check visual CE box.
+                    # Target slot holds an unknown non-bond CE (e.g. event CE or Black Grail):
+                    # read exact CE COST from the card's 'COST svt+ce' row, fallback 12.
                     ocr_ce_cost = self.team_vision.read_team_slot_ce_cost(team_frame, slot)
-                    if ocr_ce_cost is not None:
-                        slot_ce_cost = ocr_ce_cost
-                    elif self.team_vision.is_team_ce_slot_equipped(team_frame, slot):
-                        slot_ce_cost = 12
+                    slot_ce_cost = ocr_ce_cost if (ocr_ce_cost is not None and ocr_ce_cost > 0) else 12
                 current_target_ce_costs[slot] = slot_ce_cost
                 freed_target_cost += slot_ce_cost
             else:
+                detected_cid = (
+                    self.team_vision.detect_team_slot_ce_id(team_frame, slot, candidate_all_ids)
+                    if self.team_vision.is_team_ce_slot_equipped(team_frame, slot)
+                    else None
+                )
                 if detected_cid is not None:
                     excluded_ce_ids.append(detected_cid)
                 elif (
@@ -5119,6 +5483,14 @@ class TeamFormationBuilder:
                     and own_by_slot[slot].check_ce
                 ):
                     excluded_ce_ids.append(own_by_slot[slot].ce_id)
+
+        # Ensure we are strictly back on Team Confirmation screen before tapping into CE Box
+        # (protects against a slow Servant Detail close animation).
+        cur_before_ce = self._wait_for_team_screen(min(2.0, cfg.screen_wait_timeout_sec))
+        if cur_before_ce is None:
+            cur_before_ce = self._close_servant_detail_to_team(self.device.capture(), cfg)
+        if cur_before_ce is not None:
+            team_frame = cur_before_ce
 
         # 2) Enter first target slot's CE Box, apply 5★ (+4★) + 絆アップ filter, and scan owned CEs
         step_idx += 1
@@ -5143,6 +5515,10 @@ class TeamFormationBuilder:
             cost_reading = self.team_vision.read_total_cost(box_frame, on_box_screen=True)
 
         bond_filter_ok = self._apply_bond_ce_box_filter(cfg)
+        if cost_reading is None:
+            cost_reading = self.team_vision.read_total_cost(
+                self.device.capture(), on_box_screen=True
+            )
         owned_ces = self._scan_owned_bond_ces_in_box(
             catalog, cfg, bond_filter_applied=bond_filter_ok
         )
@@ -5213,6 +5589,29 @@ class TeamFormationBuilder:
             f"计入羁绊收益从者（共 {sum(1 for s in servants if not s.is_support and not s.is_full_bond)} 人，"
             f"基础羁绊 {base_bond}）：{counted_desc or '无'}",
         )
+        # Emit top scanned candidate bond CE gains for transparent diagnostic verification
+        from backend.core.engine.bond_ce import compute_ce_marginal_gain
+
+        ranked_preview: list[tuple[float, str, int, bool]] = []
+        seen_prev: set[tuple[int, bool]] = set()
+        for item in owned_ces:
+            key = (item.ce_id, item.is_mlb)
+            if key in seen_prev or item.ce_id not in catalog:
+                continue
+            seen_prev.add(key)
+            spec = catalog[item.ce_id]
+            if spec.rarity == 4 and not cfg.bond_include_4star:
+                continue
+            g, matched = compute_ce_marginal_gain(spec, item.is_mlb, servants, base_bond)
+            if g > 0:
+                ranked_preview.append((g, spec.display_name, len(matched), item.is_mlb))
+        ranked_preview.sort(key=lambda x: x[0], reverse=True)
+        if ranked_preview:
+            top_str = " / ".join(
+                f"{nm}{'(满)' if mlb else ''}(+{g:.0f}, 命中{cnt}人)"
+                for g, nm, cnt, mlb in ranked_preview[:6]
+            )
+            self._emit("log", f"已扫礼装单卡收益排行：{top_str}")
 
         # 4) Optimize & equip with automatic fallback re-optimization if a copy fails or exceeds COST
         remaining_slots = list(active_target_slots)
@@ -5252,6 +5651,14 @@ class TeamFormationBuilder:
                 "log",
                 f"最优羁绊礼装方案（总增益 +{opt.total_bond_gain:.0f}，总 COST {opt.total_ce_cost}）：{plan_desc}",
             )
+            for fh in opt.form_hints:
+                fh_ces = "、".join(f"「{c}」" for c in fh.get("triggered_ces", []))
+                fh_cos = "（若未解锁该灵衣则不生效）" if fh.get("is_costume") else ""
+                self._emit(
+                    "log",
+                    f"⚠️ 形态调整提示：{int(fh['slot']) + 1}号位「{fh['name']}」需切换为"
+                    f"【{fh['recommended_form']}】{fh_cos}以吃满{fh_ces}加成（+{fh['extra_bond_gain']:.0f}）",
+                )
 
             # 4a) Free COST FIRST: unequip any old CE sitting on COST-unallocated target slots
             # so equipping a new CE onto a previously-empty slot never causes temporary COST overflow.
@@ -5316,10 +5723,12 @@ class TeamFormationBuilder:
                     require_mlb=assign.is_mlb,
                     cfg=cfg,
                     skip_filter=bond_filter_ok,
+                    apply_bond_filter=not bond_filter_ok,
                     alert_on_missing=False,
-                    max_scrolls_override=12 if bond_filter_ok else None,
+                    max_scrolls_override=12,
                 )
                 if pick_res == "ok":
+                    bond_filter_ok = True
                     assigned_bond_ces[slot] = (ce_id, ce_name)
                     current_target_ce_ids[slot] = ce_id
                     current_target_ce_costs[slot] = assign.ce.cost

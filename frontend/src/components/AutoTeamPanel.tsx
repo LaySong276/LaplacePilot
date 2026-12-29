@@ -827,11 +827,31 @@ export function AutoTeamPanel({
                           </div>
                         )}
 
-                      {displayedBondOpt && displayedBondOpt.warnings.length > 0 && (
-                        <div className="mt-1.5 text-[10px] text-amber-300">
-                          {displayedBondOpt.warnings.join("；")}
+                      {displayedBondOpt?.form_hints && displayedBondOpt.form_hints.length > 0 && (
+                        <div className="mt-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-200">
+                          <div className="font-semibold text-amber-300">
+                            形态调整提示（请手动调整战斗形象以吃满本次加成）：
+                          </div>
+                          {displayedBondOpt.form_hints.map((fh) => (
+                            <div key={`${fh.slot}-${fh.svt_id}`} className="mt-0.5">
+                              · {fh.slot + 1}号位「{fh.name}」→ 【{fh.recommended_form}】
+                              {fh.is_costume ? "（若未解锁该灵衣则加成不生效）" : ""}（触发
+                              {fh.triggered_ces.map((c) => `「${c}」`).join("、")}，+
+                              {fh.extra_bond_gain.toFixed(0)}）
+                            </div>
+                          ))}
                         </div>
                       )}
+
+                      {displayedBondOpt &&
+                        displayedBondOpt.warnings.filter((w) => !w.startsWith("形态调整提示："))
+                          .length > 0 && (
+                          <div className="mt-1.5 text-[10px] text-amber-300">
+                            {displayedBondOpt.warnings
+                              .filter((w) => !w.startsWith("形态调整提示："))
+                              .join("；")}
+                          </div>
+                        )}
                     </div>
                   )}
                 </div>

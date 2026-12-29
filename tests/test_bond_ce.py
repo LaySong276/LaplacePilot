@@ -704,3 +704,152 @@ def test_extract_trait_add_kemono_and_schema_version_invalidation(tmp_path: Path
     assert 500300 in reloaded and 2821 in reloaded[500300].trait_ids
     saved_raw = json.loads(legacy_path.read_text(encoding="utf-8"))
     assert saved_raw["schema_version"] == SERVANT_DIRECTORY_SCHEMA_VERSION
+
+
+def test_ascension_costume_entries_never_grant_has_costume_trait_2780() -> None:
+    """Atlas `basic_servant.json` lists ordinary Ascension 1/2/3 sprites under `costume` with
+    `id=0,1,3` and `costumeCollectionNo=0`; only real Spiritron Dresses (`costumeCollectionNo>0`)
+    may grant trait 2780 ('持有灵衣')."""
+    tiamat_basic = {
+        "id": 1001600,
+        "name": "ラーヴァ／ティアマト",
+        "className": "alterEgo",
+        "traits": [{"id": 2821, "name": "havingAnimalsCharacteristics"}, {"id": 304}],
+        "costume": {
+            "1001600": {"id": 0, "costumeCollectionNo": 0, "shortName": ""},
+            "1001610": {"id": 1, "costumeCollectionNo": 0, "shortName": ""},
+            "1001620": {"id": 3, "costumeCollectionNo": 0, "shortName": ""},
+        },
+    }
+    koyan_basic = {
+        "id": 604200,
+        "name": "光のコヤンスカヤ",
+        "className": "assassin",
+        "traits": [{"id": 304}],
+        "costume": {
+            "604200": {"id": 0, "costumeCollectionNo": 0, "shortName": ""},
+            "604210": {"id": 1, "costumeCollectionNo": 0, "shortName": ""},
+            "604230": {"id": 11, "costumeCollectionNo": 98, "shortName": "ＮＦＦバニー"},
+        },
+    }
+    assert 2780 not in extract_servant_trait_ids(tiamat_basic)
+    assert 2780 in extract_servant_trait_ids(koyan_basic)
+
+
+def test_joint_form_optimizer_ascension_costume_hints_and_mutual_exclusion() -> None:
+    """Plan B joint-form optimizer:
+    1) Switches Tonelico to Stage 1 ('第1阶段') when '检查报告' increases bond gain.
+    2) Switches Scathach to Bunny costume when '来自ＮＦＦ的爱' increases bond gain.
+    3) Never double-counts mutually exclusive forms (Miyu cannot be both Good & Evil in one battle).
+    4) Emits zero form hints when default Stage 3 ties for maximum bond gain.
+    """
+    from backend.core.engine.bond_ce import extract_servant_bond_forms
+
+    tonelico_meta = {
+        "id": 505300,
+        "name": "雨の魔女トネリコ",
+        "className": "caster",
+        "traits": [{"id": 2}, {"id": 104}, {"id": 300}, {"id": 2858}],
+        "ascensionAdd": {
+            "individuality": {
+                "ascension": {
+                    "0": [{"id": 2}, {"id": 104}, {"id": 300}, {"id": 303}, {"id": 2858}],
+                    "1": [{"id": 2}, {"id": 104}, {"id": 300}, {"id": 2858}],
+                    "2": [{"id": 2}, {"id": 104}, {"id": 300}, {"id": 2858}],
+                    "3": [{"id": 2}, {"id": 104}, {"id": 300}, {"id": 2858}],
+                    "4": [{"id": 2}, {"id": 104}, {"id": 300}, {"id": 2858}],
+                }
+            }
+        },
+    }
+    scathach_meta = {
+        "id": 301300,
+        "name": "スカサハ",
+        "className": "lancer",
+        "traits": [{"id": 2}, {"id": 102}, {"id": 203}, {"id": 302}, {"id": 303}, {"id": 2780}, {"id": 2858}],
+        "ascensionAdd": {
+            "individuality": {
+                "ascension": {},
+                "costume": {
+                    "301330": [
+                        {"id": 2}, {"id": 102}, {"id": 203}, {"id": 302}, {"id": 303},
+                        {"id": 2780}, {"id": 2821}, {"id": 2858},
+                    ],
+                },
+            }
+        },
+    }
+    miyu_meta = {
+        "id": 306000,
+        "name": "美遊・エーデルフェルト",
+        "className": "lancer",
+        "traits": [{"id": 2}, {"id": 102}, {"id": 300}, {"id": 303}, {"id": 2654}, {"id": 2858}],
+        "ascensionAdd": {
+            "individuality": {
+                "ascension": {
+                    "0": [{"id": 2}, {"id": 102}, {"id": 300}, {"id": 303}, {"id": 2654}, {"id": 2858}],
+                    "1": [{"id": 2}, {"id": 102}, {"id": 300}, {"id": 303}, {"id": 2654}, {"id": 2858}],
+                    "2": [{"id": 2}, {"id": 102}, {"id": 300}, {"id": 303}, {"id": 2654}, {"id": 2858}],
+                    "3": [{"id": 2}, {"id": 102}, {"id": 300}, {"id": 304}, {"id": 2654}, {"id": 2858}],
+                    "4": [{"id": 2}, {"id": 102}, {"id": 300}, {"id": 304}, {"id": 2654}, {"id": 2858}],
+                }
+            }
+        },
+    }
+
+    ton_forms = extract_servant_bond_forms(tonelico_meta, default_limit_count=4)
+    sca_forms = extract_servant_bond_forms(
+        scathach_meta, default_limit_count=4, costume_names={301330: "刺し穿つバニー"}
+    )
+    miyu_forms = extract_servant_bond_forms(miyu_meta, default_limit_count=4)
+    assert len(ton_forms) == 2 and ton_forms[0].is_default and ton_forms[1].label_cn == "第1阶段"
+    assert len(sca_forms) == 2 and sca_forms[1].is_costume and "刺し穿つバニー" in sca_forms[1].label_cn
+
+    # 1) Tonelico + Scathach with 2 slots: NFF Love (Beast) + Report Check (Lawful+Good)
+    servants = [
+        BondServantProfile(0, 505300, "雨之魔女托内莉可", 16, ton_forms[0].trait_ids, forms=ton_forms),
+        BondServantProfile(1, 301300, "斯卡哈", 16, sca_forms[0].trait_ids, forms=sca_forms),
+        BondServantProfile(2, 3300100, "德拉科", 16, frozenset({2, 2821, 304})),
+    ]
+    owned = [
+        ScannedOwnedCe(9407480, is_mlb=True),  # NFF Love (Beast +20% -> Draco + Bunny Scathach = 2)
+        ScannedOwnedCe(9407850, is_mlb=True),  # Report Check (Lawful+Good +20% -> Stage-1 Tonelico = 1)
+        ScannedOwnedCe(9401970, is_mlb=True),  # Lunchtime (+10% -> 3 -> 30% > 20%)
+        ScannedOwnedCe(9403990, is_mlb=True),  # Holmes (+5% -> 3 -> 15% < 20%)
+    ]
+    res = optimize_bond_ces(
+        servants,
+        target_slots=[0, 1, 2],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        base_bond=1000,
+        include_4star=False,
+    )
+    chosen_ids = {a.ce.ce_id for a in res.assignments}
+    # NFF Love (+400 via Bunny Scathach + Draco) + Lunchtime (+300) + Report Check (+200 via Stage-1 Tonelico) = +900!
+    assert chosen_ids == {9407480, 9401970, 9407850}
+    assert round(res.total_bond_gain) == 900
+    hints_by_svt = {h["svt_id"]: h for h in res.form_hints}
+    assert 505300 in hints_by_svt and hints_by_svt[505300]["recommended_form"] == "第1阶段"
+    assert hints_by_svt[505300]["is_costume"] is False
+    assert 301300 in hints_by_svt and "刺し穿つバニー" in hints_by_svt[301300]["recommended_form"]
+    assert hints_by_svt[301300]["is_costume"] is True
+
+    # 2) Mutual-exclusion test: solo Miyu with Report Check (Lawful+Good) + Alien God (Evil)
+    # Miyu CANNOT be both Good (Stage 1~2) and Evil (Stage 3) simultaneously -> max gain is 200 (not 400)!
+    res_miyu = optimize_bond_ces(
+        [BondServantProfile(0, 306000, "美游", 16, miyu_forms[0].trait_ids, forms=miyu_forms)],
+        target_slots=[0, 1],
+        owned_ces=[
+            ScannedOwnedCe(9407850, is_mlb=True),  # Report Check (Lawful+Good +20%)
+            ScannedOwnedCe(9408800, is_mlb=True),  # Alien God (Evil +20%)
+            ScannedOwnedCe(9401970, is_mlb=True),  # Lunchtime (+10%)
+        ],
+        catalog=BUILTIN_BOND_CE_MAP,
+        base_bond=1000,
+        include_4star=False,
+    )
+    # Stage 3 (default, Evil) + Alien God (+200) + Lunchtime (+100) = 300, ZERO form hints (default ties Stage 1~2!)
+    assert round(res_miyu.total_bond_gain) == 300
+    assert {a.ce.ce_id for a in res_miyu.assignments} == {9408800, 9401970}
+    assert res_miyu.form_hints == []

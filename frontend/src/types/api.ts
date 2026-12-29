@@ -60,6 +60,16 @@ export interface BondCountedServant {
   identified: boolean;
 }
 
+export interface BondFormHint {
+  slot: number;
+  svt_id: number;
+  name: string;
+  recommended_form: string;
+  is_costume: boolean;
+  triggered_ces: string[];
+  extra_bond_gain: number;
+}
+
 export interface BondOptimizationResult {
   assignments: BondSlotAssignment[];
   total_bond_gain: number;
@@ -69,6 +79,7 @@ export interface BondOptimizationResult {
   eligible_servant_slots: number[];
   counted_servants?: BondCountedServant[];
   unallocated_slots: number[];
+  form_hints?: BondFormHint[];
   warnings: string[];
   quest_bond?: number | null;
 }

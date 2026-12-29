@@ -240,10 +240,12 @@ class AppContext:
                 if (cfg.post_sync_action == "start_battle" and auto_battle_run_cfg is not None)
                 else None
             )
+        atlas_svc = self.atlas_service()
         self.team_builder = TeamFormationBuilder(
             self.device,
-            self.atlas_service().cache,
+            atlas_svc.cache,
             on_event=self._handle_team_sync_event,
+            atlas_service=atlas_svc,
         )
         return self.team_builder.start(plan, cfg)
 
