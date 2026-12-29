@@ -4,6 +4,7 @@ export type FallbackCardMode = "avoid_chain" | "max_damage" | "max_crit_damage" 
 export type CardMissPolicy = "max_damage" | "stop_and_alert";
 export type CheckPolicy = "auto" | "always" | "never";
 export type SupportPolicy = "keep" | "self_replace";
+export type PostSyncAction = "stop_and_notify" | "start_battle";
 
 export interface TeamCheckConfig {
   check_own_servants: CheckPolicy;
@@ -29,6 +30,7 @@ export interface AutoTeamConfig {
   bond_prefer_frontline_atk?: boolean;
   bond_include_4star?: boolean;
   bond_base_points?: number | null;
+  post_sync_action?: PostSyncAction;
 }
 
 export interface BondSlotAssignment {

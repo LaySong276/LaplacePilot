@@ -6,6 +6,7 @@ import {
   BookmarkCheck,
   Camera,
   Check,
+  CheckCircle2,
   Download,
   DownloadCloud,
   Eye,
@@ -42,6 +43,7 @@ import type {
   EngineStatus,
   PersistedSettings,
   PlanSummary,
+  PostSyncAction,
   ServerRegion,
   SupportPolicy,
   TeamCheckConfig,
@@ -273,6 +275,7 @@ export function DashboardPage({
     bond_prefer_frontline_atk: boolean;
     bond_include_4star: boolean;
     bond_base_points: number | null;
+    post_sync_action: PostSyncAction;
   }) => {
     if (!deviceStatus.connected) {
       setError("请先在顶部点击「连接」连接 ADB 设备");
@@ -413,6 +416,13 @@ export function DashboardPage({
             });
           }
         }
+        if (data.completed_modal && data.completed_modal.title) {
+          setAlertModal({
+            title: String(data.completed_modal.title),
+            detail: String(data.completed_modal.detail || data.message || ""),
+            reason: String(data.completed_modal.reason || "auto_team_completed"),
+          });
+        }
         if (data.type === "alert" && data.title) {
           setAlertModal({
             title: String(data.title),
@@ -544,6 +554,7 @@ export function DashboardPage({
       bond_prefer_frontline_atk: activePlan.auto_team?.bond_prefer_frontline_atk ?? true,
       bond_include_4star: activePlan.auto_team?.bond_include_4star ?? true,
       bond_base_points: activePlan.auto_team?.bond_base_points ?? null,
+      post_sync_action: activePlan.auto_team?.post_sync_action ?? "stop_and_notify",
     };
     const nextPlan: BattlePlan = {
       ...activePlan,
@@ -1729,32 +1740,48 @@ export function DashboardPage({
         </aside>
       </div>
 
-      {/* Stop / Pause Alert Modal */}
+      {/* Stop / Pause / Completion Alert Modal */}
       {alertModal && (() => {
+        const isTeamCompleted = alertModal.reason === "auto_team_completed";
         const isFullBond =
-          alertModal.reason === "full_bond" || alertModal.title.includes("羁绊");
-        const alertSubtitle = isFullBond
-          ? "检测到从者羁绊已满 · 已按设置自动停机"
-          : alertModal.reason === "data_update"
-            ? "检测到游戏数据更新 · 已安全暂停"
-            : alertModal.reason === "battle_defeat"
-              ? "检测到战斗失败（团灭续关弹窗） · 已安全暂停"
-              : alertModal.reason === "screen_stuck"
-                ? "画面长时间无变化 · 已安全暂停"
-                : alertModal.reason?.startsWith("auto_team_support") ||
-                    alertModal.reason === "auto_team_wrong_screen" ||
-                    alertModal.reason === "auto_team_no_plan_support"
-                  ? "自动配队前置条件未满足 · 已安全停机"
-                  : alertModal.reason?.startsWith("auto_team_")
-                    ? "自动配队识别异常 · 已安全停机"
-                    : "检测到校验/选卡异常 · 已安全暂停";
+          !isTeamCompleted &&
+          (alertModal.reason === "full_bond" || alertModal.title.includes("羁绊"));
+        const alertSubtitle = isTeamCompleted
+          ? "自动配队已完成并通过复核 · 已停在编队确认页"
+          : isFullBond
+            ? "检测到从者羁绊已满 · 已按设置自动停机"
+            : alertModal.reason === "data_update"
+              ? "检测到游戏数据更新 · 已安全暂停"
+              : alertModal.reason === "battle_defeat"
+                ? "检测到战斗失败（团灭续关弹窗） · 已安全暂停"
+                : alertModal.reason === "screen_stuck"
+                  ? "画面长时间无变化 · 已安全暂停"
+                  : alertModal.reason?.startsWith("auto_team_support") ||
+                      alertModal.reason === "auto_team_wrong_screen" ||
+                      alertModal.reason === "auto_team_no_plan_support"
+                    ? "自动配队前置条件未满足 · 已安全停机"
+                    : alertModal.reason?.startsWith("auto_team_")
+                      ? "自动配队识别异常 · 已安全停机"
+                      : "检测到校验/选卡异常 · 已安全暂停";
         return (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-            <div className="w-full max-w-md rounded-2xl border border-amber-500/50 bg-slate-900 p-5 shadow-2xl shadow-black/60">
+            <div
+              className={`w-full max-w-md rounded-2xl border bg-slate-900 p-5 shadow-2xl shadow-black/60 ${
+                isTeamCompleted ? "border-emerald-500/55" : "border-amber-500/50"
+              }`}
+            >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-2.5">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40">
-                    {isFullBond ? (
+                  <div
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ring-1 ${
+                      isTeamCompleted
+                        ? "bg-emerald-500/20 text-emerald-300 ring-emerald-400/40"
+                        : "bg-amber-500/20 text-amber-300 ring-amber-400/40"
+                    }`}
+                  >
+                    {isTeamCompleted ? (
+                      <CheckCircle2 className="h-5 w-5" />
+                    ) : isFullBond ? (
                       <img
                         src="/icons/bond_cup.png"
                         alt="满羁绊"
@@ -1765,7 +1792,13 @@ export function DashboardPage({
                     )}
                   </div>
                   <div>
-                    <div className="text-sm font-bold text-amber-100">{alertModal.title}</div>
+                    <div
+                      className={`text-sm font-bold ${
+                        isTeamCompleted ? "text-emerald-100" : "text-amber-100"
+                      }`}
+                    >
+                      {alertModal.title}
+                    </div>
                     <div className="text-[11px] text-slate-400">{alertSubtitle}</div>
                   </div>
                 </div>
@@ -1783,6 +1816,18 @@ export function DashboardPage({
               </div>
 
               <div className="mt-4 flex flex-wrap justify-end gap-2">
+                {isTeamCompleted && deviceStatus.connected && activePlan?.plan_id && !isRunning && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAlertModal(null);
+                      void handleStartBattle();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
+                  >
+                    <Play className="h-3.5 w-3.5" /> 立即开始刷本
+                  </button>
+                )}
                 {alertModal.title.includes("指令卡") && (
                   <button
                     type="button"
@@ -1798,7 +1843,11 @@ export function DashboardPage({
                 <button
                   type="button"
                   onClick={() => setAlertModal(null)}
-                  className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
+                  className={`rounded-xl px-4 py-2 text-xs font-bold transition ${
+                    isTeamCompleted
+                      ? "border border-slate-700 bg-slate-800 text-slate-100 hover:bg-slate-700"
+                      : "bg-amber-500 text-slate-950 hover:bg-amber-400"
+                  }`}
                 >
                   知道了
                 </button>

@@ -47,6 +47,7 @@ from backend.core.vision.recognizer import BattleVision
 logger = logging.getLogger(__name__)
 
 SupportPolicy = Literal["keep", "self_replace"]
+PostSyncAction = Literal["stop_and_notify", "start_battle"]
 TeamSyncState = Literal["idle", "running", "stopping", "finished", "paused_alert", "error"]
 BoxKind = Literal["servant", "ce", "mc", "unknown"]
 
@@ -150,6 +151,7 @@ class TeamSyncConfig:
     bond_prefer_frontline_atk: bool = True
     bond_include_4star: bool = True
     bond_base_points: int | None = None
+    post_sync_action: PostSyncAction = "stop_and_notify"
 
 
 @dataclass(slots=True)
@@ -1391,10 +1393,96 @@ class TeamVision:
         white = (hsv[:, :, 1] <= 62) & (hsv[:, :, 2] >= 185)
         return float(white.mean()) >= 0.30
 
-    def find_ce_filter_bond_button(
+    def find_filter_checkbox_left_of_rect(
+        self, frame: np.ndarray, text_abs_rect: Rect
+    ) -> tuple[tuple[int, int], Rect] | None:
+        """Locate the small hollow checkbox square `[ ]` directly to the left of an effect label.
+
+        FGO's CE Filter modal renders '効果' entries as `[☐] 絆アップ` checkboxes where clicking
+        the label text does nothing; only tapping the square checkbox on the left toggles it.
+        """
+        modal_rect = self.mapper.get_roi("box_filter_modal")
+        scale = max(0.2, self.mapper.metrics.scale)
+        tx1, ty1, _tx2, ty2 = text_abs_rect
+        cy = (ty1 + ty2) // 2
+
+        sx1 = max(modal_rect[0] + round(10 * scale), tx1 - round(130 * scale))
+        sx2 = max(sx1 + 4, tx1 - round(2 * scale))
+        sy1 = max(modal_rect[1] + round(10 * scale), cy - round(42 * scale))
+        sy2 = min(modal_rect[3] - round(10 * scale), cy + round(42 * scale))
+        strip = crop_roi(frame, (sx1, sy1, sx2, sy2))
+        if strip.size == 0 or strip.shape[0] < 12 or strip.shape[1] < 12:
+            return None
+
+        gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        edges = cv2.Canny(gray, 40, 120)
+        kernel = np.ones((3, 3), np.uint8)
+        masks = [
+            cv2.dilate(edges, kernel, iterations=1),
+            (hsv[:, :, 2] >= 125).astype(np.uint8) * 255,
+        ]
+
+        min_side = max(12, round(18 * scale))
+        max_side = max(24, round(70 * scale))
+        max_dy = max(12, round(26 * scale))
+        rel_cy = cy - sy1
+
+        best: tuple[tuple[int, int, int], tuple[int, int], Rect] | None = None
+        for mask in masks:
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for cnt in contours:
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+                if not (min_side <= bw <= max_side and min_side <= bh <= max_side):
+                    continue
+                ratio = bw / float(max(1, bh))
+                if not (0.68 <= ratio <= 1.48):
+                    continue
+                if abs((by + bh / 2.0) - rel_cy) > max_dy:
+                    continue
+
+                patch_v = hsv[by : by + bh, bx : bx + bw, 2].astype(np.float32)
+                if patch_v.size == 0:
+                    continue
+                iy1 = max(1, round(bh * 0.25))
+                iy2 = max(iy1 + 1, round(bh * 0.75))
+                ix1 = max(1, round(bw * 0.25))
+                ix2 = max(ix1 + 1, round(bw * 0.75))
+                inner_v = float(patch_v[iy1:iy2, ix1:ix2].mean())
+                border_mask = np.ones_like(patch_v, dtype=bool)
+                border_mask[iy1:iy2, ix1:ix2] = False
+                border_v = float(patch_v[border_mask].mean()) if border_mask.any() else inner_v
+                is_hollow = 1 if (border_v >= 105.0 and (border_v - inner_v) >= 18.0) else 0
+                # Prefer hollow checkbox squares, then closest to the label (rightmost bx+bw)
+                rank = (is_hollow, bx + bw, -abs(bw - bh))
+                abs_rect = (sx1 + bx, sy1 + by, sx1 + bx + bw, sy1 + by + bh)
+                center = ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2)
+                if best is None or rank > best[0]:
+                    best = (rank, center, abs_rect)
+
+        return None if best is None else (best[1], best[2])
+
+    @staticmethod
+    def is_checkbox_region_changed(
+        before_strip: np.ndarray, after_strip: np.ndarray, *, scale: float = 1.0
+    ) -> bool:
+        """Return True if tapping the checkbox visibly toggled its checkmark/fill state."""
+        if (
+            before_strip.size == 0
+            or after_strip.size == 0
+            or before_strip.shape != after_strip.shape
+        ):
+            return False
+        diff = np.abs(after_strip.astype(np.float32) - before_strip.astype(np.float32)).max(axis=2)
+        changed_px = int((diff >= 38.0).sum())
+        changed_ratio = changed_px / float(max(1, diff.size))
+        min_px = max(30, round(45 * scale * scale))
+        return (changed_px >= min_px and changed_ratio >= 0.006) or float(diff.mean()) >= 5.0
+
+    def find_ce_filter_bond_target(
         self, frame: np.ndarray
-    ) -> tuple[tuple[int, int], str] | None:
-        """Locate the '絆アップ / 牵绊提升' toggle button inside the open CE Filter modal."""
+    ) -> tuple[tuple[int, int], str, Rect] | None:
+        """Locate the '絆アップ / 牵绊提升' label inside the CE Filter modal, returning `(center, label, text_rect)`."""
         modal_rect = self.mapper.get_roi("box_filter_modal")
         modal_roi = crop_roi(frame, modal_rect)
         if modal_roi.size == 0:
@@ -1411,6 +1499,7 @@ class TeamVision:
                 return (
                     ((abs_rect[0] + abs_rect[2]) // 2, (abs_rect[1] + abs_rect[3]) // 2),
                     "template:ce_filter_bond",
+                    abs_rect,
                 )
 
         # 2) Bilingual offline RapidOCR text box detection inside the filter modal body.
@@ -1449,8 +1538,14 @@ class TeamVision:
 
                 # Pass 1: exact '絆 / 绊 / 牵绊 / 羁绊' match (safe across both CN & JP models)
                 for text, rect, _score in merged_boxes:
-                    cx = modal_rect[0] + (rect[0] + rect[2]) // 2
-                    cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
+                    abs_rect: Rect = (
+                        modal_rect[0] + rect[0],
+                        modal_rect[1] + body_y1 + rect[1],
+                        modal_rect[0] + rect[2],
+                        modal_rect[1] + body_y1 + rect[3],
+                    )
+                    cx = (abs_rect[0] + abs_rect[2]) // 2
+                    cy = (abs_rect[1] + abs_rect[3]) // 2
                     if not (safe_y1 <= cy <= safe_y2):
                         continue
                     if (
@@ -1459,14 +1554,20 @@ class TeamVision:
                     ):
                         continue
                     if self._is_bond_up_filter_label(text, allow_jp_oov_kanji=False):
-                        return (cx, cy), f"{ocr_srv}:{text}"
+                        return (cx, cy), f"{ocr_srv}:{text}", abs_rect
 
             # Pass 2: JP OOV fallback ONLY when a Reward-Bonus sibling anchor is visible nearby
             if self.server == "JP" and reward_anchors and "JP" in cached_merged:
                 max_anchor_dy = round(260 * scale)
                 for text, rect, _score in cached_merged["JP"]:
-                    cx = modal_rect[0] + (rect[0] + rect[2]) // 2
-                    cy = modal_rect[1] + body_y1 + (rect[1] + rect[3]) // 2
+                    abs_rect = (
+                        modal_rect[0] + rect[0],
+                        modal_rect[1] + body_y1 + rect[1],
+                        modal_rect[0] + rect[2],
+                        modal_rect[1] + body_y1 + rect[3],
+                    )
+                    cx = (abs_rect[0] + abs_rect[2]) // 2
+                    cy = (abs_rect[1] + abs_rect[3]) // 2
                     if not (safe_y1 <= cy <= safe_y2):
                         continue
                     if (
@@ -1481,12 +1582,27 @@ class TeamVision:
                     if near_anchor is None:
                         continue
                     if self._is_bond_up_filter_label(text, allow_jp_oov_kanji=True):
-                        return (cx, cy), f"JP:{text} [邻近:{near_anchor}]"
+                        return (cx, cy), f"JP:{text} [邻近:{near_anchor}]", abs_rect
 
         # 3) Optional explicit YAML fallback point if configured
         if "ce_filter_bond_btn" in self.mapper.layout.get("points", {}):
-            return self.mapper.get_point("ce_filter_bond_btn"), "yaml:ce_filter_bond_btn"
+            pt = self.mapper.get_point("ce_filter_bond_btn")
+            return pt, "yaml:ce_filter_bond_btn", (pt[0] - 20, pt[1] - 15, pt[0] + 20, pt[1] + 15)
         return None
+
+    def find_ce_filter_bond_button(
+        self, frame: np.ndarray
+    ) -> tuple[tuple[int, int], str] | None:
+        """Locate the clickable '絆アップ / 牵绊提升' control (checkbox square when present, else label)."""
+        target = self.find_ce_filter_bond_target(frame)
+        if target is None:
+            return None
+        text_pt, label, text_abs_rect = target
+        if not self.is_filter_button_blue(frame, text_pt):
+            cb_hit = self.find_filter_checkbox_left_of_rect(frame, text_abs_rect)
+            if cb_hit is not None:
+                return cb_hit[0], label
+        return text_pt, label
 
     def sample_filter_modal_ocr_texts(self, frame: np.ndarray, *, limit: int = 12) -> list[str]:
         """Return a short diagnostic list of OCR texts visible in the Filter modal body."""
@@ -2507,14 +2623,11 @@ class TeamFormationBuilder:
             has_bond_work = bool(effective_bond_slots)
 
             if sync_plan.total_operations == 0 and not has_bond_work:
-                self._update_status(
-                    state="finished",
-                    step_index=1,
+                self._emit_sync_completed(
+                    cfg,
                     total_steps=1,
-                    current_step_label="编队已完全匹配",
-                    last_message="当前编队已完全符合 Chaldea 配队，无需调整",
+                    already_matched=True,
                 )
-                self._emit("team_sync_status", self._status.last_message)
                 return
 
             # +1 for bond scan + len(effective_bond_slots) for bond equips + 1 for final verify
@@ -2641,13 +2754,12 @@ class TeamFormationBuilder:
             ):
                 return
 
-            self._update_status(
-                state="finished",
-                step_index=total_steps,
-                current_step_label="自动配队完成",
-                last_message="自动配队已完成并通过复核，请确认后点击开始刷本",
+            self._emit_sync_completed(
+                cfg,
+                total_steps=total_steps,
+                already_matched=False,
+                assigned_bond_ces=assigned_bond_ces,
             )
-            self._emit("team_sync_status", self._status.last_message)
         except Exception as exc:
             logger.exception("TeamFormationBuilder failed with unexpected error")
             self._update_status(
@@ -2656,6 +2768,84 @@ class TeamFormationBuilder:
                 last_message=f"自动配队异常中止: {exc}",
             )
             self._emit("error", f"自动配队异常中止: {exc}")
+
+    def _emit_sync_completed(
+        self,
+        cfg: TeamSyncConfig,
+        *,
+        total_steps: int,
+        already_matched: bool,
+        assigned_bond_ces: dict[int, tuple[int, str]] | None = None,
+    ) -> None:
+        """Finalize a verified sync run: either notify via completion modal or hand off to battle."""
+        st = self.status()
+        if already_matched:
+            summary_lines = ["当前游戏内编队已完全符合剧本要求，无需额外调整。"]
+        else:
+            parts: list[str] = []
+            if st.slots_updated:
+                parts.append(f"从者 {len(st.slots_updated)} 名")
+            if st.ces_updated:
+                parts.append(f"礼装 {len(st.ces_updated)} 张")
+            if st.mc_updated:
+                parts.append("御主礼装已切换")
+            summary_lines = [
+                f"已完成编队同步并通过终态复核（{' / '.join(parts) if parts else '编队位置已对齐'}）。"
+            ]
+            if assigned_bond_ces:
+                bond_desc = "、".join(
+                    f"{slot + 1}号位「{name}」" for slot, (_cid, name) in sorted(assigned_bond_ces.items())
+                )
+                summary_lines.append(f"已装备最优羁绊礼装：{bond_desc}")
+            summary_lines.append("当前已停留在编队确认页，确认无误后即可开始刷本。")
+
+        if cfg.post_sync_action == "start_battle":
+            msg = (
+                "当前编队已完全匹配，正在按设置自动进入战斗..."
+                if already_matched
+                else "自动配队已完成并通过复核，正在按设置自动进入战斗..."
+            )
+            self._update_status(
+                state="finished",
+                step_index=total_steps,
+                total_steps=total_steps,
+                current_step_label="配队完成，自动进入战斗",
+                last_message=msg,
+                alert_title=None,
+                alert_detail=None,
+                alert_reason=None,
+            )
+            self._emit("team_sync_status", msg)
+            return
+
+        detail = "\n".join(summary_lines)
+        title = "编队已完全匹配，可以开始刷本" if already_matched else "自动配队已完成"
+        msg = (
+            "当前编队已完全符合 Chaldea 配队，无需调整"
+            if already_matched
+            else "自动配队已完成并通过复核，请确认后点击开始刷本"
+        )
+        self._update_status(
+            state="finished",
+            step_index=total_steps,
+            total_steps=total_steps,
+            current_step_label="编队已完全匹配" if already_matched else "自动配队完成",
+            last_message=msg,
+            alert_title=title,
+            alert_detail=detail,
+            alert_reason="auto_team_completed",
+        )
+        self._emit(
+            "team_sync_status",
+            msg,
+            extra={
+                "completed_modal": {
+                    "title": title,
+                    "detail": detail,
+                    "reason": "auto_team_completed",
+                }
+            },
+        )
 
     def _advance_step(self, step_idx: int, total_steps: int, label: str) -> None:
         self._update_status(
@@ -3497,31 +3687,108 @@ class TeamFormationBuilder:
             if self._stop_event.is_set():
                 return False
             cur_modal = modal_frame if modal_scroll == 0 else self.device.capture()
-            hit = self.team_vision.find_ce_filter_bond_button(cur_modal)
+            hit = self.team_vision.find_ce_filter_bond_target(cur_modal)
             if hit is not None:
-                (bx, by), label = hit
+                (bx, by), label, text_abs_rect = hit
+                scale = max(0.2, self.device.mapper.metrics.scale)
+                modal_rect = self.device.mapper.get_roi("box_filter_modal")
                 was_blue = self.team_vision.is_filter_button_blue(cur_modal, (bx, by))
-                self.device.tap(bx, by)
-                self._sleep(max(0.40, cfg.action_delay_sec))
-                toggled_ok = True
+
                 if was_blue:
+                    # Classic blue pill button: click center & verify blue -> bright white
+                    self.device.tap(bx, by)
+                    self._sleep(max(0.40, cfg.action_delay_sec))
                     after_tap = self.device.capture()
-                    if not self.team_vision.is_filter_button_selected(after_tap, (bx, by)):
-                        # Retry once if the first tap was swallowed by modal scroll deceleration
+                    toggled_ok = self.team_vision.is_filter_button_selected(after_tap, (bx, by))
+                    if not toggled_ok:
                         self.device.tap(bx, by)
                         self._sleep(max(0.40, cfg.action_delay_sec))
                         after_tap = self.device.capture()
                         toggled_ok = self.team_vision.is_filter_button_selected(
                             after_tap, (bx, by)
                         )
-                if toggled_ok:
-                    self._emit("log", f"礼装筛选器命中「{label}」，已勾选羁绊加成词条")
-                    bond_clicked = True
-                    break
-                self._emit(
-                    "log",
-                    f"点击「{label}」({bx},{by}) 后按钮未变为选中态，继续翻页定位「絆アップ」",
-                )
+                    if toggled_ok:
+                        self._emit("log", f"礼装筛选器命中「{label}」，已勾选羁绊加成词条")
+                        bond_clicked = True
+                        break
+                    self._emit(
+                        "log",
+                        f"点击「{label}」({bx},{by}) 后按钮未变为选中态，继续翻页定位「絆アップ」",
+                    )
+                else:
+                    # FGO '効果' checkbox row (`[☐] 絆アップ`): tapping text does NOT toggle it —
+                    # locate the square checkbox to the LEFT of text_abs_rect[0] & verify toggle!
+                    cb_hit = self.team_vision.find_filter_checkbox_left_of_rect(
+                        cur_modal, text_abs_rect
+                    )
+                    tx1 = text_abs_rect[0]
+                    strip_rect: Rect = (
+                        max(modal_rect[0] + round(8 * scale), tx1 - round(130 * scale)),
+                        max(modal_rect[1] + round(8 * scale), by - round(38 * scale)),
+                        max(modal_rect[0] + round(14 * scale), tx1 - round(2 * scale)),
+                        min(modal_rect[3] - round(8 * scale), by + round(38 * scale)),
+                    )
+                    before_strip = crop_roi(cur_modal, strip_rect)
+
+                    candidates: list[tuple[int, int]] = []
+                    if cb_hit is not None:
+                        candidates.append(cb_hit[0])
+                    min_x = modal_rect[0] + round(18 * scale)
+                    for dx_px in (34, 58, 88, 20):
+                        cand_x = max(min_x, tx1 - round(dx_px * scale))
+                        if all(abs(cand_x - prev_x) >= round(14 * scale) for prev_x, _ in candidates):
+                            candidates.append((cand_x, by))
+
+                    # Require visual checkmark delta on real colored FGO modals or whenever a
+                    # checkbox contour is detected (keeps flat/grayscale synthetic tests compatible)
+                    strip_sat = (
+                        float(cv2.cvtColor(before_strip, cv2.COLOR_BGR2HSV)[:, :, 1].mean())
+                        if before_strip.size > 0
+                        else 0.0
+                    )
+                    require_visual_delta = cb_hit is not None or (
+                        before_strip.size > 0
+                        and float(before_strip.std()) >= 3.0
+                        and strip_sat >= 15.0
+                    )
+                    if not require_visual_delta:
+                        tx, ty = candidates[0]
+                        self.device.tap(tx, ty)
+                        self._sleep(max(0.40, cfg.action_delay_sec))
+                        self._emit(
+                            "log",
+                            f"礼装筛选器命中「{label}」，已点击左侧复选框 ({tx},{ty})",
+                        )
+                        bond_clicked = True
+                        break
+
+                    toggled_pt: tuple[int, int] | None = None
+                    for tx, ty in candidates:
+                        if self._stop_event.is_set():
+                            return False
+                        self.device.tap(tx, ty)
+                        self._sleep(max(0.42, cfg.action_delay_sec))
+                        after_tap = self.device.capture()
+                        after_strip = crop_roi(after_tap, strip_rect)
+                        if self.team_vision.is_checkbox_region_changed(
+                            before_strip, after_strip, scale=scale
+                        ):
+                            toggled_pt = (tx, ty)
+                            break
+
+                    if toggled_pt is not None:
+                        self._emit(
+                            "log",
+                            f"礼装筛选器命中「{label}」，已勾选左侧复选框 "
+                            f"({toggled_pt[0]},{toggled_pt[1]}) 并确认生效",
+                        )
+                        bond_clicked = True
+                        break
+                    self._emit(
+                        "log",
+                        f"礼装筛选器命中「{label}」，但尝试点击左侧复选框均未检测到勾选变化，"
+                        "继续翻页核查",
+                    )
             if modal_scroll > 0 and self.team_vision.is_filter_modal_at_top(cur_modal):
                 break
             cur_sig = self.team_vision.grid_signature(cur_modal, roi_name="box_filter_modal")

@@ -12,6 +12,7 @@ CardColor = Literal["A", "B", "Q"]
 FallbackCardMode = Literal["avoid_chain", "max_damage", "max_crit_damage", "np_gain"]
 CardMissPolicy = Literal["max_damage", "stop_and_alert"]
 SupportPolicy = Literal["keep", "self_replace"]
+PostSyncAction = Literal["stop_and_notify", "start_battle"]
 
 # Native FGO / Chaldea cardType integer codes
 CARD_TYPE_TO_COLOR: dict[int, CardColor] = {
@@ -263,6 +264,7 @@ class AutoTeamConfig(BaseModel):
     bond_prefer_frontline_atk: bool = True
     bond_include_4star: bool = True
     bond_base_points: int | None = Field(default=None, ge=0, le=50000)
+    post_sync_action: PostSyncAction = "stop_and_notify"
 
 
 class AssistFilter(BaseModel):

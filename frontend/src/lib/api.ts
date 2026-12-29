@@ -13,6 +13,7 @@ import type {
   ImportShareResponse,
   PersistedSettings,
   PlanSummary,
+  PostSyncAction,
   ServerRegion,
   SupportPolicy,
   TeamSyncStatus,
@@ -171,6 +172,7 @@ export const api = {
     bond_prefer_frontline_atk?: boolean;
     bond_include_4star?: boolean;
     bond_base_points?: number | null;
+    post_sync_action?: PostSyncAction;
   }) =>
     request<TeamSyncStatus>("/api/engine/team-sync/start", {
       method: "POST",

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Bell,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -9,6 +10,7 @@ import {
   Heart,
   HelpCircle,
   Loader2,
+  Play,
   ShieldAlert,
   Sparkles,
   Square,
@@ -24,6 +26,7 @@ import type {
   BattlePlan,
   BondOptimizationResult,
   PersistedSettings,
+  PostSyncAction,
   SupportPolicy,
   TeamSyncStatus,
 } from "../types/api";
@@ -132,6 +135,7 @@ interface AutoTeamPanelProps {
     bond_prefer_frontline_atk: boolean;
     bond_include_4star: boolean;
     bond_base_points: number | null;
+    post_sync_action: PostSyncAction;
   }) => Promise<void> | void;
   onStopTeamSync: () => Promise<void> | void;
 }
@@ -173,6 +177,7 @@ export function AutoTeamPanel({
     bond_prefer_frontline_atk: plan.auto_team?.bond_prefer_frontline_atk ?? true,
     bond_include_4star: plan.auto_team?.bond_include_4star ?? true,
     bond_base_points: plan.auto_team?.bond_base_points ?? null,
+    post_sync_action: plan.auto_team?.post_sync_action ?? "stop_and_notify",
   };
 
   const supportPolicy: SupportPolicy = planAutoTeam.support_policy;
@@ -187,6 +192,7 @@ export function AutoTeamPanel({
   const bondPreferFrontlineAtk = planAutoTeam.bond_prefer_frontline_atk;
   const bondInclude4Star = planAutoTeam.bond_include_4star;
   const bondBasePoints = planAutoTeam.bond_base_points;
+  const postSyncAction: PostSyncAction = planAutoTeam.post_sync_action;
 
   const effectiveSupportSlot = supportPolicy === "keep" ? supportSlot : null;
   const memberBySlot = useMemo(() => {
@@ -331,6 +337,7 @@ export function AutoTeamPanel({
       bond_prefer_frontline_atk: bondPreferFrontlineAtk,
       bond_include_4star: bondInclude4Star,
       bond_base_points: bondBasePoints,
+      post_sync_action: postSyncAction,
     });
   };
 
@@ -831,6 +838,67 @@ export function AutoTeamPanel({
               )}
             </div>
 
+            {/* Post-Sync Completion Action Selector */}
+            <div className="rounded-xl border border-slate-800/80 bg-slate-950/60 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-200">
+                  {postSyncAction === "start_battle" ? (
+                    <Play className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Bell className="h-3.5 w-3.5 text-sky-400" />
+                  )}
+                  配队完成后动作
+                </div>
+                <span className="text-[10px] text-slate-400">
+                  {postSyncAction === "start_battle"
+                    ? "复核通过后按右侧当前刷本设置直接出击"
+                    : "复核通过后停在编队页并弹窗通知确认"}
+                </span>
+              </div>
+              <div className="mt-2 grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() =>
+                    void onUpdatePlanAutoTeam({ post_sync_action: "stop_and_notify" })
+                  }
+                  className={`rounded-xl border px-2.5 py-2 text-left transition ${
+                    postSyncAction === "stop_and_notify"
+                      ? "border-sky-400/65 bg-sky-500/20 text-sky-100"
+                      : "border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold">
+                    <Bell className="h-3.5 w-3.5 shrink-0" />
+                    停机弹窗告知
+                  </div>
+                  <div className="mt-0.5 text-[10px] opacity-80">
+                    配队完成后停在编队确认页并弹窗提示，确认后再手动开刷
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() =>
+                    void onUpdatePlanAutoTeam({ post_sync_action: "start_battle" })
+                  }
+                  className={`rounded-xl border px-2.5 py-2 text-left transition ${
+                    postSyncAction === "start_battle"
+                      ? "border-emerald-400/65 bg-emerald-500/20 text-emerald-100"
+                      : "border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold">
+                    <Play className="h-3.5 w-3.5 shrink-0" />
+                    直接进入战斗
+                  </div>
+                  <div className="mt-0.5 text-[10px] opacity-80">
+                    终态复核通过后自动点击出击开始周回（若识别异常仍安全停机）
+                  </div>
+                </button>
+              </div>
+            </div>
+
             {/* Inline Precheck Guard Hints */}
             {(fullTeamCancelConflict || keepMissingSupport || bondNoSlotsSelected) && (
               <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
@@ -881,6 +949,10 @@ export function AutoTeamPanel({
                   {isRunning ? (
                     <>
                       <Loader2 className="h-3.5 w-3.5 animate-spin" /> 正在自动配队...
+                    </>
+                  ) : postSyncAction === "start_battle" ? (
+                    <>
+                      <Play className="h-3.5 w-3.5" /> 一键配队并开刷
                     </>
                   ) : (
                     <>

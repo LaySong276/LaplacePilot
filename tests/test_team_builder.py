@@ -1180,3 +1180,164 @@ def test_ce_matching_rejects_color_mismatched_card_and_deduplicates_bond_scan(
     # 2 physical cards -> exactly 2 detections (NOT 4!), both assigned to the true #9403990!
     assert len(found_ok) == 2
     assert all(f.ce_id == 9403990 for f in found_ok)
+
+
+def test_ce_filter_bond_checkbox_detection_and_toggle_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FGO '効果' uses `[☐] 絆アップ` checkboxes: must click the left square (NOT text) & verify toggle."""
+    from backend.core.vision.ocr import LocalOcrEngine
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+
+    # Dark-navy filter modal body with a hollow white-bordered 40x40 checkbox `[☐]` at x=300..340, y=515..555
+    # directly to the left of OCR label '粋アップ' (frame rect x=360..540, y=518..552; body_roi offset: x0=140, y0=175)
+    f_unchecked = np.full((1080, 1920, 3), (65, 32, 18), dtype=np.uint8)
+    f_unchecked = _draw_scrollbar_thumb(f_unchecked, x1=1688, x2=1720, y1=710, y2=858)
+    cv2.rectangle(f_unchecked, (300, 515), (340, 555), (225, 225, 225), 3)
+
+    # Checked state `[☑]`: bright golden-yellow checkmark drawn inside (300..340, 515..555)
+    f_checked = f_unchecked.copy()
+    cv2.line(f_checked, (308, 536), (318, 546), (40, 225, 255), 5)
+    cv2.line(f_checked, (318, 546), (334, 523), (40, 225, 255), 5)
+
+    def _ocr_bond_row(_cls, _img, server="JP"):
+        if server == "CN":
+            return []
+        # body_roi coords -> frame x = 140 + rx, y = 175 + ry
+        return [
+            ("粋アップ", (220, 343, 400, 377), 0.94),  # frame x=360..540, y=518..552
+            ("QP", (620, 343, 690, 377), 0.99),        # sibling reward anchor
+        ]
+
+    monkeypatch.setattr(LocalOcrEngine, "is_available", classmethod(lambda cls, server="JP": True))
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_ocr_bond_row))
+
+    # 1) Vision must locate the checkbox square at (320, 535) — strictly LEFT of text_x1=360!
+    btn = vision.find_ce_filter_bond_button(f_unchecked)
+    assert btn is not None
+    (cb_x, cb_y), lbl = btn
+    assert "粋アップ" in lbl and "QP" in lbl
+    assert 304 <= cb_x <= 336 and 519 <= cb_y <= 551
+
+    # 2) End-to-end _apply_bond_ce_box_filter taps checkbox (320, 535), sees checkmark appear,
+    #    does NOT tap text center (450, 535), and confirms filter!
+    f_top = _draw_scrollbar_thumb(
+        np.full((1080, 1920, 3), (65, 32, 18), dtype=np.uint8),
+        x1=1688,
+        x2=1720,
+        y1=159,
+        y2=307,
+    )
+    ocr_phase = {"n": 0}
+
+    def _ocr_flow(_cls, _img, server="JP"):
+        ocr_phase["n"] += 1
+        if ocr_phase["n"] == 1:
+            return [("レアリティ", (740, 75, 900, 105), 0.99), ("★5", (215, 170, 295, 204), 0.99)]
+        return _ocr_bond_row(_cls, _img, server=server)
+
+    monkeypatch.setattr(LocalOcrEngine, "read_boxes", classmethod(_ocr_flow))
+    driver = _ScriptedDriver(
+        [
+            f_top,       # open filter tap -> f_top
+            f_top,       # reset tap -> f_top
+            f_top,       # ★5 tap -> f_top
+            f_top,       # _scroll_filter_modal_to_bottom drag -> f_unchecked
+            f_unchecked, # tap checkbox (320, 535) -> f_checked!
+            f_checked,   # confirm tap -> f_checked
+        ]
+    )
+    builder = TeamFormationBuilder(driver, cache)
+    monkeypatch.setattr(builder.team_vision, "is_filter_modal_open", lambda _f: True)
+    ok = builder._apply_bond_ce_box_filter(
+        TeamSyncConfig(bond_include_4star=False, action_delay_sec=0.01)
+    )
+    assert ok is True
+    # Must have tapped the checkbox square (x≈320), NEVER the text center (x≈450)!
+    cb_taps = [pt for pt in driver.taps if 304 <= pt[0] <= 336 and 519 <= pt[1] <= 551]
+    text_taps = [pt for pt in driver.taps if 360 <= pt[0] <= 540 and 515 <= pt[1] <= 555]
+    assert len(cb_taps) == 1
+    assert text_taps == []
+
+
+def test_post_sync_action_stop_notify_and_auto_start_battle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify both 'stop_and_notify' completion modal and 'start_battle' automatic handoff."""
+    from backend.api.state import AppContext
+    from backend.core.engine.runner import EngineStatus, RunConfig
+
+    # 1) stop_and_notify (default) emits completed_modal with reason='auto_team_completed'
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    plan = _make_plan(num_members=1, support_slot=0, with_ce=False, with_mc=False)
+    f_team = _make_team_frame(mapper, support_slot=0)
+
+    events_notify: list[dict] = []
+    driver1 = _ScriptedDriver([f_team, f_team])
+    builder1 = TeamFormationBuilder(driver1, cache, on_event=events_notify.append)
+    builder1.start(plan, TeamSyncConfig(support_policy="keep", post_sync_action="stop_and_notify"))
+    deadline = time.monotonic() + 3.0
+    while builder1.is_running() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    st1 = builder1.status()
+    assert st1.state == "finished"
+    assert st1.alert_reason == "auto_team_completed"
+    assert any(
+        isinstance(ev.get("completed_modal"), dict)
+        and ev["completed_modal"].get("reason") == "auto_team_completed"
+        for ev in events_notify
+    )
+
+    # 2) start_battle via AppContext automatically hands off to start_battle() on clean finish
+    ctx = AppContext(AppSettings(data_dir=tmp_path / "ctx1"))
+    ctx.device = _ScriptedDriver([f_team, f_team])  # type: ignore[assignment]
+    started_battles: list[tuple[str | None, int]] = []
+
+    def _fake_start_battle(p: BattlePlan, rc: RunConfig) -> EngineStatus:
+        started_battles.append((p.plan_id, rc.target_runs))
+        return EngineStatus(state="running", plan_id=p.plan_id, target_runs=rc.target_runs)
+
+    monkeypatch.setattr(ctx, "start_battle", _fake_start_battle)
+    ctx.start_team_sync(
+        plan,
+        TeamSyncConfig(support_policy="keep", post_sync_action="start_battle"),
+        auto_battle_run_cfg=RunConfig(target_runs=7),
+    )
+    deadline = time.monotonic() + 3.0
+    while (ctx.is_team_sync_running() or not started_battles) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert started_battles == [(plan.plan_id, 7)]
+    assert ctx.team_sync_status().alert_reason is None
+
+    # 3) start_battle must NOT launch battle when team sync pauses on precheck alert
+    started_battles.clear()
+    f_wrong_sup = _make_team_frame(mapper, support_slot=2)  # plan expects support at slot 0!
+    ctx.device = _ScriptedDriver([f_wrong_sup])  # type: ignore[assignment]
+    ctx.start_team_sync(
+        plan,
+        TeamSyncConfig(support_policy="keep", post_sync_action="start_battle"),
+        auto_battle_run_cfg=RunConfig(target_runs=7),
+    )
+    deadline = time.monotonic() + 3.0
+    while ctx.is_team_sync_running() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.08)
+    assert ctx.team_sync_status().state == "paused_alert"
+    assert started_battles == []
+
+    # 4) API persists post_sync_action per plan
+    app = create_app(AppSettings(data_dir=tmp_path / "api"))
+    client = TestClient(app)
+    saved_plan = app.state.ctx.plan_store.save(plan)
+    assert saved_plan.plan_id is not None
+    r_err = client.post(
+        "/api/engine/team-sync/start",
+        json={"plan_id": saved_plan.plan_id, "post_sync_action": "start_battle"},
+    )
+    assert r_err.status_code == 400  # no device connected, but config persisted
+    reloaded = client.get(f"/api/plans/{saved_plan.plan_id}").json()
+    assert reloaded["auto_team"]["post_sync_action"] == "start_battle"

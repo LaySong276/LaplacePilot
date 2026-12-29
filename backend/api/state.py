@@ -78,6 +78,8 @@ class AppContext:
         self.device: AdbDeviceDriver | None = None
         self.runner: BattleRunner | None = None
         self.team_builder: TeamFormationBuilder | None = None
+        self._auto_battle_lock = threading.Lock()
+        self._pending_auto_battle: tuple[BattlePlan, RunConfig] | None = None
         self.monitor_hub = MonitorHub()
         self.debug_logs = DebugLogStore(logs_dir=self.base_settings.logs_dir)
         self.debug_logs.attach_python_logger("backend")
@@ -144,6 +146,49 @@ class AppContext:
         self.debug_logs.record_runner_event(payload)
         if payload.get("type") != "debug":
             self.monitor_hub.publish_from_thread(payload)
+        ts = payload.get("team_sync_status")
+        if not isinstance(ts, dict):
+            return
+        state = ts.get("state")
+        if state in ("paused_alert", "error", "idle"):
+            with self._auto_battle_lock:
+                self._pending_auto_battle = None
+            return
+        if state == "finished":
+            with self._auto_battle_lock:
+                pending = self._pending_auto_battle
+                self._pending_auto_battle = None
+            if pending is not None:
+                plan, run_cfg = pending
+                builder_ref = self.team_builder
+
+                def _handoff_to_battle() -> None:
+                    if builder_ref is not None and builder_ref._thread is not None:
+                        builder_ref._thread.join(timeout=3.0)
+                    if builder_ref is not None and builder_ref.status().state != "finished":
+                        return
+                    if self.is_farming_running():
+                        return
+                    try:
+                        self.start_battle(plan, run_cfg)
+                    except Exception as exc:  # noqa: BLE001
+                        msg = f"自动配队已完成，但自动进入战斗失败：{exc}"
+                        self.debug_logs.record("WARNING", "api.team_sync", msg)
+                        self.monitor_hub.publish_from_thread(
+                            {
+                                "type": "alert",
+                                "title": "自动进入战斗失败，已停机",
+                                "detail": msg,
+                                "reason": "auto_team_auto_battle_failed",
+                                "message": msg,
+                            }
+                        )
+
+                threading.Thread(
+                    target=_handoff_to_battle,
+                    name="LaplaceAutoBattleHandoff",
+                    daemon=True,
+                ).start()
 
     def start_battle(self, plan: BattlePlan, run_cfg: RunConfig) -> EngineStatus:
         if self.device is None or not self.device.stats().connected:
@@ -170,7 +215,13 @@ class AppContext:
         )
         return self.runner.start(plan, run_cfg)
 
-    def start_team_sync(self, plan: BattlePlan, cfg: TeamSyncConfig) -> TeamSyncStatus:
+    def start_team_sync(
+        self,
+        plan: BattlePlan,
+        cfg: TeamSyncConfig,
+        *,
+        auto_battle_run_cfg: RunConfig | None = None,
+    ) -> TeamSyncStatus:
         if self.device is None or not self.device.stats().connected:
             raise RuntimeError("请先在顶部连接 ADB 设备后再启动自动配队")
         if self.is_farming_running():
@@ -183,6 +234,12 @@ class AppContext:
             f"启动自动配队请求: plan={plan.name} (id={plan.plan_id}, server={plan.server})",
             detail={"team_sync_config": asdict(cfg)},
         )
+        with self._auto_battle_lock:
+            self._pending_auto_battle = (
+                (plan, auto_battle_run_cfg)
+                if (cfg.post_sync_action == "start_battle" and auto_battle_run_cfg is not None)
+                else None
+            )
         self.team_builder = TeamFormationBuilder(
             self.device,
             self.atlas_service().cache,
@@ -191,6 +248,8 @@ class AppContext:
         return self.team_builder.start(plan, cfg)
 
     def stop_team_sync(self) -> TeamSyncStatus:
+        with self._auto_battle_lock:
+            self._pending_auto_battle = None
         if self.team_builder is None:
             return TeamSyncStatus()
         return self.team_builder.stop()

@@ -20,7 +20,7 @@ from backend.config import PROJECT_ROOT, AppSettings, ServerRegion
 from backend.core.atlas import import_laplace_share
 from backend.core.chaldea_browser import ChaldeaSite, detect_default_chaldea_site
 from backend.core.device import AdbClient, AdbDeviceDriver, AdbError, resolve_adb_path
-from backend.core.engine import RunConfig, SupportPolicy, TeamSyncConfig
+from backend.core.engine import PostSyncAction, RunConfig, SupportPolicy, TeamSyncConfig
 from backend.core.engine.bond_ce import (
     build_preview_owned_pool,
     build_servant_profiles,
@@ -101,6 +101,7 @@ class StartTeamSyncRequest(BaseModel):
     bond_prefer_frontline_atk: bool | None = None
     bond_include_4star: bool | None = None
     bond_base_points: int | None = None
+    post_sync_action: PostSyncAction | None = None
 
 
 class BondCePreviewRequest(BaseModel):
@@ -604,6 +605,11 @@ def create_app(
             if req.bond_base_points is not None
             else stored_cfg.bond_base_points
         )
+        eff_post_sync_action: PostSyncAction = (
+            req.post_sync_action
+            if req.post_sync_action is not None
+            else stored_cfg.post_sync_action
+        )
 
         # If user switched this plan to self_replace ("取消助战"), clear is_support on the plan so
         # subsequent farming pre-battle checks stay consistent with the synced self-party formation.
@@ -639,6 +645,7 @@ def create_app(
                 "bond_prefer_frontline_atk": eff_bond_frontline_atk,
                 "bond_include_4star": eff_bond_include_4star,
                 "bond_base_points": eff_bond_base,
+                "post_sync_action": eff_post_sync_action,
             }
         )
         plan = ctx.plan_store.save(plan)
@@ -678,9 +685,25 @@ def create_app(
             bond_prefer_frontline_atk=eff_bond_frontline_atk,
             bond_include_4star=eff_bond_include_4star,
             bond_base_points=eff_bond_base,
+            post_sync_action=eff_post_sync_action,
         )
+        auto_battle_run_cfg: RunConfig | None = None
+        if eff_post_sync_action == "start_battle":
+            cur_settings = ctx.current_persisted_settings()
+            auto_battle_run_cfg = RunConfig(
+                target_runs=cur_settings.target_runs,
+                apple_priority=list(cur_settings.apple_priority),
+                allow_other_apple=cur_settings.allow_other_apple,
+                clear_ap_after_target=cur_settings.clear_ap_after_target,
+                stop_on_full_bond=cur_settings.stop_on_full_bond,
+                on_card_miss=cur_settings.on_card_miss,
+            )
         try:
-            status = ctx.start_team_sync(plan, sync_cfg)
+            status = ctx.start_team_sync(
+                plan,
+                sync_cfg,
+                auto_battle_run_cfg=auto_battle_run_cfg,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return status.to_dict()

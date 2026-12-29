@@ -13,6 +13,7 @@ from backend.core.engine.bond_ce import (
 from backend.core.engine.cards import CardPicker, CardPickOption, CardPickResult
 from backend.core.engine.runner import BattleRunner, EngineStatus, RunConfig
 from backend.core.engine.team_builder import (
+    PostSyncAction,
     SupportPolicy,
     TeamFormationBuilder,
     TeamSyncConfig,
@@ -37,6 +38,7 @@ __all__ = [
     "CardPickResult",
     "CardPicker",
     "EngineStatus",
+    "PostSyncAction",
     "RunConfig",
     "ScannedOwnedCe",
     "SupportPolicy",
