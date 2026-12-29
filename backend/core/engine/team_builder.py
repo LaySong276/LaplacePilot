@@ -940,7 +940,8 @@ class TeamVision:
             return outcome
 
         base_scale = self.mapper.metrics.scale
-        scale_candidates = (1.85, 2.05, 1.65, 1.35, 1.0)
+        # Put exact 1080p CE Box equipFace scale (~1.65) first for faster & sharper matching
+        scale_candidates = (1.65, 1.85, 1.45, 2.05, 1.30, 1.0)
 
         def _ce_rank(m: BoxMatch) -> tuple[bool, bool, float]:
             # Always prefer unequipped copies over equipped ones; when MLB is NOT required,
@@ -2670,7 +2671,8 @@ class TeamVision:
         if grid_roi.size == 0 or base_scale <= 0:
             return [], []
 
-        scale_candidates = (1.85, 2.05, 1.65, 1.35, 1.0)
+        # Put exact 1080p CE Box equipFace scale (~1.65) first for faster & sharper matching
+        scale_candidates = (1.65, 1.85, 1.45, 2.05, 1.30, 1.0)
         # Collect per-CE hits, then run global cross-CE spatial NMS so one card cannot match 2 CEs
         all_candidates: list[tuple[float, int, Rect, bool, bool]] = []
 
@@ -4085,16 +4087,47 @@ class TeamFormationBuilder:
 
         ocr_ready = LocalOcrEngine.is_available(self.team_vision.server)
         rarities = (5, 4) if cfg.bond_include_4star else (5,)
+        applied_rarities: list[str] = []
         for rar in rarities:
-            rar_hit = self.team_vision.find_filter_rarity_button(modal_frame, rar)
-            if rar_hit is not None:
-                self.device.tap(*rar_hit[0])
-                self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
-            elif (not ocr_ready) or self.team_vision.is_filter_modal_at_top(modal_frame):
-                rar_pt = self.device.mapper.get_group_point("box_filter_rarities", str(rar))
-                if rar_pt is not None:
+            cur_modal = self.device.capture()
+            rar_pt: tuple[int, int] | None = None
+            rar_tag = ""
+            if ocr_ready:
+                rar_hit = self.team_vision.find_filter_rarity_button(cur_modal, rar)
+                if rar_hit is not None:
+                    rar_pt, lbl = rar_hit
+                    rar_tag = f"{rar}★(OCR:{lbl})"
+            if rar_pt is None and (
+                (not ocr_ready) or self.team_vision.is_filter_modal_at_top(cur_modal)
+            ):
+                fallback_pt = self.device.mapper.get_group_point("box_filter_rarities", str(rar))
+                if fallback_pt is not None:
+                    rar_pt = fallback_pt
+                    rar_tag = f"{rar}★(顶部坐标)"
+            if rar_pt is None:
+                continue
+
+            was_blue = self.team_vision.is_filter_button_blue(cur_modal, rar_pt)
+            self.device.tap(*rar_pt)
+            self._sleep(max(0.32, cfg.action_delay_sec * 0.85))
+            if was_blue:
+                after_rar = self.device.capture()
+                if not self.team_vision.is_filter_button_selected(after_rar, rar_pt):
                     self.device.tap(*rar_pt)
-                    self._sleep(max(0.30, cfg.action_delay_sec * 0.8))
+                    self._sleep(max(0.35, cfg.action_delay_sec * 0.85))
+                    after_rar = self.device.capture()
+                if self.team_vision.is_filter_button_selected(after_rar, rar_pt):
+                    applied_rarities.append(rar_tag)
+                else:
+                    self._emit(
+                        "log",
+                        f"礼装筛选器点击「{rar_tag}」后未确认变为选中态，将继续勾选羁绊词条",
+                    )
+            else:
+                applied_rarities.append(rar_tag)
+
+        if applied_rarities:
+            self._emit("log", "礼装筛选器已选择星级：" + " / ".join(applied_rarities))
 
         # Jump straight to the very bottom of the tall CE Filter modal (where '絆アップ / 牵绊提升'
         # resides near the end of '効果'), then step UPWARD smoothly until matched or top reached.
@@ -4265,12 +4298,15 @@ class TeamFormationBuilder:
         max_copies: dict[tuple[int, bool], ScannedOwnedCe] = {}
         max_counts: dict[tuple[int, bool], int] = {}
 
-        max_pages = 6 if bond_filter_applied else min(cfg.max_box_scrolls, 10)
+        max_pages = 12 if bond_filter_applied else min(cfg.max_box_scrolls, 12)
         prev_sig: np.ndarray | None = None
+        unchanged_streak = 0
+        scanned_pages = 0
         for page_idx in range(max_pages + 1):
             if self._stop_event.is_set():
                 break
             frame = self.device.capture()
+            scanned_pages += 1
             page_hits, boxes = self.team_vision.scan_bond_ces_on_page(frame, candidate_ids)
             if boxes:
                 self._set_preview_boxes(boxes)
@@ -4287,12 +4323,24 @@ class TeamFormationBuilder:
             for key, cnt in page_counts.items():
                 max_counts[key] = max(max_counts.get(key, 0), cnt)
 
+            at_bottom = self.team_vision.is_box_scrolled_to_bottom(frame, is_ce=True)
             cur_sig = self.team_vision.grid_signature(frame, roi_name="ce_box_grid")
             if page_idx > 0 and self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
-                break
+                unchanged_streak += 1
+                # Break immediately if confirmed at scrollbar bottom (or no scrollbar),
+                # otherwise retry with a firmer swipe so a single dropped swipe never cuts off CEs.
+                required_streak = 3 if at_bottom is False else 1
+                if unchanged_streak >= required_streak:
+                    break
+            else:
+                unchanged_streak = 0
+                if at_bottom is True:
+                    break
             prev_sig = cur_sig
             if page_idx < max_pages:
-                self._scroll_box_down(cfg, is_ce=True)
+                self._scroll_box_down(cfg, is_ce=True, firm=(unchanged_streak > 0))
+
+        self._emit("log", f"礼装 Box 已扫描 {scanned_pages} 页（含当前可见页）")
 
         owned: list[ScannedOwnedCe] = []
         for key, rep in sorted(max_copies.items(), key=lambda kv: (kv[0][0], not kv[0][1])):
@@ -4308,6 +4356,113 @@ class TeamFormationBuilder:
                     )
                 )
         return owned
+
+    def _find_ce_box_remove_point(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Locate the 'はずす / 卸除' unequip button on an open FGO CE selection screen."""
+        search_rect = self.device.mapper.map_rect((40, 140, 1880, 1050), "center")
+        search_roi = crop_roi(frame, search_rect)
+        if search_roi.size == 0:
+            return None
+        scale = self.device.mapper.metrics.scale
+        remove_tpl = self.team_vision._ui_tpl("box_remove.png")
+        if remove_tpl is not None and scale > 0:
+            for mul in (1.0, 0.85, 0.72, 1.15):
+                hit = match_template(search_roi, remove_tpl, threshold=0.72, scale=scale * mul)
+                if hit is not None:
+                    abs_rect = _offset_rect(search_rect, hit[1])
+                    self._set_preview_boxes(
+                        [
+                            DetectionBox(
+                                label="はずす",
+                                rect=abs_rect,
+                                score=hit[0],
+                                category="ui",
+                                color_bgr=COLOR_BOX_MATCH,
+                            )
+                        ]
+                    )
+                    return (
+                        (abs_rect[0] + abs_rect[2]) // 2,
+                        (abs_rect[1] + abs_rect[3]) // 2,
+                    )
+
+        if LocalOcrEngine.is_available(self.team_vision.server):
+            for text, rect, _score in LocalOcrEngine.read_boxes(
+                search_roi, server=self.team_vision.server
+            ):
+                cleaned = unicodedata.normalize("NFKC", text or "").strip()
+                if any(kw in cleaned for kw in ("はずす", "卸除", "卸下")):
+                    abs_rect = _offset_rect(search_rect, rect)
+                    return (
+                        (abs_rect[0] + abs_rect[2]) // 2,
+                        (abs_rect[1] + abs_rect[3]) // 2,
+                    )
+        return None
+
+    def _unequip_ce_on_slot(self, slot: int, cfg: TeamSyncConfig) -> tuple[bool, bool]:
+        """Unequip the CE currently worn on `slot` to free party COST.
+
+        Returns `(unequipped_ok, filter_was_reset)`.
+        """
+        cx, cy = self.device.mapper.get_point("team_ce_slots", slot)
+        self.device.tap(cx, cy)
+        frame = self._wait_leave_team_screen(cfg.screen_wait_timeout_sec)
+        if frame is None:
+            return False, False
+
+        self._sleep(max(0.45, cfg.action_delay_sec))
+        cur = self.device.capture()
+        remove_pt = self._find_ce_box_remove_point(cur)
+        filter_reset = False
+
+        if remove_pt is None:
+            self._scroll_box_to_top(cfg, is_ce=True)
+            cur = self.device.capture()
+            remove_pt = self._find_ce_box_remove_point(cur)
+
+        if remove_pt is None and self.team_vision.is_box_filter_active(cur):
+            # In rare cases an active filter may hide the equipped CE; reset filter and retry once
+            modal = self._open_and_reset_filter_modal(cfg)
+            if modal is not None:
+                confirm_frame = self.device.capture()
+                fx, fy = self.team_vision.detect_button_point(
+                    confirm_frame,
+                    "box_filter_confirm_btn",
+                    "box_filter_confirm_btn",
+                    tpl_names=("box_filter_confirm.png", "decide.png"),
+                    ocr_keywords=("決定", "确定"),
+                )
+                self.device.tap(fx, fy)
+                self._sleep(max(0.60, cfg.action_delay_sec))
+                filter_reset = True
+                cur = self.device.capture()
+                remove_pt = self._find_ce_box_remove_point(cur)
+
+        if remove_pt is None:
+            bx, by = self.device.mapper.get_point("box_back_btn")
+            self.device.tap(bx, by)
+            self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+            return False, filter_reset
+
+        self.device.tap(*remove_pt)
+        self._sleep(max(0.50, cfg.action_delay_sec))
+        after_tap = self.device.capture()
+        if not self.battle_vision.is_stage(after_tap, "team"):
+            dx, dy = self.team_vision.detect_button_point(
+                after_tap,
+                "box_decide_btn",
+                "box_decide_btn",
+                tpl_names=("box_ce_decide.png", "decide.png"),
+                ocr_keywords=("決定", "确定"),
+            )
+            self.device.tap(dx, dy)
+            returned = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+            if returned is None:
+                bx, by = self.device.mapper.get_point("box_back_btn")
+                self.device.tap(bx, by)
+                self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                return False, filter_reset
+        return True, filter_reset
 
     def _close_servant_detail_to_team(self, detail_frame: np.ndarray, cfg: TeamSyncConfig) -> np.ndarray | None:
         """Close FGO's Servant Detail (or accidental Servant Box) cleanly back to Team screen."""
@@ -4485,6 +4640,7 @@ class TeamFormationBuilder:
         target_set = set(active_target_slots)
         excluded_ce_ids: list[int] = []
         current_target_ce_ids: dict[int, int | None] = {}
+        current_target_ce_costs: dict[int, int] = {}
         freed_target_cost = 0
 
         for slot in range(6):
@@ -4495,28 +4651,30 @@ class TeamFormationBuilder:
             )
             if slot in target_set:
                 current_target_ce_ids[slot] = detected_cid
+                slot_ce_cost = 0
                 if detected_cid is not None:
                     if detected_cid in catalog:
-                        freed_target_cost += catalog[detected_cid].cost
+                        slot_ce_cost = catalog[detected_cid].cost
                     else:
                         # Look up cached Atlas equip cost, fallback 12 for 5★ / standard CE
-                        ce_cost = 12
+                        slot_ce_cost = 12
                         for reg in (("CN", "JP") if self.device.mapper.server == "CN" else ("JP", "CN")):
                             ent = self.atlas_cache.get_entity("equip", detected_cid, reg)
                             if ent is not None:
                                 rc = ent.load_meta().get("cost")
                                 if isinstance(rc, int) and rc >= 0:
-                                    ce_cost = rc
+                                    slot_ce_cost = rc
                                 break
-                        freed_target_cost += ce_cost
                 else:
                     # Target slot may hold an unknown non-bond CE (e.g. event CE or Black Grail):
                     # read exact CE COST from the card's 'COST svt+ce' row, else check visual CE box.
                     ocr_ce_cost = self.team_vision.read_team_slot_ce_cost(team_frame, slot)
                     if ocr_ce_cost is not None:
-                        freed_target_cost += ocr_ce_cost
+                        slot_ce_cost = ocr_ce_cost
                     elif self.team_vision.is_team_ce_slot_equipped(team_frame, slot):
-                        freed_target_cost += 12
+                        slot_ce_cost = 12
+                current_target_ce_costs[slot] = slot_ce_cost
+                freed_target_cost += slot_ce_cost
             else:
                 if detected_cid is not None:
                     excluded_ce_ids.append(detected_cid)
@@ -4660,8 +4818,41 @@ class TeamFormationBuilder:
                 f"最优羁绊礼装方案（总增益 +{opt.total_bond_gain:.0f}，总 COST {opt.total_ce_cost}）：{plan_desc}",
             )
 
+            # 4a) Free COST FIRST: unequip any old CE sitting on COST-unallocated target slots
+            # so equipping a new CE onto a previously-empty slot never causes temporary COST overflow.
+            for u_slot in opt.unallocated_slots:
+                if self._stop_event.is_set():
+                    return False, assigned_bond_ces, step_idx
+                old_cost = current_target_ce_costs.get(u_slot, 0)
+                if old_cost <= 0:
+                    continue
+                self._emit(
+                    "log",
+                    f"先卸下未分配羁绊槽位 {u_slot + 1} 号位旧礼装（释放 COST {old_cost}），"
+                    "避免替换其他槽位时临时超限",
+                )
+                unequipped_ok, did_reset = self._unequip_ce_on_slot(u_slot, cfg)
+                if did_reset:
+                    bond_filter_ok = False
+                if unequipped_ok:
+                    current_target_ce_costs[u_slot] = 0
+                    current_target_ce_ids[u_slot] = None
+                    remaining_slots = [s for s in remaining_slots if s != u_slot]
+                else:
+                    self._emit(
+                        "log",
+                        f"未能自动卸下 {u_slot + 1} 号位旧礼装，继续按当前剩余 COST 尝试装备",
+                    )
+
+            # 4b) Execute assignments in cost-delta ascending order (replacements with delta <= 0
+            # BEFORE empty slots with delta > 0) so intermediate TOTAL COST never exceeds final COST.
+            ordered_assignments = sorted(
+                opt.assignments,
+                key=lambda a: (a.ce.cost - current_target_ce_costs.get(a.slot, 0), a.slot),
+            )
+
             need_reopt = False
-            for assign in opt.assignments:
+            for assign in ordered_assignments:
                 if self._stop_event.is_set():
                     return False, assigned_bond_ces, step_idx
                 slot = assign.slot
@@ -4676,6 +4867,7 @@ class TeamFormationBuilder:
                 if current_target_ce_ids.get(slot) == ce_id:
                     self._emit("log", f"{slot + 1} 号位已装备「{ce_name}」，跳过重复操作")
                     assigned_bond_ces[slot] = (ce_id, ce_name)
+                    current_target_ce_costs[slot] = assign.ce.cost
                     remaining_slots = [s for s in remaining_slots if s != slot]
                     remaining_excluded.append(ce_id)
                     if remaining_budget is not None:
@@ -4690,10 +4882,12 @@ class TeamFormationBuilder:
                     cfg=cfg,
                     skip_filter=bond_filter_ok,
                     alert_on_missing=False,
-                    max_scrolls_override=6 if bond_filter_ok else None,
+                    max_scrolls_override=12 if bond_filter_ok else None,
                 )
                 if pick_res == "ok":
                     assigned_bond_ces[slot] = (ce_id, ce_name)
+                    current_target_ce_ids[slot] = ce_id
+                    current_target_ce_costs[slot] = assign.ce.cost
                     with self._lock:
                         self._status.ces_updated.append(slot)
                     remaining_slots = [s for s in remaining_slots if s != slot]

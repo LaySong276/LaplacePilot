@@ -479,6 +479,7 @@ class AtlasService:
     ) -> dict[int, Any]:
         """Cache compact `basic_servant.json` directory (names + traits) for identifying empty-slot servants."""
         from backend.core.engine.bond_ce import (
+            SUPPLEMENTAL_TRAIT_ADD_IDS,
             ServantDirectoryEntry,
             load_servant_directory,
             parse_servant_directory_entry,
@@ -509,6 +510,20 @@ class AtlasService:
                         }
                     except AtlasAPIError:
                         pass
+
+                # Atlas `basic_servant.json` omits `traitAdd` (which holds retroactive traits such
+                # as 2821 Beast-like on 37 older servants and 2654 Living Human). Enrich via compact
+                # `basic/{region}/servant/search?trait={tid}` calls (~10-77 KB each).
+                extra_traits_by_svt: dict[int, set[int]] = {}
+                for tid in SUPPLEMENTAL_TRAIT_ADD_IDS:
+                    try:
+                        matched = await client.fetch_basic_servant_search_by_trait(tid, region)
+                        for s in matched:
+                            if isinstance(s, dict) and isinstance(s.get("id"), int):
+                                extra_traits_by_svt.setdefault(int(s["id"]), set()).add(tid)
+                    except AtlasAPIError:
+                        pass
+
                 entries: dict[int, ServantDirectoryEntry] = {}
                 for raw in raw_list:
                     if not isinstance(raw, dict):
@@ -523,6 +538,19 @@ class AtlasService:
                         ),
                     )
                     if entry is not None:
+                        extra_tids = extra_traits_by_svt.get(entry.svt_id)
+                        if extra_tids:
+                            merged_tids = tuple(sorted(set(entry.trait_ids) | extra_tids))
+                            entry = ServantDirectoryEntry(
+                                svt_id=entry.svt_id,
+                                name=entry.name,
+                                name_cn=entry.name_cn,
+                                original_name=entry.original_name,
+                                class_name=entry.class_name,
+                                rarity=entry.rarity,
+                                cost=entry.cost,
+                                trait_ids=merged_tids,
+                            )
                         entries[entry.svt_id] = entry
                 if entries:
                     save_servant_directory(cache_root, region, entries)

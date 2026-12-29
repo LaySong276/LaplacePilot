@@ -111,8 +111,14 @@ class AtlasClient:
         return await self._fetch_export_list(f"export/{region}/nice_equip.json")
 
     async def fetch_basic_servant_export(self, region: ServerRegion = "JP") -> list[dict[str, Any]]:
-        """Download compact `basic_servant.json` export (~500 KB) with names & traits for all servants."""
+        """Download compact `basic_servant.json` export (~500 KB) with names & base traits for all servants."""
         return await self._fetch_export_list(f"export/{region}/basic_servant.json")
+
+    async def fetch_basic_servant_search_by_trait(
+        self, trait_id: int, region: ServerRegion = "JP"
+    ) -> list[dict[str, Any]]:
+        """Query `basic/{region}/servant/search?trait={trait_id}` to capture retroactive `traitAdd` traits."""
+        return await self._fetch_export_list(f"basic/{region}/servant/search?trait={int(trait_id)}")
 
     async def _fetch_export_list(self, rel_path: str) -> list[dict[str, Any]]:
         client = self._ensure_client()

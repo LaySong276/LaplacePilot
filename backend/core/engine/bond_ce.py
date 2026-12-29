@@ -52,7 +52,14 @@ TRAIT_ID_LABELS_CN: dict[int, str] = {
     2780: "持有灵衣",
     2821: "兽科",
     2858: "七骑",
+    2883: "FSN",
 }
+
+# Bump whenever servant directory schema or trait enrichment changes so cached files refresh once
+SERVANT_DIRECTORY_SCHEMA_VERSION = 2
+
+# Permanent bond-CE traits that FGO retroactively grants via `traitAdd` (missing in `basic_servant.json`)
+SUPPLEMENTAL_TRAIT_ADD_IDS: tuple[int, ...] = (2821, 2654, 2883)
 
 # Heroic Spirit Portrait & Extreme series IDs (players only obtain 1 representative copy in practice
 # when previewing before live Box scan)
@@ -711,7 +718,11 @@ def load_servant_directory(
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         fetched_at = float(raw.get("fetched_at") or 0.0)
-        if max_age_seconds is not None and (time.time() - fetched_at) > max_age_seconds:
+        schema_ver = int(raw.get("schema_version") or 1)
+        if max_age_seconds is not None and (
+            schema_ver < SERVANT_DIRECTORY_SCHEMA_VERSION
+            or (time.time() - fetched_at) > max_age_seconds
+        ):
             return {}
         items = raw.get("items") or []
         return {
@@ -732,6 +743,7 @@ def save_servant_directory(
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "server": server,
+        "schema_version": SERVANT_DIRECTORY_SCHEMA_VERSION,
         "fetched_at": time.time(),
         "items": [e.to_dict() for e in sorted(entries.values(), key=lambda x: x.svt_id)],
     }
@@ -831,6 +843,21 @@ def extract_servant_trait_ids(
     for t in source_traits:
         if isinstance(t, dict) and isinstance(t.get("id"), int):
             ids.add(int(t["id"]))
+
+    # Include permanent retroactive `traitAdd` entries (eventId == 0, e.g. 2821 Beast-like /
+    # 2654 Living Human granted to older servants such as Tamamo, Melusine, Asterios).
+    for ta in servant_meta.get("traitAdd") or []:
+        if not isinstance(ta, dict):
+            continue
+        if int(ta.get("eventId") or 0) != 0:
+            continue
+        raw_lc = ta.get("limitCount")
+        ta_lc = int(raw_lc) if isinstance(raw_lc, int) else -1
+        if ta_lc not in (-1, limit_count):
+            continue
+        for t in ta.get("trait") or []:
+            if isinstance(t, dict) and isinstance(t.get("id"), int):
+                ids.add(int(t["id"]))
 
     # Defensive class/costume fallback when cached metadata is partial or missing
     cls_name = str(servant_meta.get("className") or fallback_class_name or "").strip().lower()

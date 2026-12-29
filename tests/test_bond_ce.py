@@ -594,3 +594,113 @@ def test_parse_slot_cost_pair_and_unknown_ce_freed_cost(
         classmethod(lambda cls, img, server="JP": [("16+12", (10, 5, 110, 35), 0.99)]),
     )
     assert vision.read_team_slot_ce_cost(frame, 4) == 12
+
+
+def test_extract_trait_add_kemono_and_schema_version_invalidation(tmp_path: Path) -> None:
+    """Permanent `traitAdd` (eventId=0, e.g. 2821 Beast-like on Tamamo/Melusine/Asterios) must be parsed."""
+    import json
+    import time
+
+    from backend.core.engine.bond_ce import (
+        SERVANT_DIRECTORY_SCHEMA_VERSION,
+        load_servant_directory,
+        save_servant_directory,
+        servant_directory_cache_path,
+    )
+
+    tamamo_meta = {
+        "id": 500300,
+        "name": "玉藻の前",
+        "className": "caster",
+        "cost": 16,
+        "traits": [{"id": 104}, {"id": 304}, {"id": 2632}, {"id": 2858}],
+        "traitAdd": [
+            {
+                "idx": 1,
+                "trait": [{"id": 2821, "name": "havingAnimalsCharacteristics"}],
+                "limitCount": -1,
+                "eventId": 0,
+            },
+            {
+                "idx": 8047201,
+                "trait": [{"id": 2900, "name": "unknown"}],
+                "limitCount": -1,
+                "eventId": 80472,  # Temporary event trait — must be ignored!
+            },
+        ],
+    }
+    tids = extract_servant_trait_ids(tamamo_meta, limit_count=4)
+    assert 2821 in tids
+    assert 304 in tids
+    assert 2900 not in tids
+
+    # Full 5-servant Beast-like team (~兽科队~): NFF Love (9407480, 5/5 = +1318, Pure ATK 2000)
+    # + Alien God (9408800, 4/5 = +1054, Pure ATK 2000) -> +2372, NFF Love on ATK-priority slot 4!
+    servants = [
+        BondServantProfile(0, 3300100, "德拉科", 16, frozenset({2821, 304})),
+        BondServantProfile(1, 2801400, "助战", 0, frozenset(), is_support=True),
+        BondServantProfile(2, 500300, "玉藻前", 16, tids),
+        BondServantProfile(3, 405900, "リリス", 16, frozenset({2821, 103, 301, 2858})),
+        BondServantProfile(4, 304800, "妖兰", 16, frozenset({2821, 304, 2780, 2858})),
+        BondServantProfile(5, 700900, "阿斯忒里俄斯", 3, frozenset({2821, 304, 106, 301, 2858})),
+    ]
+    owned = [
+        ScannedOwnedCe(9403520, is_mlb=True),  # Teatime
+        ScannedOwnedCe(9403990, is_mlb=True),  # Holmes
+        ScannedOwnedCe(9407480, is_mlb=True),  # NFF Love (Beast-like +20%, Pure ATK 2000)
+        ScannedOwnedCe(9408800, is_mlb=True),  # Alien God (Evil/Star +20%, Pure ATK 2000)
+        ScannedOwnedCe(9408990, is_mlb=True),  # Man of Chaldea
+    ]
+    res = optimize_bond_ces(
+        servants,
+        target_slots=[3, 4, 5],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        available_cost_budget=24,
+        base_bond=1318,
+        atk_priority_slots=[4],
+        prefer_frontline_atk=True,
+        include_4star=False,
+    )
+    by_slot = {a.slot: a for a in res.assignments}
+    assert set(by_slot.keys()) == {3, 4}
+    assert by_slot[4].ce.ce_id == 9407480  # NFF Love on explicit ATK priority slot 5 (index 4)
+    assert by_slot[3].ce.ce_id == 9408800  # Alien God on slot 4 (index 3)
+    assert res.unallocated_slots == [5]    # Slot 6 (index 5) unallocated -> must be unequipped first
+    assert round(res.total_bond_gain) == 2372
+
+    # Schema version check: v1 cached servant directory refreshes when max_age_seconds is provided
+    legacy_path = servant_directory_cache_path(tmp_path, "JP")
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "server": "JP",
+                "fetched_at": time.time(),
+                "items": [
+                    {
+                        "svt_id": 500300,
+                        "name": "玉藻の前",
+                        "trait_ids": [104, 304],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_servant_directory(tmp_path, "JP", max_age_seconds=3600) == {}
+    # Offline load (max_age_seconds=None) still works as graceful fallback
+    assert 500300 in load_servant_directory(tmp_path, "JP", max_age_seconds=None)
+
+    save_servant_directory(
+        tmp_path,
+        "JP",
+        {
+            500300: ServantDirectoryEntry(
+                500300, "玉藻の前", "玉藻前", "玉藻の前", "caster", 5, 16, (104, 304, 2821)
+            )
+        },
+    )
+    reloaded = load_servant_directory(tmp_path, "JP", max_age_seconds=3600)
+    assert 500300 in reloaded and 2821 in reloaded[500300].trait_ids
+    saved_raw = json.loads(legacy_path.read_text(encoding="utf-8"))
+    assert saved_raw["schema_version"] == SERVANT_DIRECTORY_SCHEMA_VERSION

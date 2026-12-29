@@ -1452,3 +1452,143 @@ def test_empty_slot_servant_detail_long_press_class_disambiguation_and_learned_p
     assert cached_hit is not None
     assert cached_hit.svt_id == 302000
     assert cached_hit.name == "阿尔托莉雅·潘德拉贡(枪)"
+
+
+def test_sync_optimal_bond_ces_unequips_unallocated_slot_before_equipping_empty_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When TOTAL COST is full (115/115) with slot 3 empty & slots 4/5 holding COST 12 CEs,
+    unallocated slot 5 MUST be unequipped FIRST and delta<=0 slot 4 equipped BEFORE empty slot 3
+    so temporary TOTAL COST never exceeds 115!"""
+    from backend.core.engine.bond_ce import BondServantProfile, ScannedOwnedCe
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    f_team = _make_team_frame(mapper, support_slot=1)
+    f_box = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    driver = _ScriptedDriver([f_team, f_box, f_team, f_team])
+    builder = TeamFormationBuilder(driver, cache)
+
+    # Party state: 115/115 full; slot 3 = COST 0 (empty), slot 4 = Teatime (COST 12), slot 5 = Alien God (COST 12)
+    slot_costs: dict[int, int] = {0: 12, 2: 12, 3: 0, 4: 12, 5: 12}
+    slot_ces: dict[int, int | None] = {0: 9409830, 2: 9409830, 3: None, 4: 9403520, 5: 9408800}
+    cur_total_cost = [115]
+    max_total_cost = 115
+    actions: list[tuple[str, int, int | None]] = []
+
+    monkeypatch.setattr(builder, "_wait_for_team_screen", lambda _t: f_team)
+    monkeypatch.setattr(builder, "_wait_leave_team_screen", lambda _t: f_box)
+    monkeypatch.setattr(builder.battle_vision, "is_team_slot_loaded", lambda _f, _s: True)
+    monkeypatch.setattr(
+        builder.team_vision, "read_total_cost", lambda _f, on_box_screen=False: (115, 115)
+    )
+    monkeypatch.setattr(
+        builder.team_vision,
+        "detect_team_slot_ce_id",
+        lambda _f, slot, _cids: slot_ces.get(slot),
+    )
+    monkeypatch.setattr(
+        builder.team_vision,
+        "read_team_slot_ce_cost",
+        lambda _f, slot: slot_costs.get(slot, 0),
+    )
+    monkeypatch.setattr(
+        builder.team_vision,
+        "identify_live_empty_slot_servant",
+        lambda _f, slot, **_kw: {
+            3: BondServantProfile(3, 405900, "リリス", 16, frozenset({2821, 103})),
+            4: BondServantProfile(4, 304800, "妖兰", 16, frozenset({2821, 304})),
+            5: BondServantProfile(5, 700900, "阿斯忒里俄斯", 3, frozenset({2821, 304})),
+        }.get(slot),
+    )
+    monkeypatch.setattr(builder, "_apply_bond_ce_box_filter", lambda _cfg: True)
+    monkeypatch.setattr(
+        builder,
+        "_scan_owned_bond_ces_in_box",
+        lambda _cat, _cfg, bond_filter_applied=True: [
+            ScannedOwnedCe(9403520, is_mlb=True),  # Teatime
+            ScannedOwnedCe(9407480, is_mlb=True),  # NFF Love (Beast-like +20%, Pure ATK 2000)
+            ScannedOwnedCe(9408800, is_mlb=True),  # Alien God (Evil/Star +20%, Pure ATK 2000)
+        ],
+    )
+
+    def _fake_unequip(slot: int, _cfg: TeamSyncConfig) -> tuple[bool, bool]:
+        actions.append(("unequip", slot, slot_ces.get(slot)))
+        cur_total_cost[0] -= slot_costs.get(slot, 0)
+        slot_costs[slot] = 0
+        slot_ces[slot] = None
+        return True, False
+
+    def _fake_pick(
+        slot: int, ce_id: int, _ce_name: str, **_kw: object
+    ) -> str:
+        delta = 12 - slot_costs.get(slot, 0)
+        if cur_total_cost[0] + delta > max_total_cost:
+            actions.append(("overflow", slot, ce_id))
+            return "cost_exceeded"
+        cur_total_cost[0] += delta
+        slot_costs[slot] = 12
+        slot_ces[slot] = ce_id
+        actions.append(("equip", slot, ce_id))
+        return "ok"
+
+    monkeypatch.setattr(builder, "_unequip_ce_on_slot", _fake_unequip)
+    monkeypatch.setattr(builder, "_pick_ce_by_id_for_slot", _fake_pick)
+
+    # Seed Draco & Tamamo (with traitAdd 2821) in cache
+    cache.upsert_entity(
+        "servant",
+        3300100,
+        "JP",
+        {"id": 3300100, "name": "ドラコー", "cost": 16, "traits": [{"id": 2821}, {"id": 304}]},
+    )
+    cache.upsert_entity(
+        "servant",
+        500300,
+        "JP",
+        {
+            "id": 500300,
+            "name": "玉藻の前",
+            "cost": 16,
+            "traits": [{"id": 104}, {"id": 304}],
+            "traitAdd": [{"idx": 1, "trait": [{"id": 2821}], "limitCount": -1, "eventId": 0}],
+        },
+    )
+
+    plan = BattlePlan(
+        plan_id="p-kemono",
+        name="兽科队测试",
+        server="JP",
+        team=[
+            TeamMember(slot=0, svt_id=3300100, name_cn="德拉科", ce_id=9409830, check_ce=True),
+            TeamMember(slot=1, svt_id=2801400, name_cn="助战", is_support=True),
+            TeamMember(slot=2, svt_id=500300, name_cn="玉藻前", ce_id=9409830, check_ce=True),
+        ],
+    )
+    cfg = TeamSyncConfig(
+        auto_bond_ce=True,
+        bond_ce_slots=[3, 4, 5],
+        bond_atk_priority_slots=[4],
+        bond_include_4star=False,
+        action_delay_sec=0.01,
+    )
+    own_by_slot = {m.slot: m for m in plan.team if not m.is_support}
+    ok, assigned, _ = builder._sync_optimal_bond_ces(
+        plan,
+        cfg,
+        game_support_slot=1,
+        target_slots=[3, 4, 5],
+        own_by_slot=own_by_slot,
+        step_idx=0,
+        total_steps=10,
+    )
+    assert ok is True
+    assert cur_total_cost[0] == 115
+    # Exact safe order: 1) unequip slot 5 (115->103), 2) equip slot 4 (delta 0, stays 103), 3) equip slot 3 (103->115)
+    assert actions == [
+        ("unequip", 5, 9408800),
+        ("equip", 4, 9407480),
+        ("equip", 3, 9408800),
+    ]
+    assert assigned[4][0] == 9407480  # NFF Love on ATK priority slot 5 (index 4)
+    assert assigned[3][0] == 9408800  # Alien God on slot 4 (index 3)
