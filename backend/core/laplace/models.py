@@ -259,8 +259,10 @@ class AutoTeamConfig(BaseModel):
     keep_empty_slot_servants: bool = True
     auto_bond_ce: bool = False
     bond_ce_slots: list[int] = Field(default_factory=list)
+    bond_grand_reward_slots: list[int] = Field(default_factory=list)
     bond_full_slots: list[int] = Field(default_factory=list)
     bond_atk_priority_slots: list[int] = Field(default_factory=list)
+    bond_excluded_ce_ids: list[int] = Field(default_factory=list)
     bond_prefer_frontline_atk: bool = True
     bond_include_4star: bool = True
     bond_base_points: int | None = Field(default=None, ge=0, le=50000)

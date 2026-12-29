@@ -336,7 +336,9 @@ class LaplaceCompiler:
             is_crit_team=has_any_crit,
             warnings=warnings,
         )
-        return recompute_assist_and_team_check(plan, inferred_from_share=True)
+        plan = recompute_assist_and_team_check(plan, inferred_from_share=True)
+        plan, _swapped = normalize_grand_duel_support_slot(plan)
+        return plan
 
     @staticmethod
     def _is_grand_duel_quest(quest: QuestInfo | None) -> bool:
@@ -646,6 +648,107 @@ class LaplaceCompiler:
         if quest and (quest.name_cn or quest.name):
             return f"{quest.name_cn or quest.name} ({team_str})"
         return team_str
+
+
+def is_grand_duel_plan(plan: BattlePlan) -> bool:
+    """Return True if `plan` targets an FGO Grand Duel (冠位戴冠戦) where SUPPORT is locked to slot 0."""
+    if LaplaceCompiler._is_grand_duel_quest(plan.quest):
+        return True
+    return any(m.is_grand for m in plan.team)
+
+
+def swap_plan_frontline_slots(plan: BattlePlan, slot_a: int, slot_b: int) -> BattlePlan:
+    """Atomically swap two frontline slots (`0..2`) across team, assist, auto_team, and all turns."""
+    if slot_a == slot_b or not (0 <= slot_a < 3 and 0 <= slot_b < 3):
+        return plan
+
+    swap = {slot_a: slot_b, slot_b: slot_a}
+
+    def _remap_opt(val: int | None) -> int | None:
+        return swap.get(val, val) if val is not None else None
+
+    def _remap_list(vals: list[int]) -> list[int]:
+        return sorted({swap.get(s, s) for s in vals})
+
+    def _remap_priority_token(tok: str) -> str:
+        if len(tok) >= 2 and tok[0].isdigit():
+            d = int(tok[0])
+            if d in swap:
+                return f"{swap[d]}{tok[1:]}"
+        return tok
+
+    for m in plan.team:
+        if m.slot in swap:
+            m.slot = swap[m.slot]
+    plan.team.sort(key=lambda m: m.slot)
+
+    plan.assist.slot = _remap_opt(plan.assist.slot)
+    plan.auto_team.bond_ce_slots = _remap_list(plan.auto_team.bond_ce_slots)
+    plan.auto_team.bond_grand_reward_slots = _remap_list(plan.auto_team.bond_grand_reward_slots)
+    plan.auto_team.bond_full_slots = _remap_list(plan.auto_team.bond_full_slots)
+    plan.auto_team.bond_atk_priority_slots = _remap_list(plan.auto_team.bond_atk_priority_slots)
+
+    for turn in plan.turns:
+        if len(turn.active_frontline_svt_ids) >= 3:
+            turn.active_frontline_svt_ids[slot_a], turn.active_frontline_svt_ids[slot_b] = (
+                turn.active_frontline_svt_ids[slot_b],
+                turn.active_frontline_svt_ids[slot_a],
+            )
+        for action in turn.actions:
+            if isinstance(action, SkillAction):
+                if action.source == "servant":
+                    action.slot = _remap_opt(action.slot)
+                action.ally_target = _remap_opt(action.ally_target)
+            elif isinstance(action, OrderChangeAction):
+                action.front_slot = swap.get(action.front_slot, action.front_slot)
+        for rule in turn.cards.slots:
+            rule.servant_slot = _remap_opt(rule.servant_slot)
+            if rule.priority_cards:
+                rule.priority_cards = [_remap_priority_token(t) for t in rule.priority_cards]
+
+    return plan
+
+
+def normalize_grand_duel_support_slot(plan: BattlePlan) -> tuple[BattlePlan, int | None]:
+    """Align a Grand Duel plan's SUPPORT servant to Slot 0 (leftmost), remapping all actions/cards.
+
+    In FGO Grand Duel (冠位戴冠戦), the in-game `+SUPPORT` slot is permanently fixed at Slot 0.
+    Chaldea Laplace shares frequently place Support at Slot 1 or Slot 2; swapping `0 <-> sup_slot`
+    preserves exact battle semantics across skills, ally targets, order changes, and card rules.
+
+    Returns `(plan, swapped_from_slot)` where `swapped_from_slot` is the former frontline slot
+    swapped with Slot 0 (1 or 2), or `None` if no swap occurred.
+    """
+    if not is_grand_duel_plan(plan):
+        return plan, None
+
+    support_member = next((m for m in plan.team if m.is_support), None)
+    sup_slot = support_member.slot if support_member is not None else plan.assist.slot
+    if sup_slot is None or sup_slot == 0:
+        return plan, None
+
+    if sup_slot in (1, 2):
+        sup_name = (
+            (support_member.name_cn or support_member.name or f"#{support_member.svt_id}")
+            if support_member is not None
+            else "助战"
+        )
+        swap_plan_frontline_slots(plan, 0, sup_slot)
+        note = (
+            f"冠位戴冠战助战栏固定在 1 号位（最左侧），已自动将原 {sup_slot + 1} 号位助战「{sup_name}」"
+            "与 1 号位对调，并同步更新全部技能、目标、换人与选卡槽位。"
+        )
+        if note not in plan.warnings:
+            plan.warnings.insert(0, note)
+        return plan, sup_slot
+
+    back_note = (
+        f"冠位戴冠战助战栏固定在 1 号位（最左侧），但原剧本将助战排在后排 {sup_slot + 1} 号位，"
+        "请确认编队位置后再执行。"
+    )
+    if back_note not in plan.warnings:
+        plan.warnings.insert(0, back_note)
+    return plan, None
 
 
 def recompute_assist_and_team_check(

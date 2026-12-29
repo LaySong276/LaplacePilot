@@ -28,6 +28,8 @@ def parse_cost_fraction(text: str) -> tuple[int, int] | None:
     if not text:
         return None
     norm = unicodedata.normalize("NFKC", text).strip()
+    # Strip stray OCR comma/dot speckles inserted between digits (e.g. '112/11,5' -> '112/115')
+    norm = re.sub(r"(?<=\d)[,，.·](?=\d)", "", norm)
     for match in _COST_FRAC_RE.finditer(norm):
         cur = int(match.group(1))
         mx = int(match.group(2))
@@ -69,6 +71,23 @@ def _preprocess_cost_roi(roi_bgr: np.ndarray) -> np.ndarray | None:
         & (hsv[:, :, 2] >= 140)
     )
     fg = (white_mask | red_mask).astype(np.uint8) * 255
+    # Remove tiny background sparkles & short header fragments ('TOTAL COST') while preserving
+    # tall digits and '/' so rec-only OCR sees a single clean '112/115' line.
+    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    if num_lbl > 1:
+        heights = [int(stats[i, cv2.CC_STAT_HEIGHT]) for i in range(1, num_lbl)]
+        max_h = max(heights) if heights else 0
+        min_keep_h = max(12, int(max_h * 0.50))
+        cleaned = np.zeros_like(fg)
+        for i in range(1, num_lbl):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            ch = int(stats[i, cv2.CC_STAT_HEIGHT])
+            cw = int(stats[i, cv2.CC_STAT_WIDTH])
+            # Drop tiny dots, header fragments, and curved edge arcs far left of digits
+            if area >= 16 and ch >= min_keep_h and cw <= max(40, int(max_h * 1.4)):
+                cleaned[labels == i] = 255
+        if int(cleaned.sum() // 255) >= 30:
+            fg = cleaned
     ys, xs = np.where(fg > 0)
     if len(xs) < 10:
         return cv2.copyMakeBorder(src, 36, 36, 36, 36, cv2.BORDER_REPLICATE)
@@ -353,7 +372,19 @@ class LocalOcrEngine:
                     rows.append([box])
             for row in rows:
                 row.sort(key=lambda b: b[1][0])
-                tight = "".join(t for t, _, _ in row)
+                # Drop heavily overlapping duplicate DBNet boxes (e.g. '112' + '2/1' -> '1122/111')
+                dedup_row: list[tuple[str, Rect, float]] = []
+                for box in row:
+                    if dedup_row:
+                        prev = dedup_row[-1]
+                        ov = min(prev[1][2], box[1][2]) - max(prev[1][0], box[1][0])
+                        min_w = max(1, min(prev[1][2] - prev[1][0], box[1][2] - box[1][0]))
+                        if ov > min_w * 0.30:
+                            if box[2] > prev[2]:
+                                dedup_row[-1] = box
+                            continue
+                    dedup_row.append(box)
+                tight = "".join(t for t, _, _ in dedup_row)
                 parsed_row = parse_cost_fraction(tight)
                 if parsed_row is not None:
                     return parsed_row
@@ -362,6 +393,11 @@ class LocalOcrEngine:
                 if parsed_one is not None:
                     return parsed_one
             return parse_cost_fraction(" ".join(t for t, _, _ in ordered))
+
+        if prep is not None:
+            parsed_pb = _parse_boxes(cls.read_boxes(prep, server=server))
+            if parsed_pb is not None:
+                return parsed_pb
 
         parsed_b = _parse_boxes(cls.read_boxes(roi_bgr, server=server))
         if parsed_b is not None:
@@ -373,11 +409,7 @@ class LocalOcrEngine:
         if parsed is not None:
             return parsed
 
-        # 4) Padded det+rec fallbacks (prep + raw) for border-clipped fractions
-        if prep is not None:
-            parsed_pb = _parse_boxes(cls.read_boxes(prep, server=server))
-            if parsed_pb is not None:
-                return parsed_pb
+        # 4) Padded raw fallback for border-clipped fractions
         raw_pad = cv2.copyMakeBorder(roi_bgr, 40, 40, 40, 40, cv2.BORDER_REPLICATE)
         return _parse_boxes(cls.read_boxes(raw_pad, server=server))
 

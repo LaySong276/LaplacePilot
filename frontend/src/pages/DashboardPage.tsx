@@ -270,8 +270,10 @@ export function DashboardPage({
     use_box_filter: boolean;
     auto_bond_ce: boolean;
     bond_ce_slots: number[];
+    bond_grand_reward_slots: number[];
     bond_full_slots: number[];
     bond_atk_priority_slots: number[];
+    bond_excluded_ce_ids: number[];
     bond_prefer_frontline_atk: boolean;
     bond_include_4star: boolean;
     bond_base_points: number | null;

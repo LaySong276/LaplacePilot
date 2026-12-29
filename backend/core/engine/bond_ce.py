@@ -7,7 +7,7 @@ import json
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from backend.config import ServerRegion
 from backend.core.atlas.cache import AtlasCacheStore
@@ -318,6 +318,9 @@ class ServantDirectoryEntry:
         )
 
 
+BondSlotKind = Literal["normal", "grand_reward"]
+
+
 @dataclass(slots=True)
 class BondSlotAssignment:
     """One slot's recommended/chosen bond CE with breakdown."""
@@ -328,11 +331,21 @@ class BondSlotAssignment:
     marginal_gain: float
     matched_slots: list[int]
     atk_priority_slot: bool = False
+    slot_kind: BondSlotKind = "normal"
+    cost_free: bool = False
+
+    @property
+    def effective_cost(self) -> int:
+        return 0 if self.cost_free else self.ce.cost
 
     def to_dict(self) -> dict[str, Any]:
         eff = self.ce.effect_for(self.is_mlb)
         return {
             "slot": self.slot,
+            "slot_kind": self.slot_kind,
+            "cost_free": self.cost_free,
+            "effective_cost": self.effective_cost,
+            "manual_apply_required": False,
             "ce_id": self.ce.ce_id,
             "ce_name": self.ce.display_name,
             "rarity": self.ce.rarity,
@@ -363,6 +376,7 @@ class BondOptimizationResult:
     counted_servants: list[dict[str, Any]] = field(default_factory=list)
     unallocated_slots: list[int] = field(default_factory=list)
     form_hints: list[dict[str, Any]] = field(default_factory=list)
+    grand_reward_hints: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -376,6 +390,7 @@ class BondOptimizationResult:
             "counted_servants": list(self.counted_servants),
             "unallocated_slots": list(self.unallocated_slots),
             "form_hints": list(self.form_hints),
+            "grand_reward_hints": list(self.grand_reward_hints),
             "warnings": list(self.warnings),
         }
 
@@ -1297,7 +1312,9 @@ def optimize_bond_ces(
     owned_ces: list[ScannedOwnedCe],
     catalog: dict[int, BondCeSpec],
     *,
+    grand_reward_slots: list[int] | set[int] = (),
     excluded_ce_ids: list[int] | set[int] = (),
+    blacklisted_ce_ids: list[int] | set[int] = (),
     available_cost_budget: int | None = None,
     base_bond: int = DEFAULT_BASE_BOND,
     atk_priority_slots: list[int] | set[int] = (),
@@ -1306,21 +1323,30 @@ def optimize_bond_ces(
 ) -> BondOptimizationResult:
     """Solve for the globally optimal set of bond CEs and assign high-ATK CEs to priority slots.
 
+    Supports both normal COST-consuming slots (`target_slots`) and Grand Servant 0-COST
+    Reward-Up CE slots (`grand_reward_slots`, 報酬アップ枠) in a single joint 0/1 Knapsack DP.
+
     Guarantees:
     1. Never picks a CE copy already consumed by `excluded_ce_ids` (remaining unselected pool).
-    2. Strictly obeys `available_cost_budget` when known (e.g. from live TOTAL COST OCR).
+    2. Strictly obeys `available_cost_budget` for normal slots while allowing `grand_reward_slots`
+       to equip any bond CE at 0 COST (full ATK/HP still applies to the Grand Servant).
     3. Maximizes total marginal bond gain across non-support, non-full-bond servants,
        accurately trading off percentage CEs (+20%/+10%/+5%) vs fixed +50 CEs (COST 5)
        using `base_bond`.
-    4. Breaks equal-bond ties in favor of higher ATK tier (Pure ATK > Balanced > Pure HP),
-       higher `atk_max`, and lower COST.
+    4. Breaks equal-bond ties in favor of default battle form, higher ATK tier
+       (Pure ATK > Balanced > Pure HP), higher `atk_max`, and lower normal-slot COST.
     5. Assigns chosen CEs with highest ATK stats to `atk_priority_slots` first, then frontline
-       slots (`0..2`) when `prefer_frontline_atk=True`, then remaining slots.
+       slots (`0..2`) when `prefer_frontline_atk=True`, then remaining slots, while preserving
+       normal-slot COST feasibility.
     """
     support_slots = {s.slot for s in servants if s.is_support}
     clean_slots = sorted({s for s in target_slots if 0 <= s < 6 and s not in support_slots})
+    clean_grand_slots = sorted(
+        {s for s in grand_reward_slots if 0 <= s < 6 and s not in support_slots}
+    )
     eligible_servants = [s for s in servants if not s.is_support and not s.is_full_bond]
     eligible_slots = [s.slot for s in eligible_servants]
+    servant_by_slot = {s.slot: s for s in servants}
     counted_servants = [
         {
             "slot": s.slot,
@@ -1333,7 +1359,7 @@ def optimize_bond_ces(
     ]
     warnings: list[str] = []
 
-    if not clean_slots:
+    if not clean_slots and not clean_grand_slots:
         return BondOptimizationResult(
             base_bond=base_bond,
             available_cost_budget=available_cost_budget,
@@ -1341,7 +1367,8 @@ def optimize_bond_ces(
             counted_servants=counted_servants,
         )
 
-    if available_cost_budget is not None and available_cost_budget < 0:
+    normal_cost_deficit = available_cost_budget is not None and available_cost_budget < 0
+    if normal_cost_deficit and not clean_grand_slots:
         warnings.append(f"当前剩余可用 COST 不足（{available_cost_budget}），无法额外装备羁绊礼装")
         return BondOptimizationResult(
             base_bond=base_bond,
@@ -1351,8 +1378,14 @@ def optimize_bond_ces(
             unallocated_slots=list(clean_slots),
             warnings=warnings,
         )
+    if normal_cost_deficit and clean_slots:
+        warnings.append(
+            f"当前剩余可用 COST 不足（{available_cost_budget}），普通槽位无法装备羁绊礼装，"
+            "仅计算冠位 0 COST 奖励槽"
+        )
 
     # Subtract already-fixed CEs on non-replaced slots from the available owned copies
+    blacklist_set = {int(cid) for cid in blacklisted_ce_ids}
     excluded_counts: dict[int, int] = {}
     for cid in excluded_ce_ids:
         excluded_counts[cid] = excluded_counts.get(cid, 0) + 1
@@ -1364,6 +1397,8 @@ def optimize_bond_ces(
     )
     available_pool: list[tuple[BondCeSpec, bool]] = []
     for item in ordered_owned:
+        if item.ce_id in blacklist_set:
+            continue
         spec = catalog.get(item.ce_id)
         if spec is None:
             continue
@@ -1413,11 +1448,13 @@ def optimize_bond_ces(
     else:
         form_combos = [()]
 
-    # Exact 2D 0/1 Knapsack DP solver for one concrete party form assignment
+    # Exact 3D 0/1 Knapsack DP solver for one concrete party form assignment:
+    # dp[k_norm][k_free][used_norm_cost] = (DpScore, norm_indices, free_indices)
     DpScore = tuple[int, int, int, int]
     GlobalRank = tuple[int, int, int, int, int, int]
     best_global_rank: GlobalRank | None = None
-    best_chosen_items: list[tuple[BondCeSpec, bool, float, list[int]]] = []
+    best_chosen_norm: list[tuple[BondCeSpec, bool, float, list[int]]] = []
+    best_chosen_free: list[tuple[BondCeSpec, bool, float, list[int]]] = []
     best_combo: tuple[ServantBondForm, ...] = form_combos[0] if form_combos else ()
     any_candidates = False
 
@@ -1463,50 +1500,79 @@ def optimize_bond_ces(
             continue
         any_candidates = True
 
-        max_k = min(len(clean_slots), len(candidates))
+        max_norm = 0 if normal_cost_deficit else min(len(clean_slots), len(candidates))
+        max_free = min(len(clean_grand_slots), len(candidates))
         max_cost = (
-            available_cost_budget
+            max(0, available_cost_budget)
             if available_cost_budget is not None
-            else sum(sorted((c[0].cost for c in candidates), reverse=True)[:max_k])
+            else sum(sorted((c[0].cost for c in candidates), reverse=True)[:max_norm])
         )
 
-        dp: list[dict[int, tuple[DpScore, tuple[int, ...]]]] = [{} for _ in range(max_k + 1)]
-        dp[0][0] = ((0, 0, 0, 0), ())
+        dp: list[list[dict[int, tuple[DpScore, tuple[int, ...], tuple[int, ...]]]]] = [
+            [{} for _ in range(max_free + 1)] for _ in range(max_norm + 1)
+        ]
+        dp[0][0][0] = ((0, 0, 0, 0), (), ())
 
         for idx, (spec, _is_mlb, gain, _matched) in enumerate(candidates):
             ce_cost = max(0, spec.cost)
-            if ce_cost > max_cost:
+            can_norm = max_norm > 0 and ce_cost <= max_cost
+            can_free = max_free > 0
+            if not can_norm and not can_free:
                 continue
             gain_milli = round(gain * 1000)
             atk_tier = spec.atk_tier
             atk_max = spec.atk_max
 
-            for k in range(max_k - 1, -1, -1):
-                cur_states = list(dp[k].items())
-                nxt_layer = dp[k + 1]
-                for used_cost, (sc, chosen) in cur_states:
-                    new_cost = used_cost + ce_cost
-                    if new_cost > max_cost:
+            for kn in range(max_norm, -1, -1):
+                for kf in range(max_free, -1, -1):
+                    cur_layer = dp[kn][kf]
+                    if not cur_layer:
                         continue
-                    new_sc: DpScore = (
-                        sc[0] + gain_milli,
-                        sc[1] + atk_tier,
-                        sc[2] + atk_max,
-                        sc[3] - ce_cost,
-                    )
-                    prev = nxt_layer.get(new_cost)
-                    if prev is None or new_sc > prev[0]:
-                        nxt_layer[new_cost] = (new_sc, (*chosen, idx))
+                    cur_states = list(cur_layer.items())
+                    # Branch 1: place in a normal COST-consuming slot
+                    if can_norm and kn < max_norm:
+                        nxt_norm = dp[kn + 1][kf]
+                        for used_cost, (sc, n_ch, f_ch) in cur_states:
+                            new_cost = used_cost + ce_cost
+                            if new_cost > max_cost:
+                                continue
+                            new_sc: DpScore = (
+                                sc[0] + gain_milli,
+                                sc[1] + atk_tier,
+                                sc[2] + atk_max,
+                                sc[3] - ce_cost,
+                            )
+                            prev = nxt_norm.get(new_cost)
+                            if prev is None or new_sc > prev[0]:
+                                nxt_norm[new_cost] = (new_sc, (*n_ch, idx), f_ch)
+                    # Branch 2: place in a Grand Servant 0-COST Reward-Up slot
+                    if can_free and kf < max_free:
+                        nxt_free = dp[kn][kf + 1]
+                        for used_cost, (sc, n_ch, f_ch) in cur_states:
+                            new_sc_f: DpScore = (
+                                sc[0] + gain_milli,
+                                sc[1] + atk_tier,
+                                sc[2] + atk_max,
+                                sc[3],
+                            )
+                            prev_f = nxt_free.get(used_cost)
+                            if prev_f is None or new_sc_f > prev_f[0]:
+                                nxt_free[used_cost] = (new_sc_f, n_ch, (*f_ch, idx))
 
         best_dp_score: DpScore = (-1, -1, -1, -999999)
-        best_indices: tuple[int, ...] = ()
-        for k in range(1, max_k + 1):
-            for sc, chosen in dp[k].values():
-                if sc > best_dp_score:
-                    best_dp_score = sc
-                    best_indices = chosen
+        best_norm_indices: tuple[int, ...] = ()
+        best_free_indices: tuple[int, ...] = ()
+        for kn in range(max_norm + 1):
+            for kf in range(max_free + 1):
+                if kn == 0 and kf == 0:
+                    continue
+                for sc, n_ch, f_ch in dp[kn][kf].values():
+                    if sc > best_dp_score:
+                        best_dp_score = sc
+                        best_norm_indices = n_ch
+                        best_free_indices = f_ch
 
-        if not best_indices:
+        if not best_norm_indices and not best_free_indices:
             continue
 
         # Equal bond gain strictly prefers default Stage 3 (and ascension stages over costumes)
@@ -1522,7 +1588,8 @@ def optimize_bond_ces(
         )
         if best_global_rank is None or global_rank > best_global_rank:
             best_global_rank = global_rank
-            best_chosen_items = [candidates[i] for i in best_indices]
+            best_chosen_norm = [candidates[i] for i in best_norm_indices]
+            best_chosen_free = [candidates[i] for i in best_free_indices]
             best_combo = combo
 
     if not eligible_slots and any_candidates:
@@ -1539,7 +1606,7 @@ def optimize_bond_ces(
             warnings=warnings,
         )
 
-    if not best_chosen_items:
+    if not best_chosen_norm and not best_chosen_free:
         warnings.append(
             f"在剩余 COST 上限（{available_cost_budget}）内无法装备任何候选羁绊礼装"
         )
@@ -1552,7 +1619,7 @@ def optimize_bond_ces(
             warnings=warnings,
         )
 
-    chosen_items = list(best_chosen_items)
+    chosen_all = list(best_chosen_norm) + list(best_chosen_free)
 
     # Record explicit form-adjustment hints for any servant whose winning form differs from default
     form_hints: list[dict[str, Any]] = []
@@ -1576,7 +1643,7 @@ def optimize_bond_ces(
         )
         triggered_ces: list[str] = []
         extra_gain = 0.0
-        for spec, is_mlb, _gain, _matched in chosen_items:
+        for spec, is_mlb, _gain, _matched in chosen_all:
             eff = spec.effect_for(is_mlb)
             sel_hit = effect_matches_servant(eff, sel_prof)
             def_hit = effect_matches_servant(eff, def_prof)
@@ -1604,54 +1671,143 @@ def optimize_bond_ces(
                 f"形态调整提示：{svt.slot + 1}号位「{svt.name}」需切换为【{selected_form.label_cn}】"
                 f"{costume_note}，以吃满{ce_str}的羁绊加成（+{extra_gain:.0f}）"
             )
-    # Step B: Assign highest-ATK CEs to user-marked ATK priority slots, then frontline (0..2)
-    chosen_items.sort(
-        key=lambda item: (item[0].atk_tier, item[0].atk_max, item[0].atk_base, item[2]),
-        reverse=True,
-    )
 
+    # Step B: Assign highest-ATK CEs to highest-priority slots while strictly preserving
+    # normal-slot COST feasibility (and saving COST on equal ATK).
     atk_prio_set = {s for s in atk_priority_slots if 0 <= s < 6}
 
-    def _slot_atk_rank(slot: int) -> tuple[int, int, int]:
+    def _slot_atk_rank(slot: int, kind: BondSlotKind) -> tuple[int, int, int, int]:
         is_explicit_prio = 0 if slot in atk_prio_set else 1
         is_frontline = 0 if (prefer_frontline_atk and slot < 3) else 1
-        return (is_explicit_prio, is_frontline, slot)
+        is_grand = 0 if kind == "grand_reward" else 1
+        return (is_explicit_prio, is_frontline, is_grand, slot)
 
-    ordered_slots = sorted(clean_slots, key=_slot_atk_rank)
+    def _item_atk_key(
+        item: tuple[BondCeSpec, bool, float, list[int]],
+    ) -> tuple[int, int, int, float]:
+        return (item[0].atk_tier, item[0].atk_max, item[0].atk_base, item[2])
+
+    n_free = len(best_chosen_free)
+    n_norm = len(best_chosen_norm)
+    ordered_free_slots = sorted(
+        clean_grand_slots, key=lambda s: _slot_atk_rank(s, "grand_reward")
+    )[:n_free]
+    ordered_norm_slots = sorted(
+        clean_slots, key=lambda s: _slot_atk_rank(s, "normal")
+    )[:n_norm]
 
     assignments: list[BondSlotAssignment] = []
-    for slot, (spec, is_mlb, gain, matched) in zip(ordered_slots, chosen_items, strict=False):
-        assignments.append(
-            BondSlotAssignment(
-                slot=slot,
-                ce=spec,
-                is_mlb=is_mlb,
-                marginal_gain=gain,
-                matched_slots=matched,
-                atk_priority_slot=(slot in atk_prio_set),
+    if n_free == 0:
+        sorted_norm_items = sorted(best_chosen_norm, key=_item_atk_key, reverse=True)
+        for slot, (spec, is_mlb, gain, matched) in zip(
+            ordered_norm_slots, sorted_norm_items, strict=False
+        ):
+            assignments.append(
+                BondSlotAssignment(
+                    slot=slot,
+                    ce=spec,
+                    is_mlb=is_mlb,
+                    marginal_gain=gain,
+                    matched_slots=matched,
+                    atk_priority_slot=(slot in atk_prio_set),
+                    slot_kind="normal",
+                    cost_free=False,
+                )
             )
+    else:
+        # Enumerate all COST-feasible ways to partition `chosen_all` into (free_items, norm_items)
+        # (<= C(6,1)=6 combinations in FGO) to jointly optimize ATK placement & normal COST savings.
+        eff_budget = max(0, available_cost_budget) if available_cost_budget is not None else None
+        all_target_order = sorted(
+            [(s, "grand_reward") for s in ordered_free_slots]
+            + [(s, "normal") for s in ordered_norm_slots],
+            key=lambda sk: _slot_atk_rank(sk[0], sk[1]),
+        )
+        best_part_rank: tuple[Any, ...] | None = None
+        best_part_assignments: list[BondSlotAssignment] = []
+
+        for free_idxs in itertools.combinations(range(len(chosen_all)), n_free):
+            free_idx_set = set(free_idxs)
+            norm_items = [chosen_all[i] for i in range(len(chosen_all)) if i not in free_idx_set]
+            norm_cost = sum(max(0, it[0].cost) for it in norm_items)
+            if eff_budget is not None and norm_cost > eff_budget:
+                continue
+            free_items = sorted(
+                (chosen_all[i] for i in free_idxs), key=_item_atk_key, reverse=True
+            )
+            norm_items_sorted = sorted(norm_items, key=_item_atk_key, reverse=True)
+
+            paired: dict[tuple[int, BondSlotKind], tuple[BondCeSpec, bool, float, list[int]]] = {}
+            for slot, it in zip(ordered_free_slots, free_items, strict=False):
+                paired[(slot, "grand_reward")] = it
+            for slot, it in zip(ordered_norm_slots, norm_items_sorted, strict=False):
+                paired[(slot, "normal")] = it
+
+            atk_profile = tuple(
+                (paired[sk][0].atk_tier, paired[sk][0].atk_max, paired[sk][0].atk_base)
+                for sk in all_target_order
+            )
+            part_rank = (*atk_profile, -norm_cost)
+            if best_part_rank is None or part_rank > best_part_rank:
+                best_part_rank = part_rank
+                best_part_assignments = [
+                    BondSlotAssignment(
+                        slot=sk[0],
+                        ce=paired[sk][0],
+                        is_mlb=paired[sk][1],
+                        marginal_gain=paired[sk][2],
+                        matched_slots=paired[sk][3],
+                        atk_priority_slot=(sk[0] in atk_prio_set),
+                        slot_kind=sk[1],
+                        cost_free=(sk[1] == "grand_reward"),
+                    )
+                    for sk in all_target_order
+                ]
+
+        assignments = best_part_assignments
+
+    # Sort returned assignments by slot index (normal before grand_reward on same slot)
+    assignments.sort(key=lambda a: (a.slot, 0 if a.slot_kind == "normal" else 1))
+
+    # Generate explicit manual-apply hints for Grand Servant 0-COST Reward-Up CE assignments
+    grand_reward_hints: list[dict[str, Any]] = []
+    for a in assignments:
+        if a.slot_kind != "grand_reward":
+            continue
+        prof = servant_by_slot.get(a.slot)
+        grand_reward_hints.append(
+            {
+                "slot": a.slot,
+                "svt_id": prof.svt_id if prof is not None else 0,
+                "name": prof.name if prof is not None else f"{a.slot + 1}号位冠位",
+                "ce_id": a.ce.ce_id,
+                "ce_name": a.ce.display_name,
+                "is_mlb": a.is_mlb,
+                "atk_tier_label": a.ce.atk_tier_label,
+                "marginal_gain": round(a.marginal_gain, 1),
+                "already_equipped": False,
+            }
         )
 
-    # Sort returned assignments by slot index for clean UI display & deterministic execution order
-    assignments.sort(key=lambda a: a.slot)
-    allocated_slot_set = {a.slot for a in assignments}
-    unallocated = [s for s in clean_slots if s not in allocated_slot_set]
+    allocated_norm_set = {a.slot for a in assignments if a.slot_kind == "normal"}
+    unallocated = [s for s in clean_slots if s not in allocated_norm_set]
     if unallocated and available_cost_budget is not None:
         warnings.append(
-            f"受剩余 COST 上限（{available_cost_budget}）限制，以下槽位暂未分配羁绊礼装："
+            f"受剩余 COST 上限（{available_cost_budget}）限制，以下普通槽位暂未分配羁绊礼装："
             + "、".join(f"{s + 1} 号位" for s in unallocated)
         )
 
     return BondOptimizationResult(
         assignments=assignments,
         total_bond_gain=sum(a.marginal_gain for a in assignments),
-        total_ce_cost=sum(a.ce.cost for a in assignments),
+        total_ce_cost=sum(a.effective_cost for a in assignments),
         available_cost_budget=available_cost_budget,
         base_bond=base_bond,
         eligible_servant_slots=eligible_slots,
         counted_servants=counted_servants,
         unallocated_slots=unallocated,
         form_hints=form_hints,
+        grand_reward_hints=grand_reward_hints,
         warnings=warnings,
     )
 
@@ -1693,12 +1849,23 @@ def estimate_plan_fixed_cost(
 
 
 def build_default_bond_slots(plan: BattlePlan) -> list[int]:
-    """Suggest default non-support slots with unreviewed/empty CEs for bond CE replacement."""
+    """Suggest default non-support, non-grand slots with unreviewed/empty CEs for bond CE replacement."""
     slots: list[int] = []
     for m in sorted(plan.team, key=lambda x: x.slot):
-        if m.is_support or not (0 <= m.slot < 6):
+        if m.is_support or m.is_grand or not (0 <= m.slot < 6):
             continue
         if m.ce_id is None or not m.check_ce:
+            slots.append(m.slot)
+    return slots
+
+
+def build_default_grand_reward_slots(plan: BattlePlan) -> list[int]:
+    """Suggest default own Grand Servant slots whose Reward-Up CE slot can be bond-optimized."""
+    slots: list[int] = []
+    for m in sorted(plan.team, key=lambda x: x.slot):
+        if m.is_support or not m.is_grand or not (0 <= m.slot < 6):
+            continue
+        if m.reward_ce_id is None or not m.check_reward_ce:
             slots.append(m.slot)
     return slots
 

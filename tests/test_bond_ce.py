@@ -571,6 +571,10 @@ def test_parse_slot_cost_pair_and_unknown_ce_freed_cost(
     assert parse_slot_cost_pair("消耗值 7+0") == (7, 0)
     assert parse_slot_cost_pair("12＋9") == (12, 9)
     assert parse_slot_cost_pair("0") is None
+    from backend.core.vision.ocr import parse_cost_fraction
+
+    assert parse_cost_fraction("112/11,5") == (112, 115)
+    assert parse_cost_fraction("109 / 115") == (109, 115)
 
     cache = AtlasCacheStore(tmp_path / "idx.sqlite", tmp_path / "assets")
     mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
@@ -853,3 +857,198 @@ def test_joint_form_optimizer_ascension_costume_hints_and_mutual_exclusion() -> 
     assert round(res_miyu.total_bond_gain) == 300
     assert {a.ce.ce_id for a in res_miyu.assignments} == {9408800, 9401970}
     assert res_miyu.form_hints == []
+
+
+def test_grand_reward_zero_cost_3d_knapsack_and_blacklist(tmp_path: Path) -> None:
+    """P1: Joint 3D DP places heavy 5★ CE into 0-COST Grand Reward slot & optimizes ATK placement."""
+    # All-Saber Grand Duel party (5 own Sabers, Lawful+Good, base bond 4748)
+    sabers = [
+        BondServantProfile(s, 100100 + s, f"剑阶{s + 1}", 16, frozenset({100, 300, 303, 2858}))
+        for s in (0, 2, 3, 4, 5)
+    ]
+    owned = [
+        ScannedOwnedCe(9409320, is_mlb=True),  # 流转的剑圣 (Saber +20%, COST 12, Pure ATK 2000)
+        ScannedOwnedCe(9407850, is_mlb=True),  # 检查报告 (Lawful+Good +20%, COST 12, Pure HP)
+        ScannedOwnedCe(9401970, is_mlb=True),  # 迦勒底午餐时光 (+10%, COST 12, Balanced 1000)
+        ScannedOwnedCe(9400970, is_mlb=True),  # 英灵肖像 (+50, COST 5, 500 ATK)
+    ]
+
+    # Case A: Tight normal budget = 17, 1 Grand Reward slot (slot 0, ATK prio) + 2 normal slots (3, 4).
+    # Without 0-COST Grand slot, budget 17 only fits 12+5 (2 CEs).
+    # With 0-COST Grand Reward slot, we fit ALL THREE:
+    # - Grand slot 0 (0 COST, ATK prio) -> 流转的剑圣 (12 COST -> 0 effective, Pure ATK 2000!)
+    # - Normal slot 3 (COST 12) -> 检查报告 (+20% x 5 = +4748, Pure HP) or 肖像 (500 ATK)
+    # - Normal slot 4 (COST 5)  -> 英灵肖像 (+50 x 5 = +250, 500 ATK)
+    res = optimize_bond_ces(
+        sabers,
+        target_slots=[3, 4],
+        grand_reward_slots=[0],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        available_cost_budget=17,
+        base_bond=4748,
+        atk_priority_slots=[0],
+        prefer_frontline_atk=True,
+        include_4star=True,
+    )
+    assert len(res.assignments) == 3
+    assert res.total_ce_cost == 17  # 0 (Grand Reward) + 12 + 5 = 17 <= 17!
+    by_key = {(a.slot, a.slot_kind): a for a in res.assignments}
+    assert (0, "grand_reward") in by_key
+    assert by_key[(0, "grand_reward")].ce.ce_id == 9409320  # Pure ATK 2000 on Grand DPS!
+    assert by_key[(0, "grand_reward")].cost_free is True
+    assert by_key[(0, "grand_reward")].effective_cost == 0
+    assert {by_key[(3, "normal")].ce.ce_id, by_key[(4, "normal")].ce.ce_id} == {9407850, 9400970}
+    # Balanced 500 ATK Portrait beats Pure HP Report Check on earlier normal slot 3
+    assert by_key[(3, "normal")].ce.ce_id == 9400970
+    assert by_key[(4, "normal")].ce.ce_id == 9407850
+    assert len(res.grand_reward_hints) == 1
+    assert res.grand_reward_hints[0]["slot"] == 0
+    assert res.grand_reward_hints[0]["ce_id"] == 9409320
+    assert res.grand_reward_hints[0]["already_equipped"] is False
+
+    # Case B: Zero normal budget (0) still fills Grand Reward slot at 0 COST while normal slots stay unallocated
+    res_zero = optimize_bond_ces(
+        sabers,
+        target_slots=[3, 4],
+        grand_reward_slots=[0],
+        owned_ces=owned,
+        catalog=BUILTIN_BOND_CE_MAP,
+        available_cost_budget=0,
+        base_bond=4748,
+        include_4star=True,
+    )
+    assert len(res_zero.assignments) == 1
+    assert res_zero.assignments[0].slot_kind == "grand_reward"
+    assert res_zero.assignments[0].ce.ce_id == 9409320
+    assert res_zero.total_ce_cost == 0
+    assert res_zero.unallocated_slots == [3, 4]
+
+    # Case C: Blacklisted CE is completely excluded even if player owns 2 copies
+    res_bl = optimize_bond_ces(
+        sabers,
+        target_slots=[3],
+        grand_reward_slots=[0],
+        owned_ces=[
+            ScannedOwnedCe(9409320, is_mlb=True),
+            ScannedOwnedCe(9409320, is_mlb=False),
+            ScannedOwnedCe(9407850, is_mlb=True),
+            ScannedOwnedCe(9401970, is_mlb=True),
+        ],
+        catalog=BUILTIN_BOND_CE_MAP,
+        blacklisted_ce_ids=[9409320],
+        base_bond=4748,
+        include_4star=False,
+    )
+    assert 9409320 not in {a.ce.ce_id for a in res_bl.assignments}
+    assert {a.ce.ce_id for a in res_bl.assignments} == {9407850, 9401970}
+
+
+def test_grand_preview_api_excludes_locked_grand_reward_ce_and_supports_zero_cost_opt(
+    tmp_path: Path,
+) -> None:
+    """P0+P1 API: preview protects locked Grand `reward_ce_id` and jointly solves checked Grand Reward slot."""
+    from fastapi.testclient import TestClient
+
+    from backend.api.app import create_app
+    from backend.config import AppSettings
+    from backend.core.laplace.models import QuestInfo
+
+    settings = AppSettings(data_dir=tmp_path / "data")
+    app = create_app(settings)
+    ctx = app.state.ctx
+    atlas = ctx.atlas_service()
+    atlas.cache.upsert_entity(
+        "servant",
+        100100,
+        "JP",
+        {"id": 100100, "name": "アルトリア", "className": "saber", "cost": 16, "traits": [{"id": 100}, {"id": 300}, {"id": 303}, {"id": 2858}]},
+    )
+    plan = BattlePlan(
+        plan_id="plan-grand-saber",
+        name="剑阶冠位研钻战",
+        server="JP",
+        quest=QuestInfo(quest_id=94099901, name_cn="冠位研钻战·剑", bond=4748),
+        team=[
+            TeamMember(
+                slot=0,
+                svt_id=100100,
+                name_cn="呆毛王(冠位)",
+                class_name="saber",
+                is_grand=True,
+                ce_id=9400140,  # Black Grail
+                reward_ce_id=9409320,  # 流转的剑圣 locked on Grand Reward slot
+                check_reward_ce=True,
+            ),
+            TeamMember(slot=1, svt_id=100100, name_cn="助战冠位", is_support=True, is_grand=True),
+            TeamMember(slot=2, svt_id=100100, name_cn="副剑", class_name="saber", ce_id=None, check_ce=False),
+        ],
+    )
+    ctx.plan_store.save(plan)
+    client = TestClient(app)
+
+    # 1) When Grand Reward slot is NOT checked for optimization, locked `reward_ce_id=9409320`
+    # MUST be excluded so normal slot 2 never duplicates/steals it!
+    resp_locked = client.post(
+        "/api/engine/bond-ce/preview",
+        json={
+            "plan_id": "plan-grand-saber",
+            "bond_ce_slots": [2],
+            "bond_grand_reward_slots": [],
+            "bond_full_slots": [3, 4, 5],
+            "bond_atk_priority_slots": [],
+            "bond_prefer_frontline_atk": True,
+            "bond_include_4star": False,
+        },
+    )
+    assert resp_locked.status_code == 200
+    body_locked = resp_locked.json()
+    assert len(body_locked["assignments"]) == 1
+    assert body_locked["assignments"][0]["slot"] == 2
+    assert body_locked["assignments"][0]["ce_id"] != 9409320
+
+    # 1b) P2 W-bond Grand: explicitly including Grand slot 0 in `bond_ce_slots` + `bond_grand_reward_slots`
+    # assigns BOTH Slot 0 normal (12 COST) and Slot 0 grand_reward (0 COST)!
+    resp_double = client.post(
+        "/api/engine/bond-ce/preview",
+        json={
+            "plan_id": "plan-grand-saber",
+            "bond_ce_slots": [0, 2],
+            "bond_grand_reward_slots": [0],
+            "bond_full_slots": [3, 4, 5],
+            "bond_atk_priority_slots": [0],
+            "bond_prefer_frontline_atk": True,
+            "bond_include_4star": False,
+        },
+    )
+    assert resp_double.status_code == 200
+    body_double = resp_double.json()
+    assert len(body_double["assignments"]) == 3
+    assert body_double["total_ce_cost"] == 24  # Two normal slots (0 & 2) + one 0-COST Grand Reward!
+
+    # 2) When Grand Reward slot 0 IS checked + Teatime (9403520) blacklisted,
+    # slot 0 gets `grand_reward` (cost_free=True) and `9409320` is released back to the pool!
+    resp_grand = client.post(
+        "/api/engine/bond-ce/preview",
+        json={
+            "plan_id": "plan-grand-saber",
+            "bond_ce_slots": [2],
+            "bond_grand_reward_slots": [0],
+            "bond_full_slots": [3, 4, 5],
+            "bond_atk_priority_slots": [0],
+            "bond_excluded_ce_ids": [9403520],
+            "bond_prefer_frontline_atk": True,
+            "bond_include_4star": False,
+        },
+    )
+    assert resp_grand.status_code == 200
+    body_grand = resp_grand.json()
+    assert len(body_grand["assignments"]) == 2
+    by_kind = {a["slot_kind"]: a for a in body_grand["assignments"]}
+    assert by_kind["grand_reward"]["slot"] == 0
+    assert by_kind["grand_reward"]["cost_free"] is True
+    assert by_kind["grand_reward"]["effective_cost"] == 0
+    assert by_kind["grand_reward"]["ce_id"] == 9409320
+    assert body_grand["total_ce_cost"] == 12  # Only normal slot 2 counts toward party COST!
+    assert len(body_grand["grand_reward_hints"]) == 1
+    assert body_grand["excluded_ces"] == [{"ce_id": 9403520, "ce_name": "迦勒底午茶时光"}]

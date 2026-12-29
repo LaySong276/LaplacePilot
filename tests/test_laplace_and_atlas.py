@@ -478,19 +478,125 @@ def test_grand_duel_servant_and_three_ce_compilation() -> None:
     share = decode_laplace_share(json.dumps(payload))
     plan = LaplaceCompiler().compile(share, server="JP")
 
-    assert plan.team[0].is_grand is False
+    # Grand Duel locks +SUPPORT permanently to Slot 0 (leftmost), so former Slot 2 Support
+    # (501900) is automatically swapped with Slot 0 (501800), remapping actions/cards cleanly!
+    assert plan.team[0].svt_id == 501900
+    assert plan.team[0].is_support is True
+    assert plan.team[0].is_grand is True
+    assert plan.assist.slot == 0
+    assert plan.assist.require_grand is True
+    assert plan.assist.require_bond_np50 is True
+    assert plan.assist.reward_ce_id == 9408060
+    assert plan.assist.check_reward_ce is True
+
+    assert plan.team[1].svt_id == 504400
     assert plan.team[1].is_grand is True
     assert plan.team[1].ce_id == 9408800
     assert plan.team[1].bond_ce_id == 9309100
     assert plan.team[1].reward_ce_id == 9408060
     assert plan.team[1].grand_bond_np50 is True
 
-    assert plan.team[2].is_support is True
+    assert plan.team[2].svt_id == 501800
+    assert plan.team[2].is_grand is False
+
+    # Support's skill (was svt=2) must now be slot=0 and active frontline swapped
+    assert plan.turns[0].active_frontline_svt_ids == [501900, 504400, 501800]
+    assert plan.turns[0].actions[0].slot == 0
+    assert plan.turns[0].cards.slots[0].servant_slot == 1
+
+
+def test_grand_duel_support_slot_normalization_remaps_targets_order_change_and_cards() -> None:
+    """When Chaldea puts Support at Slot 2 and Grand DPS at Slot 0, swapping 0<->2 remaps every slot."""
+    import json
+
+    from backend.core.laplace.compiler import SkillMetaHint
+    from backend.core.laplace.models import OrderChangeAction, SkillAction
+
+    class _TargetMeta:
+        def get_servant_display(self, _svt_id: int):
+            return None
+
+        def get_equip_display(self, _ce_id: int):
+            return None
+
+        def get_mc_display(self, _mc_id: int):
+            return None
+
+        def get_quest_display(self, _quest_id: int, _phase: int):
+            return None
+
+        def get_servant_skill_hint(self, svt_id: int, skill_index: int, skill_id: int | None):
+            if svt_id == 2800100 and skill_index == 1:
+                return SkillMetaHint(skill_id=skill_id, needs_ally_target=True, resolved=True)
+            return SkillMetaHint(skill_id=skill_id, needs_ally_target=False, resolved=True)
+
+        def get_mc_skill_hint(self, _mc_id: int, skill_index: int):
+            if skill_index == 1:
+                return SkillMetaHint(needs_ally_target=True, resolved=True)
+            return SkillMetaHint(needs_ally_target=False, resolved=True)
+
+    payload = {
+        "quest": {"id": 94149017, "phase": 1},
+        "team": {
+            "mysticCode": {"mysticCodeId": 110, "level": 10},
+            "onFieldSvts": [
+                {
+                    "svtId": 4000100,
+                    "skillLvs": [10, 10, 10],
+                    "ceId": 9403990,
+                    "equip3": {"id": 9401970, "limitBreak": True},
+                    "grandSvt": True,
+                    "supportType": "none",
+                },
+                {"svtId": 3300200, "skillLvs": [10, 10, 10], "supportType": "none"},
+                {"svtId": 2800100, "skillLvs": [10, 10, 10], "supportType": "friend"},
+            ],
+            "backupSvts": [
+                {"svtId": 500800, "skillLvs": [10, 10, 10], "supportType": "none"},
+                None,
+                None,
+            ],
+        },
+        "actions": [
+            # Oberon (orig slot 2) S2 targeting U-Olga (orig slot 0)
+            {"type": "skill", "svt": 2, "skill": 1, "options": {"playerTarget": 0}},
+            # U-Olga (orig slot 0) S1
+            {"type": "skill", "svt": 0, "skill": 0},
+            # Master skill targeting U-Olga (orig slot 0)
+            {"type": "skill", "skill": 1, "options": {"playerTarget": 0}},
+            # Order change: swap orig slot 2 (Oberon) with backline slot 3
+            {"type": "orderChange", "options": {"onFieldSvt": 2, "subSvt": 3}},
+            # Attack: U-Olga (orig slot 0) NP + 2 Buster cards
+            {
+                "type": "attack",
+                "attacks": [
+                    {"svt": 0, "isTD": True, "cardType": 2},
+                    {"svt": 0, "isTD": False, "cardType": 2},
+                    {"svt": 0, "isTD": False, "cardType": 2},
+                ],
+            },
+        ],
+    }
+
+    plan = LaplaceCompiler().compile(
+        decode_laplace_share(json.dumps(payload)),
+        metadata=_TargetMeta(),  # type: ignore[arg-type]
+        server="JP",
+    )
+    assert plan.assist.slot == 0
+    assert [m.svt_id for m in plan.team[:3]] == [2800100, 3300200, 4000100]
+    assert plan.team[0].is_support is True
     assert plan.team[2].is_grand is True
-    assert plan.assist.require_grand is True
-    assert plan.assist.require_bond_np50 is True
-    assert plan.assist.reward_ce_id == 9408060
-    assert plan.assist.check_reward_ce is True
+
+    t1 = plan.turns[0]
+    assert t1.active_frontline_svt_ids == [2800100, 3300200, 4000100]
+    a0, a1, a2, a3 = t1.actions
+    assert isinstance(a0, SkillAction) and a0.slot == 0 and a0.ally_target == 2
+    assert isinstance(a1, SkillAction) and a1.slot == 2
+    assert isinstance(a2, SkillAction) and a2.source == "master" and a2.ally_target == 2
+    assert isinstance(a3, OrderChangeAction) and a3.front_slot == 0 and a3.back_slot == 3
+    assert t1.cards.slots[0].servant_slot == 2 and t1.cards.slots[0].priority_cards == ["2NP"]
+    assert t1.cards.slots[1].servant_slot == 2 and t1.cards.slots[1].priority_cards[0] == "2B"
 
 
 def test_single_enemy_raid_suppresses_bogus_enemy_target_action(tmp_path: Path) -> None:

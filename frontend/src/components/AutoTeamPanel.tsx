@@ -130,8 +130,10 @@ interface AutoTeamPanelProps {
     use_box_filter: boolean;
     auto_bond_ce: boolean;
     bond_ce_slots: number[];
+    bond_grand_reward_slots: number[];
     bond_full_slots: number[];
     bond_atk_priority_slots: number[];
+    bond_excluded_ce_ids: number[];
     bond_prefer_frontline_atk: boolean;
     bond_include_4star: boolean;
     bond_base_points: number | null;
@@ -172,8 +174,10 @@ export function AutoTeamPanel({
     keep_empty_slot_servants: plan.auto_team?.keep_empty_slot_servants ?? true,
     auto_bond_ce: plan.auto_team?.auto_bond_ce ?? false,
     bond_ce_slots: plan.auto_team?.bond_ce_slots ?? [],
+    bond_grand_reward_slots: plan.auto_team?.bond_grand_reward_slots ?? [],
     bond_full_slots: plan.auto_team?.bond_full_slots ?? [],
     bond_atk_priority_slots: plan.auto_team?.bond_atk_priority_slots ?? [],
+    bond_excluded_ce_ids: plan.auto_team?.bond_excluded_ce_ids ?? [],
     bond_prefer_frontline_atk: plan.auto_team?.bond_prefer_frontline_atk ?? true,
     bond_include_4star: plan.auto_team?.bond_include_4star ?? true,
     bond_base_points: plan.auto_team?.bond_base_points ?? null,
@@ -187,8 +191,10 @@ export function AutoTeamPanel({
   const syncMc = planAutoTeam.sync_mystic_code;
   const autoBondCe = planAutoTeam.auto_bond_ce;
   const bondCeSlots = planAutoTeam.bond_ce_slots;
+  const bondGrandRewardSlots = planAutoTeam.bond_grand_reward_slots;
   const bondFullSlots = planAutoTeam.bond_full_slots;
   const bondAtkPrioritySlots = planAutoTeam.bond_atk_priority_slots;
+  const bondExcludedCeIds = planAutoTeam.bond_excluded_ce_ids;
   const bondPreferFrontlineAtk = planAutoTeam.bond_prefer_frontline_atk;
   const bondInclude4Star = planAutoTeam.bond_include_4star;
   const bondBasePoints = planAutoTeam.bond_base_points;
@@ -201,29 +207,60 @@ export function AutoTeamPanel({
     return map;
   }, [plan.team]);
 
+  const ownGrandSlots = useMemo(() => {
+    const set = new Set<number>();
+    for (const m of plan.team) {
+      if (m.is_grand && m.slot !== effectiveSupportSlot && m.slot >= 0 && m.slot < 6) {
+        set.add(m.slot);
+      }
+    }
+    return set;
+  }, [effectiveSupportSlot, plan.team]);
+
   const unreviewedSlots = useMemo(() => {
     const out: number[] = [];
     for (let s = 0; s < 6; s += 1) {
-      if (s === effectiveSupportSlot) continue;
+      if (s === effectiveSupportSlot || ownGrandSlots.has(s)) continue;
       const m = memberBySlot.get(s);
       if (!m || m.ce_id == null || m.check_ce === false) {
         out.push(s);
       }
     }
     return out;
-  }, [effectiveSupportSlot, memberBySlot]);
+  }, [effectiveSupportSlot, memberBySlot, ownGrandSlots]);
+
+  const defaultGrandRewardSlots = useMemo(() => {
+    const out: number[] = [];
+    for (const s of ownGrandSlots) {
+      const m = memberBySlot.get(s);
+      if (!m || m.reward_ce_id == null || m.check_reward_ce === false) {
+        out.push(s);
+      }
+    }
+    return out.sort((a, b) => a - b);
+  }, [memberBySlot, ownGrandSlots]);
 
   const cleanBondSlots = useMemo(
     () => bondCeSlots.filter((s) => s >= 0 && s < 6 && s !== effectiveSupportSlot),
     [bondCeSlots, effectiveSupportSlot],
   );
 
+  const cleanGrandRewardSlots = useMemo(
+    () =>
+      bondGrandRewardSlots.filter(
+        (s) => s >= 0 && s < 6 && s !== effectiveSupportSlot && ownGrandSlots.has(s),
+      ),
+    [bondGrandRewardSlots, effectiveSupportSlot, ownGrandSlots],
+  );
+
+  const totalBondTargetCount = cleanBondSlots.length + cleanGrandRewardSlots.length;
+
   // Fetch live theoretical preview when expanded & bond CE mode is enabled
-  const previewKey = `${plan.plan_id ?? ""}|${cleanBondSlots.join(",")}|${bondFullSlots.join(",")}|${bondAtkPrioritySlots.join(",")}|${bondPreferFrontlineAtk}|${bondInclude4Star}|${bondBasePoints ?? ""}`;
+  const previewKey = `${plan.plan_id ?? ""}|${cleanBondSlots.join(",")}|${cleanGrandRewardSlots.join(",")}|${bondFullSlots.join(",")}|${bondAtkPrioritySlots.join(",")}|${bondExcludedCeIds.join(",")}|${bondPreferFrontlineAtk}|${bondInclude4Star}|${bondBasePoints ?? ""}`;
 
   useEffect(() => {
     const planId = plan.plan_id;
-    if (!expanded || !autoBondCe || !planId || cleanBondSlots.length === 0) {
+    if (!expanded || !autoBondCe || !planId || totalBondTargetCount === 0) {
       setBondPreview(null);
       return;
     }
@@ -234,8 +271,10 @@ export function AutoTeamPanel({
         .previewBondCe({
           plan_id: planId,
           bond_ce_slots: cleanBondSlots,
+          bond_grand_reward_slots: cleanGrandRewardSlots,
           bond_full_slots: bondFullSlots,
           bond_atk_priority_slots: bondAtkPrioritySlots,
+          bond_excluded_ce_ids: bondExcludedCeIds,
           bond_prefer_frontline_atk: bondPreferFrontlineAtk,
           bond_include_4star: bondInclude4Star,
           bond_base_points: bondBasePoints,
@@ -254,12 +293,12 @@ export function AutoTeamPanel({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [expanded, autoBondCe, previewKey]);
+  }, [expanded, autoBondCe, previewKey, totalBondTargetCount]);
 
   const isRunning = teamSyncStatus.state === "running" || teamSyncStatus.state === "stopping";
   const fullTeamCancelConflict = supportPolicy === "self_replace" && occupiedSlots >= 6;
   const keepMissingSupport = supportPolicy === "keep" && !supportMember && plan.assist.slot == null;
-  const bondNoSlotsSelected = autoBondCe && cleanBondSlots.length === 0;
+  const bondNoSlotsSelected = autoBondCe && totalBondTargetCount === 0;
 
   const liveBondResult =
     teamSyncStatus.plan_id === plan.plan_id && teamSyncStatus.bond_optimization
@@ -275,34 +314,56 @@ export function AutoTeamPanel({
   };
 
   const handleToggleAutoBondCe = (checked: boolean) => {
-    if (checked && cleanBondSlots.length === 0) {
-      // Smart default: pre-select non-support slots with unreviewed/empty CEs in the plan
+    if (checked && totalBondTargetCount === 0) {
+      // Smart default: pre-select non-support, non-grand unreviewed/empty slots + own Grand reward slots
       const planOnlyUnreviewed = plan.team
         .filter(
           (m) =>
-            m.slot !== effectiveSupportSlot && (m.ce_id == null || m.check_ce === false),
+            m.slot !== effectiveSupportSlot &&
+            !ownGrandSlots.has(m.slot) &&
+            (m.ce_id == null || m.check_ce === false),
         )
         .map((m) => m.slot)
         .sort((a, b) => a - b);
-      const initial = planOnlyUnreviewed.length > 0 ? planOnlyUnreviewed : unreviewedSlots;
-      void onUpdatePlanAutoTeam({ auto_bond_ce: true, bond_ce_slots: initial });
+      const initialNormal = planOnlyUnreviewed.length > 0 ? planOnlyUnreviewed : unreviewedSlots;
+      void onUpdatePlanAutoTeam({
+        auto_bond_ce: true,
+        bond_ce_slots: initialNormal,
+        bond_grand_reward_slots: defaultGrandRewardSlots,
+      });
       return;
     }
     void onUpdatePlanAutoTeam({ auto_bond_ce: checked });
   };
 
   const toggleSlotInList = (
-    field: "bond_ce_slots" | "bond_full_slots" | "bond_atk_priority_slots",
+    field:
+      | "bond_ce_slots"
+      | "bond_grand_reward_slots"
+      | "bond_full_slots"
+      | "bond_atk_priority_slots",
     list: number[],
     slot: number,
   ) => {
     const exists = list.includes(slot);
     const next = exists ? list.filter((s) => s !== slot) : [...list, slot].sort((a, b) => a - b);
     const patch: Partial<AutoTeamConfig> = { [field]: next };
-    if (field === "bond_ce_slots" && exists && bondAtkPrioritySlots.includes(slot)) {
+    if (
+      (field === "bond_ce_slots" || field === "bond_grand_reward_slots") &&
+      exists &&
+      bondAtkPrioritySlots.includes(slot)
+    ) {
       patch.bond_atk_priority_slots = bondAtkPrioritySlots.filter((s) => s !== slot);
     }
     void onUpdatePlanAutoTeam(patch);
+  };
+
+  const handleToggleExcludeCe = (ceId: number) => {
+    const exists = bondExcludedCeIds.includes(ceId);
+    const next = exists
+      ? bondExcludedCeIds.filter((id) => id !== ceId)
+      : [...bondExcludedCeIds, ceId].sort((a, b) => a - b);
+    void onUpdatePlanAutoTeam({ bond_excluded_ce_ids: next });
   };
 
   const handleToggleExpand = () => {
@@ -332,8 +393,10 @@ export function AutoTeamPanel({
       use_box_filter: true,
       auto_bond_ce: autoBondCe,
       bond_ce_slots: cleanBondSlots,
+      bond_grand_reward_slots: cleanGrandRewardSlots,
       bond_full_slots: bondFullSlots,
       bond_atk_priority_slots: bondAtkPrioritySlots,
+      bond_excluded_ce_ids: bondExcludedCeIds,
       bond_prefer_frontline_atk: bondPreferFrontlineAtk,
       bond_include_4star: bondInclude4Star,
       bond_base_points: bondBasePoints,
@@ -371,9 +434,10 @@ export function AutoTeamPanel({
                 <span className="rounded-md border border-slate-700/80 bg-slate-950/80 px-1.5 py-0.5 text-[10px] text-slate-400">
                   仅编队确认页
                 </span>
-                {autoBondCe && cleanBondSlots.length > 0 && (
+                {autoBondCe && totalBondTargetCount > 0 && (
                   <span className="inline-flex items-center gap-1 rounded-full border border-rose-400/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-200">
-                    <Heart className="h-2.5 w-2.5" /> 自动羁绊礼装 {cleanBondSlots.length} 槽
+                    <Heart className="h-2.5 w-2.5" /> 自动羁绊礼装 {totalBondTargetCount} 槽
+                    {cleanGrandRewardSlots.length > 0 ? "（含冠位奖励槽）" : ""}
                   </span>
                 )}
                 {isRunning && (
@@ -574,17 +638,20 @@ export function AutoTeamPanel({
                   {/* Slot Picker Header */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-medium text-slate-300">
-                      点选要替换为羁绊礼装的位置（可同时标记「满绊」与「优先 ATK」）：
+                      点选要替换为羁绊礼装的位置（冠位槽默认点选 0 COST「奖励槽」，也可叠加勾选「通常」双羁绊自动装备）：
                     </span>
                     <button
                       type="button"
                       disabled={isRunning}
                       onClick={() =>
-                        void onUpdatePlanAutoTeam({ bond_ce_slots: unreviewedSlots })
+                        void onUpdatePlanAutoTeam({
+                          bond_ce_slots: unreviewedSlots,
+                          bond_grand_reward_slots: defaultGrandRewardSlots,
+                        })
                       }
                       className="rounded-lg border border-slate-700/80 bg-slate-900 px-2 py-0.5 text-[10px] font-medium text-sky-300 transition hover:border-sky-500/50 hover:bg-sky-500/10"
                     >
-                      一键选全部不审查/空位 ({unreviewedSlots.length})
+                      一键选全部不审查/空位 ({unreviewedSlots.length + defaultGrandRewardSlots.length})
                     </button>
                   </div>
 
@@ -593,7 +660,11 @@ export function AutoTeamPanel({
                     {[0, 1, 2, 3, 4, 5].map((slot) => {
                       const member = memberBySlot.get(slot) ?? null;
                       const isSup = slot === effectiveSupportSlot;
-                      const selected = !isSup && cleanBondSlots.includes(slot);
+                      const isGrand = !isSup && ownGrandSlots.has(slot);
+                      const selectedNormal = !isSup && cleanBondSlots.includes(slot);
+                      const selectedGrandReward =
+                        isGrand && cleanGrandRewardSlots.includes(slot);
+                      const selected = selectedNormal || selectedGrandReward;
                       const isFullBond = !isSup && bondFullSlots.includes(slot);
                       const isAtkPrio = selected && bondAtkPrioritySlots.includes(slot);
                       const slotLabel = slot < 3 ? `前排 ${slot + 1}` : `后排 ${slot + 1}`;
@@ -607,22 +678,41 @@ export function AutoTeamPanel({
                           className={`rounded-xl border p-2 transition ${
                             isSup
                               ? "border-amber-500/25 bg-amber-950/15 opacity-60"
-                              : selected
-                                ? "border-rose-400/60 bg-rose-500/12"
-                                : "border-slate-800 bg-slate-900/60 hover:border-slate-700"
+                              : selectedGrandReward
+                                ? "border-amber-400/70 bg-amber-500/12"
+                                : selectedNormal
+                                  ? "border-rose-400/60 bg-rose-500/12"
+                                  : isGrand
+                                    ? "border-amber-500/35 bg-slate-900/65 hover:border-amber-400/55"
+                                    : "border-slate-800 bg-slate-900/60 hover:border-slate-700"
                           }`}
                         >
                           <button
                             type="button"
                             disabled={isRunning || isSup}
-                            onClick={() => toggleSlotInList("bond_ce_slots", cleanBondSlots, slot)}
+                            title={
+                              isGrand
+                                ? "冠位从者：点选后自动优化并装备 0 COST「奖励提升槽（報酬アップ枠）」（可在下方另行勾选「通常」槽）"
+                                : undefined
+                            }
+                            onClick={() =>
+                              isGrand
+                                ? toggleSlotInList(
+                                    "bond_grand_reward_slots",
+                                    cleanGrandRewardSlots,
+                                    slot,
+                                  )
+                                : toggleSlotInList("bond_ce_slots", cleanBondSlots, slot)
+                            }
                             className="flex w-full items-center gap-1.5 text-left disabled:cursor-not-allowed"
                           >
                             {member?.face_asset ? (
                               <img
                                 src={member.face_asset}
                                 alt={svtName}
-                                className="h-7 w-7 shrink-0 rounded-md object-cover ring-1 ring-slate-700"
+                                className={`h-7 w-7 shrink-0 rounded-md object-cover ring-1 ${
+                                  isGrand ? "ring-amber-400/80" : "ring-slate-700"
+                                }`}
                               />
                             ) : (
                               <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-slate-800 font-mono text-[10px] text-slate-500">
@@ -631,14 +721,31 @@ export function AutoTeamPanel({
                             )}
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center justify-between gap-1">
-                                <span className="font-mono text-[10px] text-slate-400">
+                                <span className="inline-flex items-center gap-0.5 font-mono text-[10px] text-slate-400">
+                                  {isGrand && <Crown className="h-2.5 w-2.5 text-amber-400" />}
                                   {slotLabel}
                                 </span>
                                 {isSup ? (
                                   <span className="rounded bg-amber-500/20 px-1 text-[9px] text-amber-300">
                                     助战
                                   </span>
-                                ) : selected ? (
+                                ) : isGrand ? (
+                                  selectedGrandReward && selectedNormal ? (
+                                    <span className="rounded bg-amber-500/25 px-1 text-[9px] font-semibold text-amber-200">
+                                      双羁绊
+                                    </span>
+                                  ) : selectedGrandReward ? (
+                                    <span className="rounded bg-amber-500/25 px-1 text-[9px] font-semibold text-amber-200">
+                                      奖励0C
+                                    </span>
+                                  ) : selectedNormal ? (
+                                    <span className="rounded bg-rose-500/25 px-1 text-[9px] font-semibold text-rose-200">
+                                      通常替
+                                    </span>
+                                  ) : (
+                                    <span className="text-[9px] text-amber-400/75">冠位保留</span>
+                                  )
+                                ) : selectedNormal ? (
                                   <span className="rounded bg-rose-500/25 px-1 text-[9px] font-semibold text-rose-200">
                                     替换
                                   </span>
@@ -654,6 +761,23 @@ export function AutoTeamPanel({
 
                           {!isSup && (
                             <div className="mt-1.5 flex items-center gap-1 border-t border-slate-800/70 pt-1.5">
+                              {isGrand && (
+                                <button
+                                  type="button"
+                                  disabled={isRunning}
+                                  onClick={() =>
+                                    toggleSlotInList("bond_ce_slots", cleanBondSlots, slot)
+                                  }
+                                  title="勾选后同时把该冠位的「通常礼装」也替换为最优羁绊礼装（消耗 COST，双羁绊）"
+                                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                                    selectedNormal
+                                      ? "border-rose-400/60 bg-rose-500/20 text-rose-200"
+                                      : "border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200"
+                                  }`}
+                                >
+                                  通常
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={isRunning}
@@ -757,8 +881,39 @@ export function AutoTeamPanel({
                     </label>
                   </div>
 
+                  {/* Excluded/Protected CEs Strip */}
+                  {bondExcludedCeIds.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/65 px-2 py-1.5 text-[10px]">
+                      <span className="font-medium text-slate-400">已排除保护礼装（不选用）：</span>
+                      {bondExcludedCeIds.map((cid) => {
+                        const info = displayedBondOpt?.excluded_ces?.find((e) => e.ce_id === cid);
+                        return (
+                          <button
+                            key={cid}
+                            type="button"
+                            disabled={isRunning}
+                            onClick={() => handleToggleExcludeCe(cid)}
+                            title="点击取消排除"
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-slate-200 transition hover:border-rose-400/50 hover:text-rose-200"
+                          >
+                            <span>{info?.ce_name ?? `#${cid}`}</span>
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => void onUpdatePlanAutoTeam({ bond_excluded_ce_ids: [] })}
+                        className="ml-auto text-sky-400 hover:text-sky-300"
+                      >
+                        清空
+                      </button>
+                    </div>
+                  )}
+
                   {/* Optimization Preview / Live Result Strip */}
-                  {cleanBondSlots.length > 0 && (
+                  {totalBondTargetCount > 0 && (
                     <div className="rounded-xl border border-slate-800/80 bg-slate-900/70 p-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                         <span className="font-semibold text-slate-200">
@@ -773,7 +928,7 @@ export function AutoTeamPanel({
                         ) : (
                           displayedBondOpt && (
                             <span className="font-mono text-[10px] text-emerald-300">
-                              总羁绊增益 +{displayedBondOpt.total_bond_gain.toFixed(0)} · 礼装 COST{" "}
+                              总羁绊增益 +{displayedBondOpt.total_bond_gain.toFixed(0)} · 普通槽 COST{" "}
                               {displayedBondOpt.total_ce_cost}
                               {displayedBondOpt.available_cost_budget != null
                                 ? `/${displayedBondOpt.available_cost_budget}`
@@ -785,35 +940,60 @@ export function AutoTeamPanel({
 
                       {displayedBondOpt && displayedBondOpt.assignments.length > 0 && (
                         <div className="mt-2 flex flex-wrap gap-1.5">
-                          {displayedBondOpt.assignments.map((a) => (
-                            <div
-                              key={a.slot}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[10px]"
-                            >
-                              <span className="rounded bg-slate-800 px-1 py-0.5 font-mono font-semibold text-slate-200">
-                                {a.slot + 1}号位
-                              </span>
-                              {a.ce_asset && (
-                                <img
-                                  src={a.ce_asset}
-                                  alt={a.ce_name}
-                                  className="h-5 w-5 rounded object-cover"
-                                />
-                              )}
-                              <span className="font-semibold text-rose-200">{a.ce_name}</span>
-                              <span className="text-slate-400">
-                                {a.trait_label_cn}
-                                {a.rate_percent > 0 ? ` +${a.rate_percent}%` : ""}
-                                {a.add_flat > 0 ? ` +${a.add_flat}` : ""}
-                              </span>
-                              <span className="rounded bg-sky-500/15 px-1 text-sky-300">
-                                {a.atk_tier_label}
-                              </span>
-                              <span className="font-mono text-emerald-300">
-                                +{a.marginal_gain.toFixed(0)}
-                              </span>
-                            </div>
-                          ))}
+                          {displayedBondOpt.assignments.map((a) => {
+                            const isGrandRewardAssign = a.slot_kind === "grand_reward";
+                            return (
+                              <div
+                                key={`${a.slot}-${a.slot_kind ?? "normal"}`}
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[10px] ${
+                                  isGrandRewardAssign
+                                    ? "border-amber-400/45 bg-amber-950/25"
+                                    : "border-slate-800 bg-slate-950/80"
+                                }`}
+                              >
+                                <span
+                                  className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono font-semibold ${
+                                    isGrandRewardAssign
+                                      ? "bg-amber-500/20 text-amber-200"
+                                      : "bg-slate-800 text-slate-200"
+                                  }`}
+                                >
+                                  {isGrandRewardAssign && <Crown className="h-2.5 w-2.5" />}
+                                  {a.slot + 1}号位{isGrandRewardAssign ? "·奖励0C" : ""}
+                                </span>
+                                {a.ce_asset && (
+                                  <img
+                                    src={a.ce_asset}
+                                    alt={a.ce_name}
+                                    className="h-5 w-5 rounded object-cover"
+                                  />
+                                )}
+                                <span className="font-semibold text-rose-200">{a.ce_name}</span>
+                                <span className="text-slate-400">
+                                  {a.trait_label_cn}
+                                  {a.rate_percent > 0 ? ` +${a.rate_percent}%` : ""}
+                                  {a.add_flat > 0 ? ` +${a.add_flat}` : ""}
+                                </span>
+                                <span className="rounded bg-sky-500/15 px-1 text-sky-300">
+                                  {a.atk_tier_label}
+                                </span>
+                                <span className="font-mono text-emerald-300">
+                                  +{a.marginal_gain.toFixed(0)}
+                                </span>
+                                {!isRunning && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleExcludeCe(a.ce_id)}
+                                    title={`排除「${a.ce_name}」（保护挂好友/保留礼装不自动占用）`}
+                                    className="rounded p-0.5 text-slate-500 transition hover:bg-slate-800 hover:text-rose-300"
+                                    aria-label={`排除礼装 ${a.ce_name}`}
+                                  >
+                                    <X className="h-2.5 w-2.5" />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
 
@@ -824,6 +1004,37 @@ export function AutoTeamPanel({
                             {displayedBondOpt.counted_servants
                               .map((s) => `${s.slot + 1}号位 ${s.name}`)
                               .join(" · ")}
+                          </div>
+                        )}
+
+                      {displayedBondOpt?.grand_reward_hints &&
+                        displayedBondOpt.grand_reward_hints.length > 0 && (
+                          <div className="mt-1.5 rounded-lg border border-amber-400/40 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-100">
+                            <div className="flex items-center gap-1 font-semibold text-amber-300">
+                              <Crown className="h-3 w-3" />
+                              冠位奖励槽（0 COST）自动配装（通过冠位三礼装弹窗自动装备到「報酬アップ枠」）：
+                            </div>
+                            {displayedBondOpt.grand_reward_hints.map((gh) => (
+                              <div key={`${gh.slot}-${gh.ce_id}`} className="mt-0.5">
+                                · {gh.slot + 1}号位冠位「{gh.name}」→{" "}
+                                {gh.auto_equipped ? (
+                                  <span className="text-emerald-300">
+                                    已自动装备「{gh.ce_name}」[{gh.atk_tier_label}, +
+                                    {gh.marginal_gain.toFixed(0)}]
+                                  </span>
+                                ) : gh.already_equipped ? (
+                                  <span className="text-emerald-300">
+                                    已佩戴「{gh.ce_name}」[{gh.atk_tier_label}, +
+                                    {gh.marginal_gain.toFixed(0)}]
+                                  </span>
+                                ) : (
+                                  <span>
+                                    将自动装备「{gh.ce_name}」[
+                                    {gh.atk_tier_label}, +{gh.marginal_gain.toFixed(0)}]
+                                  </span>
+                                )}
+                              </div>
+                            ))}
                           </div>
                         )}
 

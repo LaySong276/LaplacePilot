@@ -4,7 +4,10 @@ from backend.core.laplace.compiler import (
     LaplaceCompiler,
     SkillMetadataProvider,
     SkillMetaHint,
+    is_grand_duel_plan,
+    normalize_grand_duel_support_slot,
     recompute_assist_and_team_check,
+    swap_plan_frontline_slots,
 )
 from backend.core.laplace.decoder import (
     LaplaceDecodeError,
@@ -72,6 +75,9 @@ __all__ = [
     "TurnPlan",
     "decode_laplace_share",
     "extract_chaldea_share_id",
+    "is_grand_duel_plan",
+    "normalize_grand_duel_support_slot",
     "recompute_assist_and_team_check",
     "resolve_laplace_share_async",
+    "swap_plan_frontline_slots",
 ]

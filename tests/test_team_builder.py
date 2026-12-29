@@ -1578,7 +1578,7 @@ def test_sync_optimal_bond_ces_unequips_unallocated_slot_before_equipping_empty_
         action_delay_sec=0.01,
     )
     own_by_slot = {m.slot: m for m in plan.team if not m.is_support}
-    ok, assigned, _ = builder._sync_optimal_bond_ces(
+    ok, assigned, _grand_rew, _ = builder._sync_optimal_bond_ces(
         plan,
         cfg,
         game_support_slot=1,
@@ -1856,7 +1856,7 @@ def test_box_face_preferred_for_ce_box_and_cleared_empty_slot_never_hallucinates
             TeamMember(slot=2, svt_id=604200, name_cn="光狐"),
         ],
     )
-    ok, assigned, _ = builder._sync_optimal_bond_ces(
+    ok, assigned, _grand_rew, _ = builder._sync_optimal_bond_ces(
         plan,
         TeamSyncConfig(
             auto_bond_ce=True,
@@ -1877,3 +1877,449 @@ def test_box_face_preferred_for_ce_box_and_cleared_empty_slot_never_hallucinates
     assert pick_skip_flags == [True, True]  # 5★+絆アップ filter stayed active for every bond CE!
     assert assigned[0][0] == 9407480  # NFF Love on ATK-priority slot 1 (index 0)
     assert assigned[2][0] == 9408800  # Alien God on frontline slot 3 (index 2)
+
+
+def test_grand_duel_p0_guards_plan_carousel_clear_and_steal_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0: Grand slots are protected from removal/single-slot CE taps/party-clear/stealing and verified via carousel."""
+    cache = AtlasCacheStore(tmp_path / "idx.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+
+    # 1) build_team_sync_plan protects Grand slot from removal & routes Grand fixed CEs to grand_ces_to_pick
+    plan = BattlePlan(
+        plan_id="p-grand-p0",
+        name="戴冠战安全测试",
+        server="JP",
+        team=[
+            TeamMember(
+                slot=0,
+                svt_id=100100,
+                name_cn="冠位剑",
+                is_grand=True,
+                ce_id=9400140,
+                check_ce=True,
+                bond_ce_id=9400100,
+                check_bond_ce=True,
+                reward_ce_id=9409320,
+                check_reward_ce=True,
+            ),
+            TeamMember(slot=1, svt_id=100100, name_cn="助战", is_support=True, is_grand=True),
+            TeamMember(slot=2, svt_id=100200, name_cn="副手", ce_id=9401970, check_ce=True),
+        ],
+    )
+    cfg = TeamSyncConfig(
+        sync_ce=True,
+        keep_empty_slot_servants=False,
+        auto_bond_ce=True,
+        bond_ce_slots=[3],  # Slot 0 keeps fixed normal CE; Slot 0 reward CE is fixed
+        action_delay_sec=0.01,
+    )
+    sync_plan = build_team_sync_plan(
+        plan,
+        cfg,
+        game_support_slot=1,
+        current_slots_svt={0: 100100, 1: None, 2: 100200, 3: None, 4: None, 5: None},
+        current_slots_loaded={0: True, 1: True, 2: True, 3: True, 4: False, 5: False},
+        current_ce_ok={0: False, 2: False},
+        current_mc_ok=True,
+        grand_slots={0, 3},  # Slot 3 is also a live-detected Grand slot in empty slot
+        current_grand_sub_ces={0: {"normal": None, "bond": 9400100, "reward": None}},
+    )
+    assert isinstance(sync_plan, TeamSyncPlan)
+    assert 3 not in sync_plan.slots_to_remove  # Never remove live Grand slot!
+    assert [s for s, _ in sync_plan.ces_to_pick] == [2]  # Only normal slot 2 in ces_to_pick
+    assert [(s, sub, cid) for s, sub, cid, *_ in sync_plan.grand_ces_to_pick] == [
+        (0, "normal", 9400140),
+        (0, "reward", 9409320),  # bond 9400100 already matched -> skipped!
+    ]
+
+    # 2) Carousel multi-frame sampling finds Grand CE appearing on frame 3
+    f0 = _make_team_frame(mapper, support_slot=1)
+    f1 = f0.copy()
+    f2 = f0.copy()
+    f3 = f0.copy()
+    driver = _ScriptedDriver([f1, f2, f3])
+    builder = TeamFormationBuilder(driver, cache)
+    seen_frames = [0]
+
+    monkeypatch.setattr(builder.battle_vision, "has_team_ce_templates", lambda _cid: True)
+
+    def _fake_verify_ce(_frame: np.ndarray, slot: int, cid: int) -> tuple[bool, float]:
+        seen_frames[0] += 1
+        if slot == 0 and cid == 9400140 and seen_frames[0] >= 3:
+            return True, 0.94
+        return False, 0.20
+
+    monkeypatch.setattr(builder.battle_vision, "verify_team_ce", _fake_verify_ce)
+    found, _last_frame = builder._sample_grand_slot_ces(
+        f0, 0, [9400140], cfg, stop_on_all_found=True
+    )
+    assert found == {9400140}
+    assert seen_frames[0] == 3
+
+    # 3) _pick_ce_by_id_for_slot with allow_steal_confirm=False refuses transfer popup & returns not_found
+    from backend.core.engine.team_builder import BoxMatch, BoxSearchOutcome
+
+    f_box = np.full((1080, 1920, 3), 35, dtype=np.uint8)
+    driver2 = _ScriptedDriver([f_box, f_box, f0])
+    builder2 = TeamFormationBuilder(driver2, cache)
+    monkeypatch.setattr(builder2.team_vision, "_get_ce_box_template_paths", lambda _cid: ({"0": Path("x")}, True))
+    monkeypatch.setattr(builder2, "_wait_leave_team_screen", lambda _t: f_box)
+    monkeypatch.setattr(builder2, "_wait_for_team_screen", lambda _t: f0)
+    monkeypatch.setattr(builder2, "_scroll_box_to_top", lambda _cfg, is_ce=True: None)
+    monkeypatch.setattr(
+        builder2.team_vision,
+        "find_ce_in_box",
+        lambda _f, _cid, **_kw: BoxSearchOutcome(
+            match=BoxMatch(click_pos=(500, 650), rect=(400, 550, 600, 750), score=0.95, variant_key="0")
+        ),
+    )
+    monkeypatch.setattr(
+        builder2.team_vision,
+        "detect_confirm_yes_button",
+        lambda _f: (1255, 845),  # Transfer confirmation dialog popped up!
+    )
+    monkeypatch.setattr(builder2.team_vision, "detect_party_modal_cancel_button", lambda _f: (664, 845))
+
+    res = builder2._pick_ce_by_id_for_slot(
+        2,
+        9409320,
+        "流转的剑圣",
+        require_mlb=True,
+        cfg=TeamSyncConfig(action_delay_sec=0.01, screen_wait_timeout_sec=1.0),
+        skip_filter=True,
+        alert_on_missing=False,
+        exclude_in_party=True,
+        allow_steal_confirm=False,
+    )
+    assert res == "not_found"
+    # Verify it tapped Cancel (664, 845) instead of Yes (1255, 845)!
+    assert (1255, 845) not in driver2.taps
+    assert (664, 845) in driver2.taps
+
+
+def test_sync_optimal_bond_ces_grand_duel_p0_p1_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0+P1: Live Grand Duel optimization protects Grand carousel CEs & jointly solves 0-COST Grand Reward slot."""
+    from backend.core.engine.bond_ce import ScannedOwnedCe
+
+    cache = AtlasCacheStore(tmp_path / "idx.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    f_team = _make_team_frame(mapper, support_slot=1)
+    f_box = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    driver = _ScriptedDriver([f_team, f_box, f_team, f_team])
+    builder = TeamFormationBuilder(driver, cache)
+
+    # Seed Saber metadata for slot 0 (Grand) and slot 2 (Normal)
+    cache.upsert_entity(
+        "servant",
+        100100,
+        "JP",
+        {"id": 100100, "name": "アルトリア", "className": "saber", "cost": 16, "traits": [{"id": 100}, {"id": 300}, {"id": 303}, {"id": 2858}]},
+    )
+    cache.upsert_entity(
+        "servant",
+        100200,
+        "JP",
+        {"id": 100200, "name": "ネロ", "className": "saber", "cost": 12, "traits": [{"id": 100}, {"id": 301}, {"id": 2858}]},
+    )
+
+    monkeypatch.setattr(builder, "_wait_for_team_screen", lambda _t: f_team)
+    monkeypatch.setattr(builder, "_wait_leave_team_screen", lambda _t: f_box)
+    monkeypatch.setattr(builder.battle_vision, "is_team_slot_loaded", lambda _f, s: s in (0, 1, 2))
+    monkeypatch.setattr(
+        builder.team_vision, "read_total_cost", lambda _f, on_box_screen=False: (103, 115)
+    )  # 12 COST remaining!
+    monkeypatch.setattr(builder.team_vision, "is_team_ce_slot_equipped", lambda _f, s: s == 0)
+    monkeypatch.setattr(builder, "_apply_bond_ce_box_filter", lambda _cfg: True)
+    monkeypatch.setattr(
+        builder,
+        "_scan_owned_bond_ces_in_box",
+        lambda _cat, _cfg, bond_filter_applied=True: [
+            ScannedOwnedCe(9409320, is_mlb=True),  # 流转的剑圣 (Saber +20%, Pure ATK 2000)
+            ScannedOwnedCe(9401970, is_mlb=True),  # 午餐 (+10%, Balanced)
+            ScannedOwnedCe(9403520, is_mlb=True),  # 午茶 (+5%, Pure HP)
+        ],
+    )
+    # Grand slot 0 modal inspection returns empty (fallback to carousel) for Case 1 & 2
+    monkeypatch.setattr(
+        builder,
+        "_inspect_grand_slot_via_modal",
+        lambda _slot, _cids, _cfg: ({}, None),
+    )
+    # Grand slot 0 live carousel already shows 流转的剑圣 (9409320)
+    monkeypatch.setattr(
+        builder,
+        "_sample_grand_slot_ces",
+        lambda frame, slot, _cids, _cfg, **_kw: ({9409320} if slot == 0 else set(), frame),
+    )
+
+    picked_calls: list[tuple[int, int, bool, bool]] = []
+    grand_picked_calls: list[tuple[int, str, int]] = []
+
+    def _rec_pick(slot: int, ce_id: int, _name: str, **kw: object) -> str:
+        picked_calls.append(
+            (slot, ce_id, bool(kw.get("exclude_in_party")), bool(kw.get("allow_steal_confirm", True)))
+        )
+        return "ok"
+
+    def _rec_grand_pick(slot: int, sub_slot: str, ce_id: int, _name: str, **_kw: object) -> str:
+        grand_picked_calls.append((slot, sub_slot, ce_id))
+        return "ok"
+
+    monkeypatch.setattr(builder, "_pick_ce_by_id_for_slot", _rec_pick)
+    monkeypatch.setattr(builder, "_pick_grand_sub_ce_by_id", _rec_grand_pick)
+
+    plan = BattlePlan(
+        plan_id="p-grand-live",
+        name="剑阶戴冠战",
+        server="JP",
+        team=[
+            TeamMember(slot=0, svt_id=100100, name_cn="冠位呆毛", is_grand=True, ce_id=9400140),
+            TeamMember(slot=1, svt_id=100100, name_cn="助战冠位", is_support=True, is_grand=True),
+            TeamMember(slot=2, svt_id=100200, name_cn="尼禄", ce_id=None, check_ce=False),
+        ],
+    )
+    own_by_slot = {m.slot: m for m in plan.team if not m.is_support}
+
+    # Case 1: Grand Reward slot 0 NOT optimized -> carousel CE 9409320 is protected & excluded!
+    # Normal slot 2 must pick Lunchtime (9401970), never stealing 9409320!
+    ok1, assigned1, grand_rew1, _ = builder._sync_optimal_bond_ces(
+        plan,
+        TeamSyncConfig(
+            auto_bond_ce=True,
+            bond_ce_slots=[2],
+            bond_grand_reward_slots=[],
+            bond_include_4star=False,
+            action_delay_sec=0.01,
+        ),
+        game_support_slot=1,
+        target_slots=[2],
+        grand_slots={0},
+        grand_reward_slots=[],
+        own_by_slot=own_by_slot,
+        step_idx=0,
+        total_steps=5,
+    )
+    assert ok1 is True
+    assert assigned1 == {2: (9401970, "迦勒底午餐时光")}
+    assert grand_rew1 == {}
+    assert all(call[0] != 0 for call in picked_calls)  # Never taps Grand slot 0!
+
+    # Case 2: Grand Reward slot 0 IS optimized (0 COST) + already equipped on live carousel -> skips re-equip!
+    picked_calls.clear()
+    grand_picked_calls.clear()
+    ok2, assigned2, grand_rew2, _ = builder._sync_optimal_bond_ces(
+        plan,
+        TeamSyncConfig(
+            auto_bond_ce=True,
+            bond_ce_slots=[2],
+            bond_grand_reward_slots=[0],
+            bond_atk_priority_slots=[0],
+            bond_include_4star=False,
+            action_delay_sec=0.01,
+        ),
+        game_support_slot=1,
+        target_slots=[2],
+        grand_slots={0},
+        grand_reward_slots=[0],
+        own_by_slot=own_by_slot,
+        step_idx=0,
+        total_steps=5,
+    )
+    assert ok2 is True
+    assert assigned2 == {2: (9401970, "迦勒底午餐时光")}
+    assert grand_rew2 == {0: (9409320, "流转的剑圣")}
+    assert grand_picked_calls == []  # Already worn -> skipped cleanly!
+    opt_dict = builder.status().bond_optimization
+    assert opt_dict is not None
+    assert opt_dict["total_ce_cost"] == 12
+    assert len(opt_dict["grand_reward_hints"]) == 1
+    assert opt_dict["grand_reward_hints"][0]["ce_id"] == 9409320
+    assert opt_dict["grand_reward_hints"][0]["already_equipped"] is True
+
+    # Case 3 (P2): Grand Reward slot 0 currently holds a different CE (9403520 Teatime) via modal ->
+    # auto-equips optimal 9409320 into Grand 'reward' sub-slot via _pick_grand_sub_ce_by_id!
+    picked_calls.clear()
+    grand_picked_calls.clear()
+    monkeypatch.setattr(
+        builder,
+        "_inspect_grand_slot_via_modal",
+        lambda slot, _cids, _cfg: (
+            {
+                "normal": (9400140, True, True),
+                "bond": (None, False, False),
+                "reward": (9403520, True, True),
+            },
+            f_team,
+        )
+        if slot == 0
+        else ({}, None),
+    )
+    ok3, assigned3, grand_rew3, _ = builder._sync_optimal_bond_ces(
+        plan,
+        TeamSyncConfig(
+            auto_bond_ce=True,
+            bond_ce_slots=[2],
+            bond_grand_reward_slots=[0],
+            bond_atk_priority_slots=[0],
+            bond_include_4star=False,
+            action_delay_sec=0.01,
+        ),
+        game_support_slot=1,
+        target_slots=[2],
+        grand_slots={0},
+        grand_reward_slots=[0],
+        own_by_slot=own_by_slot,
+        step_idx=0,
+        total_steps=5,
+    )
+    assert ok3 is True
+    assert assigned3 == {2: (9401970, "迦勒底午餐时光")}
+    assert grand_rew3 == {0: (9409320, "流转的剑圣")}
+    assert grand_picked_calls == [(0, "reward", 9409320)]
+    opt_dict3 = builder.status().bond_optimization
+    assert opt_dict3 is not None
+    assert opt_dict3["grand_reward_hints"][0]["auto_equipped"] is True
+
+
+def test_grand_duel_p2_relocation_modal_vision_and_sub_ce_pick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: Live Grand Servant safe relocation + 3-CE modal recognition + _pick_grand_sub_ce_by_id."""
+    from backend.core.engine.team_builder import BoxMatch, BoxSearchOutcome
+    from backend.core.vision.ocr import LocalOcrEngine
+
+    cache = AtlasCacheStore(tmp_path / "idx.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP", screen_size=(1920, 1080))
+    vision = TeamVision(mapper, cache)
+
+    # 1) Grand safe relocation: live Grand at Slot 1 (not Eresh) moves to empty Slot 5 first!
+    plan = BattlePlan(
+        plan_id="p-grand-reloc",
+        name="Extra II 戴冠战",
+        server="JP",
+        team=[
+            TeamMember(slot=0, svt_id=2800100, name_cn="奥伯龙", is_support=True),
+            TeamMember(slot=1, svt_id=3300200, name_cn="兽埃列什", ce_id=None),
+            TeamMember(
+                slot=2,
+                svt_id=4000100,
+                name_cn="奥尔加玛丽",
+                is_grand=True,
+                ce_id=9403990,
+                check_ce=True,
+            ),
+        ],
+    )
+    sync_plan = build_team_sync_plan(
+        plan,
+        TeamSyncConfig(sync_ce=True, action_delay_sec=0.01),
+        game_support_slot=0,
+        current_slots_svt={0: None, 1: None, 2: None, 3: None, 4: None, 5: None},
+        current_slots_loaded={0: True, 1: True, 2: True, 3: True, 4: True, 5: False},
+        current_ce_ok={},
+        current_mc_ok=True,
+        grand_slots={1},  # Account's live Grand is Typhon at Slot 1 (not Olga Marie at Slot 2!)
+    )
+    assert isinstance(sync_plan, TeamSyncPlan)
+    assert sync_plan.party_swaps == [(1, 5)]  # Relocates live Grand from Slot 1 -> empty Slot 5
+    assert [s for s, _ in sync_plan.servants_to_pick] == [1, 2]
+    # Because Slot 2 is NOT live Grand on this account, Olga's CE goes to normal ces_to_pick!
+    assert [s for s, _ in sync_plan.ces_to_pick] == [2]
+    assert sync_plan.grand_ces_to_pick == []
+
+    # 2) TeamVision Grand 3-CE modal recognition (OCR labels + equip_face + cyan NP50% badge)
+    f_modal = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+    ef_path = _write_synthetic_patch(tmp_path / "ef_9401970.png", seed=1970, size=(150, 68))
+    cache.upsert_asset("equip", 9401970, "equip_face", "ef_0", "http://x/ef", ef_path)
+    ef_img = load_image(ef_path)
+    assert ef_img is not None
+    scaled_ef = cv2.resize(ef_img, (283, 126), interpolation=cv2.INTER_AREA)
+    # Paint reward card [1193..1476, 402..528] and cyan NP50% badge on bond card [819..1102, 402..528]
+    f_modal[402:528, 1193:1476] = scaled_ef
+    f_modal[405:465, 825:895] = (235, 210, 40)  # cyan-blue in BGR
+
+    monkeypatch.setattr(LocalOcrEngine, "is_available", classmethod(lambda cls, server="JP": True))
+    monkeypatch.setattr(
+        LocalOcrEngine,
+        "read_boxes",
+        classmethod(
+            lambda cls, img, server="JP": [
+                ("通常礼装", (80, 20, 240, 60), 0.99),
+                ("件礼装", (470, 20, 600, 60), 0.95),
+                ("報動アップ礼装", (770, 20, 1050, 60), 0.96),
+            ]
+        ),
+    )
+    assert vision.is_grand_ce_modal_open(f_modal) is True
+    assert vision.is_grand_modal_slot_equipped(f_modal, "reward") is True
+    assert vision.is_grand_modal_slot_equipped(f_modal, "normal") is False
+    assert vision.is_grand_modal_bond_np50_active(f_modal) is True
+    assert vision.detect_grand_modal_ce_id(f_modal, "reward", [9401970]) == 9401970
+
+    # 3) _pick_grand_sub_ce_by_id end-to-end: open modal -> reward sub-box -> pick -> decide -> commit
+    f_team = _make_team_frame(mapper, support_slot=0)
+    f_sub = np.full((1080, 1920, 3), 38, dtype=np.uint8)
+    state = {"phase": "team"}
+
+    class _ModalDriver(_ScriptedDriver):
+        def capture(self) -> np.ndarray:
+            if state["phase"] == "modal":
+                return f_modal
+            if state["phase"] == "sub":
+                return f_sub
+            return f_team
+
+        def tap(self, x: int, y: int) -> None:
+            super().tap(x, y)
+            if state["phase"] == "team":
+                state["phase"] = "modal"
+            elif state["phase"] == "modal" and abs(x - 1335) < 60:
+                state["phase"] = "sub"
+            elif state["phase"] == "sub" and abs(x - 1700) < 80:
+                state["phase"] = "modal"
+            elif state["phase"] == "modal" and abs(x - 1260) < 80:
+                state["phase"] = "team"
+
+    driver = _ModalDriver([f_team])
+    builder = TeamFormationBuilder(driver, cache)
+    monkeypatch.setattr(builder.team_vision, "is_grand_ce_modal_open", lambda fr: fr is f_modal)
+    monkeypatch.setattr(builder.team_vision, "detect_grand_modal_ce_id", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        builder.team_vision, "_get_ce_box_template_paths", lambda _cid: ({"0": ef_path}, True)
+    )
+    monkeypatch.setattr(builder, "_scroll_box_to_top", lambda _cfg, is_ce=True: None)
+    monkeypatch.setattr(
+        builder.team_vision,
+        "find_ce_in_box",
+        lambda _f, _cid, **_kw: BoxSearchOutcome(
+            match=BoxMatch(click_pos=(420, 680), rect=(320, 580, 520, 780), score=0.96, variant_key="0")
+        ),
+    )
+    monkeypatch.setattr(builder.team_vision, "detect_confirm_yes_button", lambda _f: None)
+    monkeypatch.setattr(
+        builder.team_vision,
+        "detect_button_point",
+        lambda _f, _pk, _rk, **_kw: (1700, 455),
+    )
+
+    res = builder._pick_grand_sub_ce_by_id(
+        5,
+        "reward",
+        9401970,
+        "迦勒底午餐时光",
+        require_mlb=True,
+        cfg=TeamSyncConfig(action_delay_sec=0.01, screen_wait_timeout_sec=1.0),
+        skip_filter=True,
+        alert_on_missing=False,
+    )
+    assert res == "ok"
+    assert state["phase"] == "team"
+    # Verify exact sequence: tap team slot 5 CE -> tap reward (1335,465) -> tap card (420,680) -> decide (1700,455) -> modal confirm (1260,845)
+    assert (1335, 465) in driver.taps
+    assert (420, 680) in driver.taps
+    assert (1700, 455) in driver.taps
+    assert (1260, 845) in driver.taps

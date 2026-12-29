@@ -30,7 +30,11 @@ from backend.core.engine.bond_ce import (
     optimize_bond_ces,
     resolve_plan_base_bond,
 )
-from backend.core.laplace import LaplaceDecodeError, recompute_assist_and_team_check
+from backend.core.laplace import (
+    LaplaceDecodeError,
+    normalize_grand_duel_support_slot,
+    recompute_assist_and_team_check,
+)
 from backend.core.laplace.models import BattlePlan, CardMissPolicy
 from backend.core.plan_store import PersistedSettings, PlanSummary
 from backend.core.updater import check_github_update
@@ -96,8 +100,10 @@ class StartTeamSyncRequest(BaseModel):
     use_box_filter: bool = True
     auto_bond_ce: bool | None = None
     bond_ce_slots: list[int] | None = None
+    bond_grand_reward_slots: list[int] | None = None
     bond_full_slots: list[int] | None = None
     bond_atk_priority_slots: list[int] | None = None
+    bond_excluded_ce_ids: list[int] | None = None
     bond_prefer_frontline_atk: bool | None = None
     bond_include_4star: bool | None = None
     bond_base_points: int | None = None
@@ -107,8 +113,10 @@ class StartTeamSyncRequest(BaseModel):
 class BondCePreviewRequest(BaseModel):
     plan_id: str = Field(min_length=1)
     bond_ce_slots: list[int] = Field(default_factory=list)
+    bond_grand_reward_slots: list[int] = Field(default_factory=list)
     bond_full_slots: list[int] = Field(default_factory=list)
     bond_atk_priority_slots: list[int] = Field(default_factory=list)
+    bond_excluded_ce_ids: list[int] = Field(default_factory=list)
     bond_prefer_frontline_atk: bool = True
     bond_include_4star: bool = True
     bond_base_points: int | None = Field(default=None, ge=0, le=50000)
@@ -503,6 +511,9 @@ def create_app(
         plan = ctx.plan_store.get(req.plan_id)
         if plan is None:
             raise HTTPException(status_code=404, detail=f"未找到剧本 '{req.plan_id}'")
+        plan, swapped_from = normalize_grand_duel_support_slot(plan)
+        if swapped_from is not None:
+            plan = ctx.plan_store.save(plan)
         ctx.monitor_hub.bind_loop(asyncio.get_running_loop())
         run_cfg = RunConfig(
             target_runs=req.target_runs,
@@ -531,6 +542,19 @@ def create_app(
         plan = ctx.plan_store.get(req.plan_id)
         if plan is None:
             raise HTTPException(status_code=404, detail=f"未找到剧本 '{req.plan_id}'")
+
+        plan, swapped_from = normalize_grand_duel_support_slot(plan)
+        swap_map = {0: swapped_from, swapped_from: 0} if swapped_from is not None else {}
+
+        def _remap_req_slots(vals: list[int] | None) -> list[int] | None:
+            if vals is None or not swap_map:
+                return vals
+            return [swap_map.get(s, s) for s in vals]
+
+        req_bond_slots = _remap_req_slots(req.bond_ce_slots)
+        req_bond_grand_reward_slots = _remap_req_slots(req.bond_grand_reward_slots)
+        req_bond_full_slots = _remap_req_slots(req.bond_full_slots)
+        req_bond_atk_prio_slots = _remap_req_slots(req.bond_atk_priority_slots)
 
         # Merge request overrides onto the plan's persisted auto_team config and save back locally
         stored_cfg = plan.auto_team
@@ -563,7 +587,18 @@ def create_app(
             {
                 s
                 for s in (
-                    req.bond_ce_slots if req.bond_ce_slots is not None else stored_cfg.bond_ce_slots
+                    req_bond_slots if req_bond_slots is not None else stored_cfg.bond_ce_slots
+                )
+                if 0 <= s < 6
+            }
+        )
+        eff_bond_grand_reward_slots = sorted(
+            {
+                s
+                for s in (
+                    req_bond_grand_reward_slots
+                    if req_bond_grand_reward_slots is not None
+                    else stored_cfg.bond_grand_reward_slots
                 )
                 if 0 <= s < 6
             }
@@ -572,8 +607,8 @@ def create_app(
             {
                 s
                 for s in (
-                    req.bond_full_slots
-                    if req.bond_full_slots is not None
+                    req_bond_full_slots
+                    if req_bond_full_slots is not None
                     else stored_cfg.bond_full_slots
                 )
                 if 0 <= s < 6
@@ -583,11 +618,22 @@ def create_app(
             {
                 s
                 for s in (
-                    req.bond_atk_priority_slots
-                    if req.bond_atk_priority_slots is not None
+                    req_bond_atk_prio_slots
+                    if req_bond_atk_prio_slots is not None
                     else stored_cfg.bond_atk_priority_slots
                 )
                 if 0 <= s < 6
+            }
+        )
+        eff_bond_excluded_ce_ids = sorted(
+            {
+                int(cid)
+                for cid in (
+                    req.bond_excluded_ce_ids
+                    if req.bond_excluded_ce_ids is not None
+                    else stored_cfg.bond_excluded_ce_ids
+                )
+                if int(cid) > 0
             }
         )
         eff_bond_frontline_atk = (
@@ -623,11 +669,11 @@ def create_app(
                 preserve_policies=True,
             )
 
-        # Keep pre-battle CE check consistent for slots explicitly slated for bond CE replacement
+        # Keep pre-battle CE check consistent for non-grand slots explicitly slated for bond CE replacement
         if eff_auto_bond_ce and eff_bond_slots:
             bond_slot_set = set(eff_bond_slots)
             for m in plan.team:
-                if not m.is_support and m.slot in bond_slot_set and m.check_ce:
+                if not m.is_support and not m.is_grand and m.slot in bond_slot_set and m.check_ce:
                     m.check_ce = False
 
         plan.auto_team = plan.auto_team.model_copy(
@@ -640,8 +686,10 @@ def create_app(
                 "keep_empty_slot_servants": eff_keep_empty,
                 "auto_bond_ce": eff_auto_bond_ce,
                 "bond_ce_slots": eff_bond_slots,
+                "bond_grand_reward_slots": eff_bond_grand_reward_slots,
                 "bond_full_slots": eff_bond_full,
                 "bond_atk_priority_slots": eff_bond_atk_prio,
+                "bond_excluded_ce_ids": eff_bond_excluded_ce_ids,
                 "bond_prefer_frontline_atk": eff_bond_frontline_atk,
                 "bond_include_4star": eff_bond_include_4star,
                 "bond_base_points": eff_bond_base,
@@ -651,7 +699,7 @@ def create_app(
         plan = ctx.plan_store.save(plan)
 
         # Ensure permanent bond CE catalog, equip_face templates & servant directory are cached
-        if eff_auto_bond_ce and eff_bond_slots:
+        if eff_auto_bond_ce and (eff_bond_slots or eff_bond_grand_reward_slots):
             atlas_svc = ctx.atlas_service()
             try:
                 await asyncio.gather(
@@ -680,8 +728,10 @@ def create_app(
             use_box_filter=req.use_box_filter,
             auto_bond_ce=eff_auto_bond_ce,
             bond_ce_slots=eff_bond_slots,
+            bond_grand_reward_slots=eff_bond_grand_reward_slots,
             bond_full_slots=eff_bond_full,
             bond_atk_priority_slots=eff_bond_atk_prio,
+            bond_excluded_ce_ids=eff_bond_excluded_ce_ids,
             bond_prefer_frontline_atk=eff_bond_frontline_atk,
             bond_include_4star=eff_bond_include_4star,
             bond_base_points=eff_bond_base,
@@ -738,12 +788,26 @@ def create_app(
             directory=directory,
             include_uninspected_empty_slots=plan.auto_team.keep_empty_slot_servants,
         )
-        replaced_set = {s for s in req.bond_ce_slots if 0 <= s < 6 and s != support_slot}
-        excluded_ce_ids = [
-            m.ce_id
-            for m in plan.team
-            if not m.is_support and m.slot not in replaced_set and m.ce_id is not None
-        ]
+        grand_slot_set = {m.slot for m in plan.team if m.is_grand and not m.is_support}
+        replaced_set = {
+            s for s in req.bond_ce_slots if 0 <= s < 6 and s != support_slot
+        }
+        grand_reward_set = {
+            s
+            for s in req.bond_grand_reward_slots
+            if 0 <= s < 6 and s != support_slot and s in grand_slot_set
+        }
+        excluded_ce_ids: list[int] = []
+        for m in plan.team:
+            if m.is_support:
+                continue
+            if m.slot not in replaced_set and m.ce_id is not None:
+                excluded_ce_ids.append(m.ce_id)
+            if m.is_grand:
+                if m.bond_ce_id is not None:
+                    excluded_ce_ids.append(m.bond_ce_id)
+                if m.slot not in grand_reward_set and m.reward_ce_id is not None:
+                    excluded_ce_ids.append(m.reward_ce_id)
 
         base_bond = resolve_plan_base_bond(
             plan,
@@ -767,7 +831,9 @@ def create_app(
             sorted(replaced_set),
             owned_pool,
             catalog,
+            grand_reward_slots=sorted(grand_reward_set),
             excluded_ce_ids=excluded_ce_ids,
+            blacklisted_ce_ids=req.bond_excluded_ce_ids,
             available_cost_budget=available_budget,
             base_bond=base_bond,
             atk_priority_slots=req.bond_atk_priority_slots,
@@ -780,6 +846,13 @@ def create_app(
             faces = atlas.cache.list_entity_assets("equip", int(item["ce_id"]), "equip_face")
             face_path = next(iter(faces.values()), None)
             item["ce_asset"] = ctx.to_asset_url(str(face_path)) if face_path else None
+        payload["excluded_ces"] = [
+            {
+                "ce_id": int(cid),
+                "ce_name": catalog[int(cid)].display_name if int(cid) in catalog else f"#{cid}",
+            }
+            for cid in sorted({int(c) for c in req.bond_excluded_ce_ids if int(c) > 0})
+        ]
         payload["quest_bond"] = plan.quest.bond if plan.quest else None
         return payload
 

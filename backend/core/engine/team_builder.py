@@ -52,6 +52,7 @@ SupportPolicy = Literal["keep", "self_replace"]
 PostSyncAction = Literal["stop_and_notify", "start_battle"]
 TeamSyncState = Literal["idle", "running", "stopping", "finished", "paused_alert", "error"]
 BoxKind = Literal["servant", "ce", "mc", "unknown"]
+GrandCeSubSlot = Literal["normal", "bond", "reward"]
 
 CLASS_FILTER_LABELS_CN: dict[str, str] = {
     "saber": "剑阶",
@@ -148,8 +149,10 @@ class TeamSyncConfig:
     # Automatic optimal bond CE replacement settings
     auto_bond_ce: bool = False
     bond_ce_slots: list[int] = field(default_factory=list)
+    bond_grand_reward_slots: list[int] = field(default_factory=list)
     bond_full_slots: list[int] = field(default_factory=list)
     bond_atk_priority_slots: list[int] = field(default_factory=list)
+    bond_excluded_ce_ids: list[int] = field(default_factory=list)
     bond_prefer_frontline_atk: bool = True
     bond_include_4star: bool = True
     bond_base_points: int | None = None
@@ -212,6 +215,10 @@ class TeamSyncPlan:
     party_swaps: list[tuple[int, int]] = field(default_factory=list)
     servants_to_pick: list[tuple[int, TeamMember]] = field(default_factory=list)
     ces_to_pick: list[tuple[int, TeamMember]] = field(default_factory=list)
+    grand_ces_to_pick: list[tuple[int, GrandCeSubSlot, int, str, bool]] = field(
+        default_factory=list
+    )
+    unmatched_grand_ces: list[tuple[int, TeamMember]] = field(default_factory=list)
     need_mc_sync: bool = False
 
     @property
@@ -221,6 +228,7 @@ class TeamSyncPlan:
             + len(self.party_swaps)
             + len(self.servants_to_pick)
             + len(self.ces_to_pick)
+            + len(self.grand_ces_to_pick)
             + (1 if self.need_mc_sync else 0)
         )
 
@@ -338,6 +346,8 @@ def build_team_sync_plan(
     current_slots_loaded: dict[int, bool],
     current_ce_ok: dict[int, bool],
     current_mc_ok: bool,
+    grand_slots: set[int] | None = None,
+    current_grand_sub_ces: dict[int, dict[GrandCeSubSlot, int | None]] | None = None,
 ) -> TeamSyncPlan | TeamSyncPrecheckError:
     """Compute minimal, conflict-free operations to transform the live team into `plan`."""
     precheck_err = validate_support_slot_precheck(plan, cfg, game_support_slot)
@@ -346,6 +356,12 @@ def build_team_sync_plan(
 
     _, own_by_slot = resolve_target_own_members(plan, cfg.support_policy)
     locked_sup = game_support_slot
+    if grand_slots is not None:
+        grand_slot_set: set[int] = {
+            s for s in grand_slots if 0 <= s < 6 and s != locked_sup
+        }
+    else:
+        grand_slot_set = {s for s, m in own_by_slot.items() if m.is_grand and s != locked_sup}
 
     # Simulated mutable view of in-game slot servant IDs while planning swaps & removals
     sim_svt: dict[int, int | None] = {s: current_slots_svt.get(s) for s in range(6)}
@@ -375,13 +391,57 @@ def build_team_sync_plan(
                 sim_loaded[target_slot],
                 sim_loaded[donor_slot],
             )
+            # Track live Grand Servant slot if swapped
+            in_d = donor_slot in grand_slot_set
+            in_t = target_slot in grand_slot_set
+            if in_d != in_t:
+                if in_d:
+                    grand_slot_set.discard(donor_slot)
+                    grand_slot_set.add(target_slot)
+                else:
+                    grand_slot_set.discard(target_slot)
+                    grand_slot_set.add(donor_slot)
+
+    # 1.5) Grand Duel safe relocation: if a live mandatory Grand Servant sits in a slot needed by
+    # a different plan servant, swap the Grand Servant into a safe non-plan backline slot first
+    # so Servant Box picking never attempts to remove/overwrite the mandatory Grand Servant!
+    for g_slot in sorted(grand_slot_set):
+        req_member = own_by_slot.get(g_slot)
+        if req_member is None or sim_svt.get(g_slot) == req_member.svt_id:
+            continue
+        park_candidates = [
+            s
+            for s in range(6)
+            if s != locked_sup and s not in own_by_slot and s not in grand_slot_set
+        ]
+        if not park_candidates:
+            svt_name = req_member.name_cn or req_member.name or f"ID {req_member.svt_id}"
+            return TeamSyncPrecheckError(
+                reason="auto_team_grand_slot_conflict",
+                title="冠位从者占用目标槽位且无后排空位可避让",
+                detail=(
+                    f"当前账号的冠位从者正位于 {g_slot + 1} 号位（戴冠战队伍必须保留自出冠位从者），\n"
+                    f"但剧本同时指定了 1~5 号位全部由其他从者占满（{g_slot + 1} 号位要求「{svt_name}」），"
+                    "没有多余后排槽位可安全停放本账号冠位从者。\n"
+                    "请先在游戏内调整冠位人选，或留出 1 个非剧本槽位后再试。"
+                ),
+            )
+        # Prefer an empty slot first, otherwise the rightmost backline slot
+        park_candidates.sort(key=lambda s: (sim_loaded.get(s, False), -s))
+        park_slot = park_candidates[0]
+        party_swaps.append((g_slot, park_slot))
+        sim_svt[g_slot], sim_svt[park_slot] = sim_svt[park_slot], sim_svt[g_slot]
+        sim_loaded[g_slot], sim_loaded[park_slot] = sim_loaded[park_slot], sim_loaded[g_slot]
+        grand_slot_set.discard(g_slot)
+        grand_slot_set.add(park_slot)
 
     # 2) By default preserve servants occupying plan-empty slots (commonly used for bond farming);
     # only remove them if the caller explicitly disables `keep_empty_slot_servants`.
+    # Never attempt to remove a live Grand Servant (required in Grand Duel parties).
     slots_to_remove: list[int] = []
     if not cfg.keep_empty_slot_servants:
         for slot in range(6):
-            if slot == locked_sup:
+            if slot == locked_sup or slot in grand_slot_set:
                 continue
             if slot not in own_by_slot and sim_loaded.get(slot, False):
                 slots_to_remove.append(slot)
@@ -396,19 +456,100 @@ def build_team_sync_plan(
         if sim_svt.get(slot) != member.svt_id:
             servants_to_pick.append((slot, member))
 
-    # 4) Sync Craft Essences (if enabled); skip slots slated for automatic bond CE optimization
+    # 4) Sync Craft Essences (if enabled); skip slots slated for automatic bond CE optimization.
+    # Normal slots use `ces_to_pick`; Grand 3-CE slots use `grand_ces_to_pick` (normal/bond/reward).
     bond_target_set: set[int] = (
         {s for s in cfg.bond_ce_slots if 0 <= s < 6 and s != locked_sup}
         if cfg.auto_bond_ce
         else set()
     )
+    grand_reward_target_set: set[int] = (
+        {s for s in cfg.bond_grand_reward_slots if 0 <= s < 6 and s != locked_sup}
+        if cfg.auto_bond_ce
+        else set()
+    )
     ces_to_pick: list[tuple[int, TeamMember]] = []
+    grand_ces_to_pick: list[tuple[int, GrandCeSubSlot, int, str, bool]] = []
+    unmatched_grand_ces: list[tuple[int, TeamMember]] = []
     if cfg.sync_ce:
         picked_svt_slots = {s for s, _ in servants_to_pick}
         for slot in sorted(own_by_slot.keys()):
+            member = own_by_slot[slot]
+            if slot in grand_slot_set:
+                sub_map = (current_grand_sub_ces or {}).get(slot, {})
+                # 4a) Grand Normal CE (`通常礼装`)
+                if (
+                    slot not in bond_target_set
+                    and member.ce_id is not None
+                    and (not cfg.respect_member_ce_toggle or member.check_ce)
+                ):
+                    norm_ok = (
+                        slot not in swapped_slots
+                        and slot not in picked_svt_slots
+                        and (
+                            sub_map.get("normal") == member.ce_id
+                            if "normal" in sub_map
+                            else current_ce_ok.get(slot, False)
+                        )
+                    )
+                    if not norm_ok:
+                        ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
+                        grand_ces_to_pick.append(
+                            (
+                                slot,
+                                "normal",
+                                member.ce_id,
+                                ce_name,
+                                bool(cfg.require_mlb_ce and member.ce_limit_break),
+                            )
+                        )
+                # 4b) Grand Bond 10 CE (`絆礼装`)
+                if (
+                    member.bond_ce_id is not None
+                    and (not cfg.respect_member_ce_toggle or member.check_bond_ce)
+                ):
+                    bond_ok = (
+                        slot not in swapped_slots
+                        and slot not in picked_svt_slots
+                        and sub_map.get("bond") == member.bond_ce_id
+                    )
+                    if not bond_ok:
+                        bond_name = (
+                            member.bond_ce_name_cn
+                            or member.bond_ce_name
+                            or f"ID {member.bond_ce_id}"
+                        )
+                        grand_ces_to_pick.append((slot, "bond", member.bond_ce_id, bond_name, False))
+                # 4c) Grand Reward-Up CE (`報酬アップ礼装`)
+                if (
+                    slot not in grand_reward_target_set
+                    and member.reward_ce_id is not None
+                    and (not cfg.respect_member_ce_toggle or member.check_reward_ce)
+                ):
+                    rew_ok = (
+                        slot not in swapped_slots
+                        and slot not in picked_svt_slots
+                        and sub_map.get("reward") == member.reward_ce_id
+                    )
+                    if not rew_ok:
+                        rew_name = (
+                            member.reward_ce_name_cn
+                            or member.reward_ce_name
+                            or f"ID {member.reward_ce_id}"
+                        )
+                        grand_ces_to_pick.append(
+                            (
+                                slot,
+                                "reward",
+                                member.reward_ce_id,
+                                rew_name,
+                                bool(cfg.require_mlb_ce and member.reward_ce_limit_break),
+                            )
+                        )
+                continue
+
             if slot in bond_target_set:
                 continue
-            member = own_by_slot[slot]
             if member.ce_id is None:
                 continue
             if cfg.respect_member_ce_toggle and not member.check_ce:
@@ -438,6 +579,8 @@ def build_team_sync_plan(
         party_swaps=party_swaps,
         servants_to_pick=servants_to_pick,
         ces_to_pick=ces_to_pick,
+        grand_ces_to_pick=grand_ces_to_pick,
+        unmatched_grand_ces=unmatched_grand_ces,
         need_mc_sync=need_mc_sync,
     )
 
@@ -1153,10 +1296,6 @@ class TeamVision:
                         )
                         if best_match is None or _ce_rank(cand) > _ce_rank(best_match):
                             best_match = cand
-                if best_match is not None and best_match.score >= 0.88:
-                    break
-            if best_match is not None and best_match.score >= 0.88:
-                break
                 if (
                     best_match is not None
                     and not best_match.is_in_party
@@ -1171,6 +1310,55 @@ class TeamVision:
                 and best_match.score >= 0.85
             ):
                 break
+
+        # Fallback for normal-slot transfers when an equipped CE's middle band is occluded by
+        # FGO's black '装備中 <Servant>' banner (y=0.38..0.64): match the uncovered upper strip!
+        if best_match is None and not exclude_in_party and is_box_face:
+            for variant_key, path in ce_paths.items():
+                tpl = load_image(path)
+                if tpl is None:
+                    continue
+                th, tw = tpl.shape[:2]
+                upper = tpl[int(th * 0.16) : int(th * 0.38), int(tw * 0.14) : int(tw * 0.88)]
+                for sc in (1.85, 1.65, 2.00):
+                    hits = match_template_all(
+                        grid_roi,
+                        upper,
+                        threshold=max(0.76, threshold),
+                        scale=base_scale * sc,
+                        max_hits=4,
+                    )
+                    for score, local_rect in hits:
+                        abs_rect = _offset_rect(grid_rect, local_rect)
+                        patch = crop_roi(frame, abs_rect)
+                        color_sim = ce_color_similarity(patch, upper, allow_dimmed=True)
+                        combined = 0.55 * float(score) + 0.45 * color_sim
+                        outcome.best_raw_score = max(outcome.best_raw_score, combined)
+                        if color_sim < 0.72 or combined < 0.78:
+                            continue
+                        # Reconstruct card center below the upper strip
+                        cw = max(1, abs_rect[2] - abs_rect[0])
+                        ch = max(1, abs_rect[3] - abs_rect[1])
+                        card_w = cw / 0.74
+                        card_h = ch / 0.22
+                        card_x1 = round(abs_rect[0] - 0.14 * card_w)
+                        card_y1 = round(abs_rect[1] - 0.16 * card_h)
+                        cx = card_x1 + round(card_w * 0.50)
+                        cy = card_y1 + round(card_h * 0.50)
+                        cand = BoxMatch(
+                            click_pos=(cx, cy),
+                            rect=abs_rect,
+                            score=combined,
+                            variant_key=variant_key,
+                            is_in_party=True,
+                            is_mlb=True,
+                        )
+                        if best_match is None or cand.score > best_match.score:
+                            best_match = cand
+                    if best_match is not None and best_match.score >= 0.86:
+                        break
+                if best_match is not None and best_match.score >= 0.86:
+                    break
 
         if best_match is not None:
             outcome.match = best_match
@@ -1806,6 +1994,39 @@ class TeamVision:
                 return self.mapper.get_point("party_clear_ces_confirm_btn")
             return self.mapper.map_point((1256, 900), "center")
         return None
+
+    def detect_starting_member_shortage_confirm(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Locate '決定 / 确定' on FGO's 'スターティングメンバー不足' popup after Party Swap."""
+        modal_rect = self.mapper.map_rect((240, 60, 1680, 960), "center")
+        modal_roi = crop_roi(frame, modal_rect)
+        if modal_roi.size == 0 or not LocalOcrEngine.is_available(self.server):
+            return None
+        boxes = LocalOcrEngine.read_boxes(modal_roi, server=self.server)
+        if not boxes:
+            return None
+        all_text = "".join(self._clean_filter_ocr_text(t) for t, _, _ in boxes)
+        if "解散" in all_text:
+            return None
+        is_shortage = any(
+            kw in all_text
+            for kw in (
+                "スターティングメンバー不足",
+                "スターティングメンバーが不足",
+                "首发成员不足",
+                "首发从者不足",
+                "前排成员不足",
+            )
+        )
+        if not is_shortage:
+            return None
+        mid_x, y_split = self.mapper.map_point((960, 720), "center")
+        for text, rect, _score in boxes:
+            cleaned = self._clean_filter_ocr_text(text)
+            cx = modal_rect[0] + (rect[0] + rect[2]) // 2
+            cy = modal_rect[1] + (rect[1] + rect[3]) // 2
+            if cy >= y_split and cx >= mid_x and cleaned in ("決定", "决定", "确定", "確定"):
+                return (cx, cy)
+        return self.mapper.map_point((1255, 901), "center")
 
     def detect_party_modal_cancel_button(self, frame: np.ndarray) -> tuple[int, int] | None:
         """Locate the 'キャンセル / 取消' pill on any open Party Edit or confirmation modal."""
@@ -2560,6 +2781,160 @@ class TeamVision:
         sat_mean = float(hsv[:, :, 1].mean())
         edge_mean = float(cv2.Canny(gray, 50, 150).mean())
         return sat_mean >= 24.0 and edge_mean >= 18.0
+
+    def is_team_ce_slot_mlb(self, frame: np.ndarray, slot: int) -> bool:
+        """Detect the golden MLB diamond star at the bottom-right corner of Team CE banner `slot`."""
+        if not (0 <= slot < 6) or self.mapper.metrics.scale <= 0:
+            return True
+        vx1 = self.battle_vision.TEAM_SLOT_X[slot] + 228
+        vx2 = self.battle_vision.TEAM_SLOT_X[slot] + 276
+        roi = crop_roi(frame, self.mapper.map_rect((vx1, 735, vx2, 782), "center"))
+        if roi.size == 0:
+            return True
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        gold = (
+            (hsv[:, :, 0] >= 16)
+            & (hsv[:, :, 0] <= 38)
+            & (hsv[:, :, 1] >= 120)
+            & (hsv[:, :, 2] >= 200)
+        )
+        return float(gold.mean()) >= 0.035
+
+    def _grand_modal_card_rect(self, sub_slot: GrandCeSubSlot) -> Rect:
+        roi_key = f"grand_ce_{sub_slot}_card"
+        rois_cfg = self.mapper.layout.get("rois", {})
+        if roi_key in rois_cfg:
+            return self.mapper.get_roi(roi_key)
+        defaults: dict[GrandCeSubSlot, Rect] = {
+            "normal": (445, 402, 728, 528),
+            "bond": (819, 402, 1102, 528),
+            "reward": (1193, 402, 1476, 528),
+        }
+        return self.mapper.map_rect(defaults[sub_slot], "center")
+
+    def is_grand_ce_modal_open(self, frame: np.ndarray) -> bool:
+        """Detect FGO's centered Grand Servant 3-CE selector modal ('概念礼装選択': 通常/絆/報酬アップ)."""
+        if self.mapper.metrics.scale <= 0:
+            return False
+        if not LocalOcrEngine.is_available(self.server):
+            return False
+        label_strip = crop_roi(frame, self.mapper.map_rect((420, 325, 1520, 415), "center"))
+        if label_strip.size == 0:
+            return False
+        boxes = LocalOcrEngine.read_boxes(label_strip, server=self.server)
+        joined = "".join(unicodedata.normalize("NFKC", t or "") for t, _, _ in boxes)
+        has_normal = any(k in joined for k in ("通常礼装", "通常禮裝", "常规礼装"))
+        has_bond = any(k in joined for k in ("絆礼装", "件礼装", "绊礼装", "羈絆"))
+        has_reward = any(k in joined for k in ("報酬", "報動", "报酬", "アップ礼装"))
+        if sum((has_normal, has_bond, has_reward)) >= 2:
+            return True
+        # Fallback: title + at least one sub-slot label
+        title_roi = crop_roi(frame, self.mapper.map_rect((700, 125, 1220, 225), "center"))
+        title_txt, _ = LocalOcrEngine.read_line(title_roi, server=self.server)
+        return ("概念礼装" in title_txt or "概念禮裝" in title_txt) and (
+            has_normal or has_bond or has_reward
+        )
+
+    def is_grand_modal_slot_equipped(self, frame: np.ndarray, sub_slot: GrandCeSubSlot) -> bool:
+        """Return True if a sub-slot inside the Grand 3-CE modal shows an equipped CE."""
+        roi = crop_roi(frame, self._grand_modal_card_rect(sub_slot))
+        if roi.size == 0:
+            return False
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        return float(hsv[:, :, 1].mean()) >= 24.0 and float(cv2.Canny(gray, 50, 150).mean()) >= 18.0
+
+    def is_grand_modal_slot_mlb(self, frame: np.ndarray, sub_slot: GrandCeSubSlot) -> bool:
+        """Detect the golden MLB star in the bottom-right corner of a Grand 3-CE modal slot."""
+        rect = self._grand_modal_card_rect(sub_slot)
+        roi = crop_roi(frame, rect)
+        if roi.size == 0:
+            return True
+        h, w = roi.shape[:2]
+        corner = roi[max(0, int(h * 0.65)) : max(1, int(h * 0.92)), max(0, int(w * 0.84)) : w]
+        if corner.size == 0:
+            return True
+        hsv = cv2.cvtColor(corner, cv2.COLOR_BGR2HSV)
+        gold = (
+            (hsv[:, :, 0] >= 14)
+            & (hsv[:, :, 0] <= 40)
+            & (hsv[:, :, 1] >= 100)
+            & (hsv[:, :, 2] >= 180)
+        )
+        return float(gold.mean()) >= 0.030
+
+    def is_grand_modal_bond_np50_active(self, frame: np.ndarray) -> bool:
+        """Return True if the Grand Bond CE slot shows the cyan NP50% Grand-exclusive badge."""
+        rect = self._grand_modal_card_rect("bond")
+        roi = crop_roi(frame, rect)
+        if roi.size == 0:
+            return False
+        h, w = roi.shape[:2]
+        badge = roi[0 : max(1, int(h * 0.56)), 0 : max(1, int(w * 0.28))]
+        if badge.size == 0:
+            return False
+        hsv = cv2.cvtColor(badge, cv2.COLOR_BGR2HSV)
+        cyan_blue = (
+            (hsv[:, :, 0] >= 82)
+            & (hsv[:, :, 0] <= 132)
+            & (hsv[:, :, 1] >= 90)
+            & (hsv[:, :, 2] >= 150)
+        )
+        return float(cyan_blue.mean()) >= 0.06
+
+    def detect_grand_modal_ce_id(
+        self,
+        frame: np.ndarray,
+        sub_slot: GrandCeSubSlot,
+        candidate_ce_ids: list[int],
+    ) -> int | None:
+        """Identify the exact CE equipped in `sub_slot` inside the open Grand 3-CE modal (~15ms)."""
+        if not self.is_grand_modal_slot_equipped(frame, sub_slot):
+            return None
+        scale = self.mapper.metrics.scale
+        if scale <= 0:
+            return None
+        roi_raw = crop_roi(frame, self._grand_modal_card_rect(sub_slot))
+        if roi_raw.size == 0:
+            return None
+        if abs(scale - 1.0) > 1e-3:
+            roi = cv2.resize(
+                roi_raw,
+                (max(16, round(roi_raw.shape[1] / scale)), max(16, round(roi_raw.shape[0] / scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            roi = roi_raw
+
+        best_cid: int | None = None
+        best_score = 0.0
+        for cid in dict.fromkeys(candidate_ce_ids):
+            eq_paths = self.atlas_cache.list_entity_assets("equip", cid, "equip_face")
+            if not eq_paths:
+                continue
+            for path in eq_paths.values():
+                tpl = load_image(path)
+                if tpl is None:
+                    continue
+                th, tw = tpl.shape[:2]
+                # Central 76% width x 76% height avoids the top-left NP50% icon & bottom-right MLB star
+                crop = tpl[int(th * 0.12) : int(th * 0.88), int(tw * 0.16) : int(tw * 0.88)]
+                for sc in (1.85, 1.75, 1.95, 1.65):
+                    hit = match_template(roi, crop, threshold=0.68, scale=sc)
+                    if hit is None:
+                        continue
+                    cc, local_rect = hit
+                    patch = crop_roi(roi, local_rect)
+                    color_sim = ce_color_similarity(patch, crop, allow_dimmed=False)
+                    combined = 0.55 * float(cc) + 0.45 * color_sim
+                    if color_sim >= 0.72 and combined >= 0.76 and combined > best_score:
+                        best_score = combined
+                        best_cid = cid
+                if best_score >= 0.90:
+                    break
+            if best_score >= 0.92:
+                break
+        return best_cid
 
     def read_team_slot_servant_name_candidates(
         self, frame: np.ndarray, slot: int
@@ -3439,6 +3814,239 @@ class TeamFormationBuilder:
         self._emit("team_sync_status", "收到停止指令，正在安全退出自动配队...")
         return self.status()
 
+    def _detect_grand_slots(
+        self,
+        frame: np.ndarray,
+        own_by_slot: dict[int, TeamMember],
+        game_support_slot: int | None,
+        *,
+        loaded_slots: dict[int, bool] | None = None,
+    ) -> set[int]:
+        """Return own (non-support) Grand Servant slots detected on the live Team screen.
+
+        Prefers live Grand-crown detection (`verify_team_grand`) so accounts whose Grand Servant
+        differs from the Chaldea plan track the actual live Grand slot; falls back to plan
+        `is_grand` flags only when the frame carries no detectable crown (e.g. unit-test mocks).
+        """
+        live_grand: set[int] = set()
+        for slot in range(6):
+            if slot == game_support_slot:
+                continue
+            if loaded_slots is not None and not loaded_slots.get(slot, False):
+                continue
+            ok, _sc = self.battle_vision.verify_team_grand(frame, slot)
+            if ok:
+                live_grand.add(slot)
+        if live_grand:
+            return live_grand
+        return {
+            s for s, m in own_by_slot.items() if m.is_grand and s != game_support_slot
+        }
+
+    def _wait_for_grand_ce_modal(self, timeout_sec: float) -> np.ndarray | None:
+        deadline = time.monotonic() + max(4.5, timeout_sec)
+        attempts = 0
+        while not self._stop_event.is_set() and (attempts < 3 or time.monotonic() < deadline):
+            attempts += 1
+            frame = self.device.capture()
+            if self.team_vision.is_grand_ce_modal_open(frame):
+                return frame
+            if attempts == 1:
+                # Reset deadline after potential first-ever RapidOCR ONNX warm-up
+                deadline = max(deadline, time.monotonic() + max(3.5, timeout_sec))
+            self._sleep(0.22)
+        return None
+
+    def _open_grand_ce_modal(self, slot: int, cfg: TeamSyncConfig) -> np.ndarray | None:
+        """Tap Grand Servant CE slot to open the centered 3-CE selector modal."""
+        cx, cy = self.device.mapper.get_point("team_ce_slots", slot)
+        self.device.tap(cx, cy)
+        self._sleep(max(0.35, cfg.action_delay_sec))
+        modal_frame = self._wait_for_grand_ce_modal(max(4.5, cfg.screen_wait_timeout_sec))
+        if modal_frame is not None:
+            self._sleep(max(0.20, cfg.action_delay_sec * 0.5))
+            return self.device.capture()
+        return None
+
+    def _close_grand_ce_modal(
+        self, cfg: TeamSyncConfig, *, commit: bool
+    ) -> np.ndarray | None:
+        """Close the Grand 3-CE modal via '決定' (commit=True) or 'キャンセル' (commit=False)."""
+        pt_key = "grand_ce_modal_confirm" if commit else "grand_ce_modal_cancel"
+        if pt_key in self.device.mapper.layout.get("points", {}):
+            px, py = self.device.mapper.get_point(pt_key)
+        else:
+            px, py = self.device.mapper.map_point((1260, 845) if commit else (661, 845), "center")
+        self.device.tap(px, py)
+        deadline = time.monotonic() + max(6.0 if commit else 4.0, cfg.screen_wait_timeout_sec)
+        retried = False
+        tapped_at = time.monotonic()
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            self._sleep(0.25)
+            cur = self.device.capture()
+            if self.battle_vision.is_stage(cur, "connecting") or self.battle_vision.is_stage(
+                cur, "loading"
+            ):
+                deadline = max(deadline, time.monotonic() + 8.0)
+                continue
+            if self.battle_vision.is_stage(cur, "team") and not self.team_vision.is_grand_ce_modal_open(cur):
+                return cur
+            if (
+                not retried
+                and (time.monotonic() - tapped_at) >= 1.4
+                and self.team_vision.is_grand_ce_modal_open(cur)
+            ):
+                retried = True
+                self.device.tap(px, py)
+        return None
+
+    def _inspect_grand_slot_via_modal(
+        self,
+        slot: int,
+        candidate_ce_ids: list[int],
+        cfg: TeamSyncConfig,
+    ) -> tuple[dict[GrandCeSubSlot, tuple[int | None, bool, bool]], np.ndarray | None]:
+        """Inspect all 3 static CE sub-slots inside the Grand 3-CE modal (~0.6s, non-destructive).
+
+        Returns `({sub_slot: (ce_id, is_equipped, is_mlb)}, returned_team_frame)`.
+        Returns `({}, None)` if the modal does not open so callers can fall back to carousel sampling.
+        """
+        modal_frame = self._open_grand_ce_modal(slot, cfg)
+        if modal_frame is None:
+            # If tapping opened a normal CE Box (e.g. slot wasn't actually Grand), back out cleanly
+            cur = self.device.capture()
+            if not self.battle_vision.is_stage(cur, "team"):
+                bx, by = self.device.mapper.get_point("box_back_btn")
+                self.device.tap(bx, by)
+                self._wait_for_team_screen(min(3.5, cfg.screen_wait_timeout_sec))
+            return {}, None
+
+        info: dict[GrandCeSubSlot, tuple[int | None, bool, bool]] = {}
+        for sub_slot in ("normal", "bond", "reward"):
+            sub_k: GrandCeSubSlot = sub_slot
+            equipped = self.team_vision.is_grand_modal_slot_equipped(modal_frame, sub_k)
+            cid = (
+                self.team_vision.detect_grand_modal_ce_id(modal_frame, sub_k, candidate_ce_ids)
+                if equipped
+                else None
+            )
+            is_mlb = self.team_vision.is_grand_modal_slot_mlb(modal_frame, sub_k) if equipped else False
+            info[sub_k] = (cid, equipped, is_mlb)
+
+        returned = self._close_grand_ce_modal(cfg, commit=False)
+        return info, returned
+
+    def _sample_grand_slot_ces(
+        self,
+        initial_frame: np.ndarray,
+        slot: int,
+        candidate_ce_ids: list[int],
+        cfg: TeamSyncConfig,
+        *,
+        stop_on_all_found: bool = False,
+        max_distinct: int = 3,
+    ) -> tuple[set[int], np.ndarray]:
+        """Sample across one full ~7s Grand Servant 3-CE carousel rotation to detect equipped CEs.
+
+        - For small target sets (`<= 3`, e.g. verifying plan CEs), checks each frame inline for
+          instant early-exit (~0.02s when visible on frame 0).
+        - For large candidate pools (`> 3`, e.g. scanning all 60 bond CEs), captures the ~7s
+          carousel burst first, deduplicates to the ~3-5 distinct static CE plateau frames, and
+          runs template matching only on those distinct frames (~7.5s total instead of ~45s).
+        """
+        unique_ids = [
+            cid
+            for cid in dict.fromkeys(candidate_ce_ids)
+            if self.battle_vision.has_team_ce_templates(cid)
+        ]
+        if not unique_ids:
+            return set(), initial_frame
+
+        retry_wait = min(0.50, max(0.01, cfg.action_delay_sec * 1.4))
+        max_retries = 14
+
+        # Fast inline path for targeted verification (1..3 CEs)
+        if len(unique_ids) <= 3:
+            matched: set[int] = set()
+            remaining = list(unique_ids)
+            cur_frame = initial_frame
+            for attempt in range(max_retries + 1):
+                if attempt > 0:
+                    if self._stop_event.is_set():
+                        break
+                    self._sleep(retry_wait)
+                    cur_frame = self.device.capture()
+                still: list[int] = []
+                for cid in remaining:
+                    ok, _sc = self.battle_vision.verify_team_ce(cur_frame, slot, cid)
+                    if ok:
+                        matched.add(cid)
+                    else:
+                        still.append(cid)
+                remaining = still
+                if not remaining:
+                    break
+                if not stop_on_all_found and len(matched) >= max_distinct:
+                    break
+            return matched, cur_frame
+
+        # Bulk scan path (> 3 CEs): capture the carousel burst, extract distinct static frames
+        def _ce_thumb(frame: np.ndarray) -> np.ndarray:
+            vx1 = max(0, self.battle_vision.TEAM_SLOT_X[slot] + 15)
+            vx2 = min(1920, self.battle_vision.TEAM_SLOT_X[slot] + 270)
+            patch = crop_roi(frame, self.device.mapper.map_rect((vx1, 650, vx2, 780), "center"))
+            if patch.size == 0:
+                return np.zeros((24, 48, 3), dtype=np.float32)
+            return cv2.resize(patch, (48, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+        frames: list[tuple[np.ndarray, np.ndarray]] = [(initial_frame, _ce_thumb(initial_frame))]
+        cur_frame = initial_frame
+        for _attempt in range(max_retries):
+            if self._stop_event.is_set():
+                break
+            self._sleep(retry_wait)
+            cur_frame = self.device.capture()
+            frames.append((cur_frame, _ce_thumb(cur_frame)))
+
+        # Prefer static plateau frames (low diff to adjacent frame -> sharp, non-fading CE)
+        scored_frames: list[tuple[bool, int, np.ndarray, np.ndarray]] = []
+        for idx, (fr, th) in enumerate(frames):
+            adj_diffs: list[float] = []
+            if idx > 0:
+                adj_diffs.append(float(np.mean(np.abs(th - frames[idx - 1][1]))))
+            if idx + 1 < len(frames):
+                adj_diffs.append(float(np.mean(np.abs(th - frames[idx + 1][1]))))
+            is_static = bool(adj_diffs) and min(adj_diffs) < 4.5
+            scored_frames.append((not is_static, idx, fr, th))
+        scored_frames.sort(key=lambda item: (item[0], item[1]))
+
+        distinct_frames: list[tuple[np.ndarray, np.ndarray]] = []
+        for _not_static, _idx, fr, th in scored_frames:
+            if all(float(np.mean(np.abs(th - prev_th))) >= 10.0 for _, prev_th in distinct_frames):
+                distinct_frames.append((fr, th))
+                if len(distinct_frames) >= 6:
+                    break
+        if not distinct_frames:
+            distinct_frames.append(frames[0])
+
+        matched = set()
+        remaining = list(unique_ids)
+        for rep_frame, _ in distinct_frames:
+            if self._stop_event.is_set() or not remaining:
+                break
+            still = []
+            for cid in remaining:
+                ok, _sc = self.battle_vision.verify_team_ce(rep_frame, slot, cid)
+                if ok:
+                    matched.add(cid)
+                else:
+                    still.append(cid)
+            remaining = still
+            if not stop_on_all_found and len(matched) >= max_distinct:
+                break
+
+        return matched, cur_frame
+
     # ------------------------------------------------------------------
     # Main Orchestration Flow
     # ------------------------------------------------------------------
@@ -3482,6 +4090,49 @@ class TeamFormationBuilder:
             current_slots_svt, current_slots_loaded, current_ce_ok = (
                 self.team_vision.inspect_team_slots(frame, candidate_svt_ids, expected_ce_by_slot)
             )
+            grand_slots = self._detect_grand_slots(
+                frame,
+                own_by_slot,
+                game_support_slot,
+                loaded_slots=current_slots_loaded,
+            )
+            # For own Grand Servants, inspect the 3-CE modal (~0.6s, fallback to carousel)
+            # so fixed Normal/Bond/Reward CEs are checked accurately before diffing.
+            current_grand_sub_ces: dict[int, dict[GrandCeSubSlot, int | None]] = {}
+            for g_slot in sorted(grand_slots):
+                member_g = own_by_slot.get(g_slot)
+                if member_g is None or not cfg.sync_ce:
+                    continue
+                target_g_ces = [
+                    cid
+                    for cid in (member_g.ce_id, member_g.bond_ce_id, member_g.reward_ce_id)
+                    if cid is not None
+                ]
+                if not target_g_ces:
+                    continue
+                sub_info, returned_fr = self._inspect_grand_slot_via_modal(
+                    g_slot, target_g_ces, cfg
+                )
+                if sub_info:
+                    current_grand_sub_ces[g_slot] = {k: v[0] for k, v in sub_info.items()}
+                    if (
+                        member_g.ce_id is not None
+                        and sub_info.get("normal", (None, False, False))[0] == member_g.ce_id
+                    ):
+                        current_ce_ok[g_slot] = True
+                    if returned_fr is not None:
+                        frame = returned_fr
+                elif (
+                    member_g.ce_id is not None
+                    and not current_ce_ok.get(g_slot, False)
+                    and (not cfg.respect_member_ce_toggle or member_g.check_ce)
+                ):
+                    found_ces, frame = self._sample_grand_slot_ces(
+                        frame, g_slot, target_g_ces, cfg, stop_on_all_found=True
+                    )
+                    if member_g.ce_id in found_ces:
+                        current_ce_ok[g_slot] = True
+
             current_mc_ok = True
             if cfg.sync_mystic_code and plan.mystic_code is not None:
                 current_mc_ok, _ = self.battle_vision.verify_mystic_code(
@@ -3496,6 +4147,8 @@ class TeamFormationBuilder:
                 current_slots_loaded=current_slots_loaded,
                 current_ce_ok=current_ce_ok,
                 current_mc_ok=current_mc_ok,
+                grand_slots=grand_slots,
+                current_grand_sub_ces=current_grand_sub_ces or None,
             )
             if isinstance(plan_or_err, TeamSyncPrecheckError):
                 self._trigger_alert(
@@ -3506,18 +4159,51 @@ class TeamFormationBuilder:
                 return
 
             sync_plan = plan_or_err
+
+            # Track where live Grand slots will sit after planned party_swaps so bond slots
+            # and step budgets match the post-swap party accurately.
+            post_swap_grand_slots = set(grand_slots)
+            swap_remap: dict[int, int] = {s: s for s in range(6)}
+            for sa, sb in sync_plan.party_swaps:
+                in_a = sa in post_swap_grand_slots
+                in_b = sb in post_swap_grand_slots
+                if in_a != in_b:
+                    if in_a:
+                        post_swap_grand_slots.discard(sa)
+                        post_swap_grand_slots.add(sb)
+                    else:
+                        post_swap_grand_slots.discard(sb)
+                        post_swap_grand_slots.add(sa)
+                for orig_s, cur_s in list(swap_remap.items()):
+                    if cur_s == sa:
+                        swap_remap[orig_s] = sb
+                    elif cur_s == sb:
+                        swap_remap[orig_s] = sa
+
             effective_bond_slots = (
-                sorted(
-                    {
-                        s
-                        for s in cfg.bond_ce_slots
-                        if 0 <= s < 6 and s != game_support_slot
-                    }
-                )
+                sorted({s for s in cfg.bond_ce_slots if 0 <= s < 6 and s != game_support_slot})
                 if cfg.auto_bond_ce
                 else []
             )
-            has_bond_work = bool(effective_bond_slots)
+            if cfg.auto_bond_ce:
+                remapped_reward_slots: set[int] = set()
+                for s in cfg.bond_grand_reward_slots:
+                    if not (0 <= s < 6) or s == game_support_slot:
+                        continue
+                    mapped = swap_remap.get(s, s)
+                    if mapped in post_swap_grand_slots:
+                        remapped_reward_slots.add(mapped)
+                    elif s in post_swap_grand_slots:
+                        remapped_reward_slots.add(s)
+                # If the user enabled Grand Reward optimization on the plan's Grand slot, but this
+                # account's actual live Grand is on a different slot (e.g. parked backline), follow
+                # the actual live Grand slot so its 0-COST Reward slot is still auto-optimized!
+                if cfg.bond_grand_reward_slots and not remapped_reward_slots and post_swap_grand_slots:
+                    remapped_reward_slots = set(post_swap_grand_slots)
+                effective_grand_reward_slots = sorted(remapped_reward_slots)
+            else:
+                effective_grand_reward_slots = []
+            has_bond_work = bool(effective_bond_slots or effective_grand_reward_slots)
 
             if sync_plan.total_operations == 0 and not has_bond_work:
                 self._emit_sync_completed(
@@ -3527,8 +4213,12 @@ class TeamFormationBuilder:
                 )
                 return
 
-            # +1 for bond scan + len(effective_bond_slots) for bond equips + 1 for final verify
-            bond_step_budget = (1 + len(effective_bond_slots)) if has_bond_work else 0
+            # +1 for bond scan + normal & grand_reward bond equips + 1 for final verify
+            bond_step_budget = (
+                (1 + len(effective_bond_slots) + len(effective_grand_reward_slots))
+                if has_bond_work
+                else 0
+            )
             total_steps = sync_plan.total_operations + bond_step_budget + 1
             step_idx = 0
             self._update_status(total_steps=total_steps)
@@ -3537,8 +4227,9 @@ class TeamFormationBuilder:
                 f"编队差异分析完成：换位 {len(sync_plan.party_swaps)} 次 / "
                 f"卸下 {len(sync_plan.slots_to_remove)} 槽 / "
                 f"选从者 {len(sync_plan.servants_to_pick)} 名 / "
-                f"选固定礼装 {len(sync_plan.ces_to_pick)} 张"
-                f"{f' / 自动羁绊礼装 {len(effective_bond_slots)} 槽' if has_bond_work else ''}"
+                f"选固定礼装 {len(sync_plan.ces_to_pick) + len(sync_plan.grand_ces_to_pick)} 张"
+                f"{f' / 自动羁绊礼装 {len(effective_bond_slots)} 普通槽' if effective_bond_slots else ''}"
+                f"{f' + {len(effective_grand_reward_slots)} 冠位奖励槽(0 COST)' if effective_grand_reward_slots else ''}"
                 f"{' / 切御主礼装' if sync_plan.need_mc_sync else ''}",
             )
 
@@ -3558,6 +4249,12 @@ class TeamFormationBuilder:
                 )
                 if step_idx < 0:
                     return
+                # Refresh Grand slot indices after party swaps
+                post_swap_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                if post_swap_frame is not None:
+                    grand_slots = self._detect_grand_slots(
+                        post_swap_frame, own_by_slot, game_support_slot
+                    )
 
             # 5) Pick missing servants from local Servant Box
             for slot, member in sync_plan.servants_to_pick:
@@ -3566,29 +4263,58 @@ class TeamFormationBuilder:
                 step_idx += 1
                 svt_name = member.name_cn or member.name or f"ID {member.svt_id}"
                 self._advance_step(step_idx, total_steps, f"{slot + 1} 号位选择「{svt_name}」")
-                if not self._pick_servant_for_slot(slot, member, cfg):
+                if not self._pick_servant_for_slot(
+                    slot, member, cfg, allow_temp_cost_exceeded=has_bond_work
+                ):
                     return
                 with self._lock:
                     self._status.slots_updated.append(slot)
+
+            if sync_plan.servants_to_pick and not self._stop_event.is_set():
+                post_pick_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                if post_pick_frame is not None:
+                    grand_slots = self._detect_grand_slots(
+                        post_pick_frame, own_by_slot, game_support_slot
+                    )
+                    if cfg.auto_bond_ce and effective_grand_reward_slots:
+                        aligned_rewards = [
+                            s for s in effective_grand_reward_slots if s in grand_slots
+                        ]
+                        if not aligned_rewards and grand_slots:
+                            aligned_rewards = sorted(grand_slots)
+                        effective_grand_reward_slots = aligned_rewards
 
             # 5.5) If every currently-equipped CE belongs to a slot we are about to configure
             # (fixed CEs and/or auto bond CEs), clear all party CEs in one shot via
             # 'パーティ編集 -> パーティの概念礼装をすべて解除 -> 決定' so CE Box scanning and
             # equipping never suffer from '装備中' dimming, transfer popups, or temporary COST caps.
+            # NEVER run party-wide CE clear when an own Grand Servant is present (protects 冠位編成!).
             bond_slot_set = set(effective_bond_slots)
             fixed_ce_members = [
                 (s, m)
                 for s, m in sorted(own_by_slot.items())
                 if s not in bond_slot_set
+                and s not in grand_slots
                 and cfg.sync_ce
                 and m.ce_id is not None
                 and (not cfg.respect_member_ce_toggle or m.check_ce)
             ]
             fixed_ce_slots = {s for s, _ in fixed_ce_members}
             covered_ce_slots = fixed_ce_slots | bond_slot_set
-            has_ce_work = bool(sync_plan.ces_to_pick) or has_bond_work
+            has_ce_work = (
+                bool(sync_plan.ces_to_pick)
+                or bool(sync_plan.grand_ces_to_pick)
+                or has_bond_work
+            )
             all_party_ces_cleared = False
-            if has_ce_work and not self._stop_event.is_set():
+            if has_ce_work and grand_slots:
+                self._emit(
+                    "log",
+                    "检测到自出冠位从者（"
+                    + "、".join(f"{s + 1}号位" for s in sorted(grand_slots))
+                    + "），自动跳过一键解除全队礼装以保护冠位编成",
+                )
+            elif has_ce_work and not self._stop_event.is_set():
                 pre_ce_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
                 if pre_ce_frame is not None:
                     equipped_ce_slots: set[int] = set()
@@ -3615,20 +4341,33 @@ class TeamFormationBuilder:
                         sync_plan.ces_to_pick = list(fixed_ce_members)
                         total_steps = max(
                             total_steps,
-                            step_idx + len(sync_plan.ces_to_pick) + bond_step_budget + 1,
+                            step_idx
+                            + len(sync_plan.ces_to_pick)
+                            + len(sync_plan.grand_ces_to_pick)
+                            + bond_step_budget
+                            + 1,
                         )
                         self._update_status(total_steps=total_steps)
 
-            # 6) Sync fixed Craft Essences from local CE Box (MLB-requiring slots run first;
-            # protect CEs already equipped on earlier plan slots from being stolen by later copies)
+            # 6) Sync fixed Craft Essences (normal CE Box + Grand 3-CE modal)
             ce_slots_to_pick = {s for s, _ in sync_plan.ces_to_pick}
+            grand_sub_to_pick = {(s, sub) for s, sub, *_ in sync_plan.grand_ces_to_pick}
             equipped_plan_ce_ids: set[int] = {
                 m.ce_id
                 for s, m in own_by_slot.items()
                 if m.ce_id is not None
                 and s not in ce_slots_to_pick
-                and current_ce_ok.get(s, False)
+                and (s, "normal") not in grand_sub_to_pick
+                and (current_ce_ok.get(s, False) or s in grand_slots)
             }
+            for s in grand_slots:
+                gm = own_by_slot.get(s)
+                if gm is not None:
+                    if gm.bond_ce_id is not None and (s, "bond") not in grand_sub_to_pick:
+                        equipped_plan_ce_ids.add(gm.bond_ce_id)
+                    if gm.reward_ce_id is not None and (s, "reward") not in grand_sub_to_pick:
+                        equipped_plan_ce_ids.add(gm.reward_ce_id)
+
             for slot, member in sync_plan.ces_to_pick:
                 if self._stop_event.is_set():
                     break
@@ -3639,7 +4378,12 @@ class TeamFormationBuilder:
                     member.ce_id is not None and member.ce_id in equipped_plan_ce_ids
                 )
                 if not self._pick_ce_for_slot(
-                    slot, member, cfg, exclude_in_party=avoid_steal
+                    slot,
+                    member,
+                    cfg,
+                    exclude_in_party=avoid_steal,
+                    allow_steal_confirm=not avoid_steal,
+                    allow_temp_cost_exceeded=has_bond_work,
                 ):
                     return
                 if member.ce_id is not None:
@@ -3647,18 +4391,60 @@ class TeamFormationBuilder:
                 with self._lock:
                     self._status.ces_updated.append(slot)
 
+            sub_labels: dict[GrandCeSubSlot, str] = {
+                "normal": "通常礼装",
+                "bond": "羁绊礼装",
+                "reward": "奖励礼装",
+            }
+            grand_ces_equipped: list[tuple[int, GrandCeSubSlot, int, str]] = []
+            for g_slot, sub_slot, ce_id, ce_name, req_mlb in sync_plan.grand_ces_to_pick:
+                if self._stop_event.is_set():
+                    break
+                step_idx += 1
+                self._advance_step(
+                    step_idx,
+                    total_steps,
+                    f"{g_slot + 1} 号位冠位「{sub_labels[sub_slot]}」装备「{ce_name}」",
+                )
+                avoid_steal = ce_id in equipped_plan_ce_ids
+                pick_res = self._pick_grand_sub_ce_by_id(
+                    g_slot,
+                    sub_slot,
+                    ce_id,
+                    ce_name,
+                    require_mlb=req_mlb,
+                    cfg=cfg,
+                    skip_filter=False,
+                    apply_bond_filter=False,
+                    alert_on_missing=True,
+                    exclude_in_party=avoid_steal,
+                    allow_steal_confirm=not avoid_steal,
+                )
+                if pick_res != "ok":
+                    return
+                equipped_plan_ce_ids.add(ce_id)
+                grand_ces_equipped.append((g_slot, sub_slot, ce_id, ce_name))
+                with self._lock:
+                    if g_slot not in self._status.ces_updated:
+                        self._status.ces_updated.append(g_slot)
+
             # 6.2) Scan live CE Box (5★/4★ + 絆アップ) & equip globally optimal bond CEs
             assigned_bond_ces: dict[int, tuple[int, str]] = {}
+            assigned_grand_reward_ces: dict[int, tuple[int, str]] = {}
             if has_bond_work and not self._stop_event.is_set():
-                ok_bond, assigned_bond_ces, step_idx = self._sync_optimal_bond_ces(
-                    plan,
-                    cfg,
-                    game_support_slot=game_support_slot,
-                    target_slots=effective_bond_slots,
-                    own_by_slot=own_by_slot,
-                    step_idx=step_idx,
-                    total_steps=total_steps,
-                    all_party_ces_cleared=all_party_ces_cleared,
+                ok_bond, assigned_bond_ces, assigned_grand_reward_ces, step_idx = (
+                    self._sync_optimal_bond_ces(
+                        plan,
+                        cfg,
+                        game_support_slot=game_support_slot,
+                        target_slots=effective_bond_slots,
+                        grand_slots=grand_slots,
+                        grand_reward_slots=effective_grand_reward_slots,
+                        own_by_slot=own_by_slot,
+                        step_idx=step_idx,
+                        total_steps=total_steps,
+                        all_party_ces_cleared=all_party_ces_cleared,
+                    )
                 )
                 if not ok_bond:
                     return
@@ -3697,6 +4483,9 @@ class TeamFormationBuilder:
                 cfg,
                 own_by_slot,
                 assigned_bond_ces=assigned_bond_ces,
+                assigned_grand_reward_ces=assigned_grand_reward_ces,
+                grand_ces_equipped=grand_ces_equipped,
+                grand_slots=grand_slots,
             ):
                 return
 
@@ -3705,6 +4494,7 @@ class TeamFormationBuilder:
                 total_steps=total_steps,
                 already_matched=False,
                 assigned_bond_ces=assigned_bond_ces,
+                assigned_grand_reward_ces=assigned_grand_reward_ces,
             )
         except Exception as exc:
             logger.exception("TeamFormationBuilder failed with unexpected error")
@@ -3722,6 +4512,7 @@ class TeamFormationBuilder:
         total_steps: int,
         already_matched: bool,
         assigned_bond_ces: dict[int, tuple[int, str]] | None = None,
+        assigned_grand_reward_ces: dict[int, tuple[int, str]] | None = None,
     ) -> None:
         """Finalize a verified sync run: either notify via completion modal or hand off to battle."""
         st = self.status()
@@ -3743,6 +4534,39 @@ class TeamFormationBuilder:
                     f"{slot + 1}号位「{name}」" for slot, (_cid, name) in sorted(assigned_bond_ces.items())
                 )
                 summary_lines.append(f"已装备最优羁绊礼装：{bond_desc}")
+            if assigned_grand_reward_ces:
+                rew_desc = "、".join(
+                    f"{slot + 1}号位冠位奖励槽「{name}」(0 COST)"
+                    for slot, (_cid, name) in sorted(assigned_grand_reward_ces.items())
+                )
+                summary_lines.append(f"👑 已自动装备冠位奖励礼装：{rew_desc}")
+            raw_grand_hints = (
+                st.bond_optimization.get("grand_reward_hints")
+                if isinstance(st.bond_optimization, dict)
+                else None
+            )
+            if isinstance(raw_grand_hints, list):
+                pending_grand = [
+                    gh
+                    for gh in raw_grand_hints
+                    if isinstance(gh, dict)
+                    and not gh.get("already_equipped")
+                    and not gh.get("auto_equipped")
+                ]
+                if pending_grand:
+                    summary_lines.append(
+                        "👑 冠位奖励槽（0 COST）未自动完成提示（可手动补充装备）："
+                    )
+                    for gh in pending_grand:
+                        gh_slot = int(gh.get("slot", 0)) + 1
+                        gh_name = str(gh.get("name") or "")
+                        gh_ce = str(gh.get("ce_name") or "")
+                        gh_atk = str(gh.get("atk_tier_label") or "")
+                        gh_gain = float(gh.get("marginal_gain") or 0.0)
+                        summary_lines.append(
+                            f"  · {gh_slot}号位冠位「{gh_name}」→ 奖励槽「{gh_ce}」"
+                            f"[{gh_atk}, +{gh_gain:.0f}]"
+                        )
             raw_form_hints = (
                 st.bond_optimization.get("form_hints")
                 if isinstance(st.bond_optimization, dict)
@@ -3938,6 +4762,13 @@ class TeamFormationBuilder:
 
         cx, cy = self.device.mapper.get_point("team_party_swap_confirm")
         self.device.tap(cx, cy)
+        self._sleep(max(0.55, cfg.action_delay_sec))
+        post_swap = self.device.capture()
+        shortage_confirm = self.team_vision.detect_starting_member_shortage_confirm(post_swap)
+        if shortage_confirm is not None:
+            self._emit("log", "检测到「スターティングメンバー不足」换位确认弹窗，已自动点击決定完成换位")
+            self.device.tap(*shortage_confirm)
+            self._sleep(max(0.55, cfg.action_delay_sec))
         self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
         return step_idx
 
@@ -4292,7 +5123,12 @@ class TeamFormationBuilder:
         self._sleep(max(0.55 if is_ce else 0.50, cfg.action_delay_sec))
 
     def _pick_servant_for_slot(
-        self, slot: int, member: TeamMember, cfg: TeamSyncConfig
+        self,
+        slot: int,
+        member: TeamMember,
+        cfg: TeamSyncConfig,
+        *,
+        allow_temp_cost_exceeded: bool = False,
     ) -> bool:
         svt_name = member.name_cn or member.name or f"ID {member.svt_id}"
         if not self.atlas_cache.list_entity_assets("servant", member.svt_id, "faces"):
@@ -4365,6 +5201,12 @@ class TeamFormationBuilder:
                     )
                     return False
                 if self.team_vision.is_total_cost_exceeded(returned, on_box_screen=False):
+                    if allow_temp_cost_exceeded:
+                        self._emit(
+                            "log",
+                            f"上阵「{svt_name}」后当前临时超 COST，将在后续羁绊礼装优化阶段自动释放旧礼装压回上限",
+                        )
+                        return True
                     self._trigger_alert(
                         reason="auto_team_cost_exceeded",
                         title="队伍总 COST 超出上限，已自动停机",
@@ -4407,6 +5249,8 @@ class TeamFormationBuilder:
         cfg: TeamSyncConfig,
         *,
         exclude_in_party: bool = False,
+        allow_steal_confirm: bool = True,
+        allow_temp_cost_exceeded: bool = False,
     ) -> bool:
         assert member.ce_id is not None
         ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
@@ -4420,6 +5264,8 @@ class TeamFormationBuilder:
             skip_filter=False,
             alert_on_missing=True,
             exclude_in_party=exclude_in_party,
+            allow_steal_confirm=allow_steal_confirm,
+            allow_temp_cost_exceeded=allow_temp_cost_exceeded,
         )
         return res == "ok"
 
@@ -4436,6 +5282,8 @@ class TeamFormationBuilder:
         alert_on_missing: bool = True,
         max_scrolls_override: int | None = None,
         exclude_in_party: bool = False,
+        allow_steal_confirm: bool = True,
+        allow_temp_cost_exceeded: bool = False,
     ) -> Literal["ok", "not_found", "cost_exceeded", "error"]:
         if not self.team_vision._get_ce_box_template_paths(ce_id)[0]:
             if alert_on_missing:
@@ -4514,12 +5362,29 @@ class TeamFormationBuilder:
                 # '概念礼装の装備変更' (はい / いいえ) confirmation dialog before returning to CE Box.
                 yes_pt = self.team_vision.detect_confirm_yes_button(after_tap)
                 if yes_pt is not None:
+                    if not allow_steal_confirm:
+                        self._emit(
+                            "log",
+                            f"拦截到受保护礼装「{ce_name}」的转移确认弹窗，已拒绝扒走原槽位礼装并安全返回",
+                        )
+                        cancel_pt = (
+                            self.team_vision.detect_party_modal_cancel_button(after_tap)
+                            or self.device.mapper.map_point((664, 845), "center")
+                        )
+                        self.device.tap(*cancel_pt)
+                        self._sleep(max(0.45, cfg.action_delay_sec))
+                        bx, by = self.device.mapper.get_point("box_back_btn")
+                        self.device.tap(bx, by)
+                        self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+                        return "not_found"
                     self._emit("log", "检测到礼装转移确认弹窗，已自动点击确认（はい）")
                     self.device.tap(*yes_pt)
                     self._sleep(max(0.65, cfg.action_delay_sec))
                     after_tap = self.device.capture()
 
-                if self.team_vision.is_total_cost_exceeded(after_tap, on_box_screen=True):
+                if not allow_temp_cost_exceeded and self.team_vision.is_total_cost_exceeded(
+                    after_tap, on_box_screen=True
+                ):
                     if alert_on_missing:
                         self._trigger_alert(
                             reason="auto_team_cost_exceeded",
@@ -4579,7 +5444,9 @@ class TeamFormationBuilder:
                             detail="请检查礼装界面是否存在未关闭弹窗或总 COST 超限。",
                         )
                         return "error"
-                    if self.team_vision.is_total_cost_exceeded(returned, on_box_screen=False):
+                    if not allow_temp_cost_exceeded and self.team_vision.is_total_cost_exceeded(
+                        returned, on_box_screen=False
+                    ):
                         if alert_on_missing:
                             self._trigger_alert(
                                 reason="auto_team_cost_exceeded",
@@ -4625,6 +5492,330 @@ class TeamFormationBuilder:
                 f"剧本要求 {slot + 1} 号位佩戴礼装「{ce_name}」（ID {ce_id}）{mlb_hint}，\n"
                 f"已扫描本地礼装 Box 到底仍未找到匹配项（最高相似度 {best_seen_score:.2f}）。\n"
                 "请确认该礼装不在保管室、未超过队伍 COST 上限，或在自动配队设置中关闭礼装同步后重试。"
+            ),
+        )
+        return "not_found"
+
+    def _pick_grand_sub_ce_by_id(
+        self,
+        slot: int,
+        sub_slot: GrandCeSubSlot,
+        ce_id: int,
+        ce_name: str,
+        *,
+        require_mlb: bool,
+        cfg: TeamSyncConfig,
+        skip_filter: bool = False,
+        apply_bond_filter: bool = False,
+        alert_on_missing: bool = True,
+        max_scrolls_override: int | None = None,
+        exclude_in_party: bool = False,
+        allow_steal_confirm: bool = True,
+    ) -> Literal["ok", "not_found", "cost_exceeded", "error"]:
+        """Equip a CE into a Grand Servant's `normal` / `bond` / `reward` sub-slot via the 3-CE modal."""
+        sub_labels: dict[GrandCeSubSlot, str] = {
+            "normal": "通常礼装",
+            "bond": "羁绊礼装",
+            "reward": "奖励礼装(0 COST)",
+        }
+        sub_label = sub_labels[sub_slot]
+        if sub_slot != "bond" and not self.team_vision._get_ce_box_template_paths(ce_id)[0]:
+            if alert_on_missing:
+                self._trigger_alert(
+                    reason="auto_team_missing_template",
+                    title="缺少目标冠位礼装素材缓存，已停机",
+                    detail=(
+                        f"本地缓存中缺少礼装「{ce_name}」（ID {ce_id}）的图像素材。\n"
+                        "请重新导入 Chaldea 链接或在「资料缓存」刷新后重试。"
+                    ),
+                )
+            return "not_found"
+
+        modal_frame = self._open_grand_ce_modal(slot, cfg)
+        if modal_frame is None:
+            cur = self.device.capture()
+            if not self.battle_vision.is_stage(cur, "team"):
+                bx, by = self.device.mapper.get_point("box_back_btn")
+                self.device.tap(bx, by)
+                self._wait_for_team_screen(min(3.5, cfg.screen_wait_timeout_sec))
+            if alert_on_missing and not self._stop_event.is_set():
+                self._trigger_alert(
+                    reason="auto_team_box_entry_failed",
+                    title="未能打开冠位三礼装选择弹窗，已停机",
+                    detail=(
+                        f"点击 {slot + 1} 号位冠位礼装槽后未检测到「概念礼装選択（通常/絆/報酬アップ）」弹窗，"
+                        "请确认该槽位在当前副本中已处于冠位编成状态后重试。"
+                    ),
+                )
+            return "error"
+
+        # Fast idempotency check right inside the 3-slot modal
+        if self.team_vision.detect_grand_modal_ce_id(modal_frame, sub_slot, [ce_id]) == ce_id and (
+            not require_mlb or self.team_vision.is_grand_modal_slot_mlb(modal_frame, sub_slot)
+        ):
+            self._emit(
+                "log",
+                f"{slot + 1} 号位冠位「{sub_label}」已佩戴「{ce_name}」，跳过重复操作",
+            )
+            self._close_grand_ce_modal(cfg, commit=False)
+            return "ok"
+
+        pt_key = f"grand_ce_{sub_slot}_slot"
+        default_pts: dict[GrandCeSubSlot, tuple[int, int]] = {
+            "normal": (586, 465),
+            "bond": (960, 465),
+            "reward": (1335, 465),
+        }
+        if pt_key in self.device.mapper.layout.get("points", {}):
+            sx, sy = self.device.mapper.get_point(pt_key)
+        else:
+            sx, sy = self.device.mapper.map_point(default_pts[sub_slot], "center")
+        self.device.tap(sx, sy)
+
+        # Wait until the 3-slot modal transitions into the sub-slot CE Box
+        sub_deadline = time.monotonic() + cfg.screen_wait_timeout_sec
+        entered_sub = False
+        while not self._stop_event.is_set() and time.monotonic() < sub_deadline:
+            self._sleep(0.22)
+            cur = self.device.capture()
+            if not self.team_vision.is_grand_ce_modal_open(cur) and not self.battle_vision.is_stage(
+                cur, "team"
+            ):
+                entered_sub = True
+                break
+        if not entered_sub:
+            if self.team_vision.is_grand_ce_modal_open(self.device.capture()):
+                self._close_grand_ce_modal(cfg, commit=False)
+            if alert_on_missing and not self._stop_event.is_set():
+                self._trigger_alert(
+                    reason="auto_team_box_entry_failed",
+                    title=f"未能进入冠位「{sub_label}」选择界面，已停机",
+                    detail=f"点击冠位弹窗中的「{sub_label}」后未检测到界面切换，请检查后重试。",
+                )
+            return "error"
+
+        def _abort_sub_to_team() -> None:
+            bx, by = self.device.mapper.get_point("box_back_btn")
+            self.device.tap(bx, by)
+            if self._wait_for_grand_ce_modal(min(3.5, cfg.screen_wait_timeout_sec)) is not None:
+                self._close_grand_ce_modal(cfg, commit=False)
+            else:
+                self._wait_for_team_screen(min(3.5, cfg.screen_wait_timeout_sec))
+
+        # Branch A: Bond 10 CE sub-box (only the servant's exclusive Bond 10 CE at top-left)
+        if sub_slot == "bond":
+            self._sleep(max(0.45, cfg.action_delay_sec))
+            cur_frame = self.device.capture()
+            outcome = self.team_vision.find_ce_in_box(
+                cur_frame, ce_id, require_mlb=False, exclude_in_party=False
+            )
+            tap_pos: tuple[int, int] | None = (
+                outcome.match.click_pos if outcome.match is not None else None
+            )
+            if tap_pos is None:
+                # Fallback: check whether the single Bond 10 CE slot at top-left is populated
+                slot0_rect = self.device.mapper.map_rect((105, 560, 345, 795), "center")
+                slot0_roi = crop_roi(cur_frame, slot0_rect)
+                if slot0_roi.size > 0:
+                    hsv = cv2.cvtColor(slot0_roi, cv2.COLOR_BGR2HSV)
+                    if float(hsv[:, :, 1].mean()) >= 28.0:
+                        tap_pos = (
+                            (slot0_rect[0] + slot0_rect[2]) // 2,
+                            (slot0_rect[1] + slot0_rect[3]) // 2,
+                        )
+            if tap_pos is None:
+                _abort_sub_to_team()
+                if alert_on_missing:
+                    self._trigger_alert(
+                        reason="auto_team_ce_not_found",
+                        title=f"未识别到冠位专属羁绊礼装「{ce_name}」，已停机",
+                        detail=(
+                            f"进入 {slot + 1} 号位冠位「絆礼装」列表后未找到专属羁绊礼装「{ce_name}」。\n"
+                            "请确认该从者已达成羁绊 Lv.10 且羁绊礼装不在保管室内。"
+                        ),
+                    )
+                return "not_found"
+            self.device.tap(*tap_pos)
+            self._sleep(max(0.50, cfg.action_delay_sec))
+            after_tap = self.device.capture()
+            if not self.team_vision.is_grand_ce_modal_open(after_tap):
+                dx, dy = self.team_vision.detect_button_point(
+                    after_tap,
+                    "box_decide_btn",
+                    "box_decide_btn",
+                    tpl_names=("box_ce_decide.png", "decide.png"),
+                    ocr_keywords=("決定", "确定"),
+                )
+                self.device.tap(dx, dy)
+            if self._wait_for_grand_ce_modal(cfg.screen_wait_timeout_sec) is None:
+                return "error"
+            returned = self._close_grand_ce_modal(cfg, commit=True)
+            return "ok" if returned is not None else "error"
+
+        # Branch B: Normal or Reward-Up CE sub-box (identical layout to standard CE Box)
+        mlb_filter_applied = False
+        if not skip_filter:
+            if apply_bond_filter:
+                self._apply_bond_ce_box_filter(cfg)
+            else:
+                _, rarity = self.team_vision.resolve_entity_filter_meta("equip", ce_id)
+                mlb_filter_applied = self._apply_box_filter(
+                    class_key=None,
+                    rarity=rarity,
+                    cfg=cfg,
+                    require_mlb=require_mlb,
+                )
+        self._scroll_box_to_top(cfg, is_ce=True)
+        check_mlb_in_box = bool(require_mlb and not mlb_filter_applied)
+
+        scroll_limit = (
+            max_scrolls_override
+            if max_scrolls_override is not None
+            else (14 if sub_slot == "reward" else max(cfg.max_ce_box_scrolls, cfg.max_box_scrolls))
+        )
+        prev_sig: np.ndarray | None = None
+        unchanged_streak = 0
+        best_seen_score = 0.0
+        saw_non_mlb = False
+        for scroll_idx in range(scroll_limit + 1):
+            if self._stop_event.is_set():
+                return "error"
+            cur_frame = self.device.capture()
+            outcome = self.team_vision.find_ce_in_box(
+                cur_frame,
+                ce_id,
+                require_mlb=check_mlb_in_box,
+                exclude_in_party=exclude_in_party,
+            )
+            best_seen_score = max(best_seen_score, outcome.best_raw_score)
+            saw_non_mlb = saw_non_mlb or outcome.found_non_mlb
+            self._set_preview_boxes(outcome.boxes)
+
+            if outcome.match is not None:
+                self._emit(
+                    "log",
+                    f"冠位「{sub_label}」Box 第 {scroll_idx + 1} 页命中「{ce_name}」"
+                    f"（匹配度 {outcome.match.score:.2f}），点击装备",
+                )
+                self.device.tap(*outcome.match.click_pos)
+                self._sleep(max(0.55, cfg.action_delay_sec))
+                after_tap = self.device.capture()
+
+                yes_pt = self.team_vision.detect_confirm_yes_button(after_tap)
+                if yes_pt is not None:
+                    if not allow_steal_confirm:
+                        self._emit(
+                            "log",
+                            f"拦截到受保护礼装「{ce_name}」的转移确认弹窗，已拒绝扒走原槽位礼装并安全返回",
+                        )
+                        cancel_pt = (
+                            self.team_vision.detect_party_modal_cancel_button(after_tap)
+                            or self.device.mapper.map_point((664, 845), "center")
+                        )
+                        self.device.tap(*cancel_pt)
+                        self._sleep(max(0.45, cfg.action_delay_sec))
+                        _abort_sub_to_team()
+                        return "not_found"
+                    self._emit("log", "检测到冠位礼装转移确认弹窗，已自动点击确认（はい）")
+                    self.device.tap(*yes_pt)
+                    self._sleep(max(0.65, cfg.action_delay_sec))
+                    after_tap = self.device.capture()
+
+                if sub_slot == "normal" and self.team_vision.is_total_cost_exceeded(
+                    after_tap, on_box_screen=True
+                ):
+                    _abort_sub_to_team()
+                    if alert_on_missing:
+                        self._trigger_alert(
+                            reason="auto_team_cost_exceeded",
+                            title="队伍总 COST 超出上限，已自动停机",
+                            detail=(
+                                f"为 {slot + 1} 号位冠位「通常礼装」装备「{ce_name}」后队伍总 COST 超出上限。\n"
+                                "请先手动调整后排从者/礼装降低 COST 后再试。"
+                            ),
+                        )
+                    return "cost_exceeded"
+
+                if not self.team_vision.is_grand_ce_modal_open(after_tap):
+                    dx, dy = self.team_vision.detect_button_point(
+                        after_tap,
+                        "box_decide_btn",
+                        "box_decide_btn",
+                        tpl_names=("box_ce_decide.png", "decide.png"),
+                        ocr_keywords=("決定", "确定"),
+                    )
+                    self.device.tap(dx, dy)
+                    self._sleep(max(0.55, cfg.action_delay_sec))
+                    post_decide = self.device.capture()
+                    yes_pt2 = self.team_vision.detect_confirm_yes_button(post_decide)
+                    if yes_pt2 is not None:
+                        self._emit("log", "检测到冠位礼装二次确认弹窗，已自动点击确认")
+                        self.device.tap(*yes_pt2)
+                        self._sleep(max(0.55, cfg.action_delay_sec))
+                        post_decide = self.device.capture()
+                        if not self.team_vision.is_grand_ce_modal_open(post_decide):
+                            self.device.tap(dx, dy)
+
+                back_modal = self._wait_for_grand_ce_modal(cfg.screen_wait_timeout_sec)
+                if back_modal is None:
+                    cur = self.device.capture()
+                    if sub_slot == "normal" and self.team_vision.is_total_cost_exceeded(
+                        cur, on_box_screen=True
+                    ):
+                        _abort_sub_to_team()
+                        return "cost_exceeded"
+                    if self.battle_vision.is_stage(cur, "team"):
+                        return "ok"
+                    _abort_sub_to_team()
+                    if alert_on_missing:
+                        self._trigger_alert(
+                            reason="auto_team_box_return_failed",
+                            title=f"装备冠位「{sub_label}」后未能返回三槽弹窗，已停机",
+                            detail=f"选中「{ce_name}」并点击決定后未能回到冠位概念礼装選択弹窗，请检查画面。",
+                        )
+                    return "error"
+
+                # Commit the 3-CE modal back to Team Confirmation screen (writes back to 冠位編成)
+                returned = self._close_grand_ce_modal(cfg, commit=True)
+                if returned is None:
+                    if alert_on_missing:
+                        self._trigger_alert(
+                            reason="auto_team_box_return_failed",
+                            title=f"提交冠位「{sub_label}」修改后未能返回编队页，已停机",
+                            detail=f"在冠位弹窗点击「決定」提交「{ce_name}」后未能返回编队确认页，请检查网络或弹窗。",
+                        )
+                    return "error"
+                return "ok"
+
+            cur_sig = self.team_vision.grid_signature(cur_frame, roi_name="ce_box_grid")
+            if scroll_idx > 0 and self.team_vision.is_grid_unchanged(prev_sig, cur_sig):
+                unchanged_streak += 1
+                at_bottom = self.team_vision.is_box_scrolled_to_bottom(cur_frame, is_ce=True)
+                required_streak = 4 if at_bottom is False else 3
+                if unchanged_streak >= required_streak:
+                    break
+            else:
+                unchanged_streak = 0
+            prev_sig = cur_sig
+            if scroll_idx < scroll_limit:
+                self._scroll_box_down(cfg, is_ce=True, firm=(unchanged_streak > 0))
+
+        _abort_sub_to_team()
+        if not alert_on_missing:
+            return "not_found"
+
+        mlb_hint = (
+            "（检测到未满破版本，但当前策略要求满破）"
+            if (require_mlb and saw_non_mlb)
+            else ""
+        )
+        self._trigger_alert(
+            reason="auto_team_ce_not_found",
+            title=f"未在冠位「{sub_label}」列表中识别到「{ce_name}」，已自动停机",
+            detail=(
+                f"剧本要求 {slot + 1} 号位冠位「{sub_label}」佩戴「{ce_name}」（ID {ce_id}）{mlb_hint}，\n"
+                f"已扫描列表到底仍未找到匹配项（最高相似度 {best_seen_score:.2f}）。\n"
+                "请确认该礼装不在保管室内、属于对应礼装分类，或检查筛选条件后重试。"
             ),
         )
         return "not_found"
@@ -5338,19 +6529,38 @@ class TeamFormationBuilder:
         step_idx: int,
         total_steps: int,
         all_party_ces_cleared: bool = False,
-    ) -> tuple[bool, dict[int, tuple[int, str]], int]:
-        """Scan owned bond CEs via in-game filter, solve optimal loadout under OCR COST, and equip."""
+        grand_slots: set[int] | None = None,
+        grand_reward_slots: list[int] | None = None,
+    ) -> tuple[bool, dict[int, tuple[int, str]], dict[int, tuple[int, str]], int]:
+        """Scan owned bond CEs via in-game filter, solve optimal loadout under OCR COST, and equip.
+
+        Full Grand Duel P2 support:
+        - Inspects Grand Servants via the 3-CE modal (~0.6s, fallback to carousel) to accurately
+          identify Normal / Bond / Reward CEs and release COST/CE locks only for slots being replaced.
+        - Jointly optimizes normal COST-budgeted slots (including Grand Normal slot if enabled) AND
+          Grand 0-COST Reward-Up slots (`報酬アップ礼装`), then auto-equips EVERY assignment.
+        """
         cache_root = self.atlas_cache.db_path.parent
         catalog = load_bond_ce_catalog(cache_root, self.device.mapper.server)
-        candidate_all_ids = list(catalog.keys()) + [
-            m.ce_id for m in own_by_slot.values() if m.ce_id is not None
-        ]
+        candidate_all_ids = list(
+            dict.fromkeys(
+                list(catalog.keys())
+                + [m.ce_id for m in own_by_slot.values() if m.ce_id is not None]
+                + [m.bond_ce_id for m in own_by_slot.values() if m.bond_ce_id is not None]
+                + [m.reward_ce_id for m in own_by_slot.values() if m.reward_ce_id is not None]
+            )
+        )
 
         # 1) Read live TOTAL COST via OCR and inspect ALL 6 slots (servants & CEs) on Team screen
         team_frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
         if team_frame is None:
-            return False, {}, step_idx
+            return False, {}, {}, step_idx
 
+        resolved_grand_slots: set[int] = (
+            set(grand_slots)
+            if grand_slots is not None
+            else self._detect_grand_slots(team_frame, own_by_slot, game_support_slot)
+        )
         directory = load_servant_directory(cache_root, self.device.mapper.server)
         full_bond_set = set(cfg.bond_full_slots)
         plan_svt_ids = {m.svt_id for m in own_by_slot.values()}
@@ -5412,7 +6622,8 @@ class TeamFormationBuilder:
                             f"（未识别具体名称{ocr_hint}），已按通用羁绊收益纳入计算",
                         )
 
-        # Skip any plan-empty target slot that currently has NO servant loaded in-game
+        # Skip any plan-empty target slot that currently has NO servant loaded in-game.
+        # Grand slots in `target_slots` are supported via the 3-CE modal (`通常礼装`).
         active_target_slots: list[int] = []
         for slot in target_slots:
             if slot not in own_by_slot and slot not in loaded_slots:
@@ -5420,24 +6631,160 @@ class TeamFormationBuilder:
                 continue
             active_target_slots.append(slot)
 
-        if not active_target_slots:
+        active_grand_reward_slots: list[int] = [
+            s
+            for s in (grand_reward_slots or [])
+            if 0 <= s < 6
+            and s != game_support_slot
+            and s in resolved_grand_slots
+            and (s in own_by_slot or s in loaded_slots)
+        ]
+
+        if not active_target_slots and not active_grand_reward_slots:
             self._emit("log", "勾选的羁绊礼装替换槽位当前均无从者，跳过羁绊礼装填充")
-            return True, {}, step_idx
+            return True, {}, {}, step_idx
 
         cost_reading = self.team_vision.read_total_cost(team_frame, on_box_screen=False)
         target_set = set(active_target_slots)
+        grand_reward_set = set(active_grand_reward_slots)
         excluded_ce_ids: list[int] = []
+        protected_grand_ce_ids: set[int] = set()
+        live_grand_ces: dict[int, set[int]] = {}
+        current_grand_reward_ce_ids: dict[int, int | None] = {}
+        live_party_owned_ces: list[ScannedOwnedCe] = []
         current_target_ce_ids: dict[int, int | None] = {}
         current_target_ce_costs: dict[int, int] = {}
         freed_target_cost = 0
 
+        def _lookup_ce_cost(ce_id: int | None, slot_idx: int, is_eq: bool) -> int:
+            if not is_eq:
+                return 0
+            if ce_id is not None:
+                if ce_id in catalog:
+                    return catalog[ce_id].cost
+                for reg in (
+                    ("CN", "JP") if self.device.mapper.server == "CN" else ("JP", "CN")
+                ):
+                    ent = self.atlas_cache.get_entity("equip", ce_id, reg)
+                    if ent is not None:
+                        rc = ent.load_meta().get("cost")
+                        if isinstance(rc, int) and rc >= 0:
+                            return rc
+                        break
+                return 12
+            ocr_ce_cost = self.team_vision.read_team_slot_ce_cost(team_frame, slot_idx)
+            return ocr_ce_cost if (ocr_ce_cost is not None and ocr_ce_cost > 0) else 12
+
         for slot in range(6):
             if slot == game_support_slot:
                 continue
+            if slot in resolved_grand_slots:
+                # Prefer fast, exact 3-CE modal inspection (~0.6s); fallback to carousel sampling.
+                sub_info, returned_fr = self._inspect_grand_slot_via_modal(
+                    slot, candidate_all_ids, cfg
+                )
+                if returned_fr is not None:
+                    team_frame = returned_fr
+                member_g = own_by_slot.get(slot)
+                locked_g_ces: set[int] = set()
+
+                if sub_info:
+                    norm_cid, norm_eq, norm_mlb = sub_info.get("normal", (None, False, False))
+                    bond_cid, _bond_eq, _bond_mlb = sub_info.get("bond", (None, False, False))
+                    rew_cid, _rew_eq, rew_mlb = sub_info.get("reward", (None, False, False))
+                    live_grand_ces[slot] = {
+                        c for c in (norm_cid, bond_cid, rew_cid) if c is not None
+                    }
+                    if bond_cid is not None:
+                        locked_g_ces.add(bond_cid)
+                    if member_g is not None and member_g.bond_ce_id is not None:
+                        locked_g_ces.add(member_g.bond_ce_id)
+
+                    if slot in target_set:
+                        current_target_ce_ids[slot] = norm_cid
+                        norm_cost = _lookup_ce_cost(norm_cid, slot, norm_eq)
+                        current_target_ce_costs[slot] = norm_cost
+                        freed_target_cost += norm_cost
+                        if norm_cid is not None and norm_cid in catalog:
+                            live_party_owned_ces.append(
+                                ScannedOwnedCe(
+                                    ce_id=norm_cid,
+                                    is_mlb=norm_mlb,
+                                    is_equipped=True,
+                                    score=0.95,
+                                )
+                            )
+                    else:
+                        if norm_cid is not None:
+                            locked_g_ces.add(norm_cid)
+                        if member_g is not None and member_g.ce_id is not None:
+                            locked_g_ces.add(member_g.ce_id)
+
+                    if slot in grand_reward_set:
+                        current_grand_reward_ce_ids[slot] = rew_cid
+                        if rew_cid is not None and rew_cid in catalog:
+                            live_party_owned_ces.append(
+                                ScannedOwnedCe(
+                                    ce_id=rew_cid,
+                                    is_mlb=rew_mlb,
+                                    is_equipped=True,
+                                    score=0.95,
+                                )
+                            )
+                        elif rew_cid is not None:
+                            locked_g_ces.add(rew_cid)
+                    else:
+                        if rew_cid is not None:
+                            locked_g_ces.add(rew_cid)
+                        if member_g is not None and member_g.reward_ce_id is not None:
+                            locked_g_ces.add(member_g.reward_ce_id)
+
+                    protected_grand_ce_ids |= locked_g_ces
+                    excluded_ce_ids.extend(sorted(locked_g_ces))
+                else:
+                    found_g_ces, team_frame = self._sample_grand_slot_ces(
+                        team_frame, slot, candidate_all_ids, cfg, stop_on_all_found=False
+                    )
+                    live_grand_ces[slot] = found_g_ces
+                    if member_g is not None:
+                        if slot not in target_set and member_g.ce_id is not None:
+                            locked_g_ces.add(member_g.ce_id)
+                        if member_g.bond_ce_id is not None:
+                            locked_g_ces.add(member_g.bond_ce_id)
+                        if slot not in grand_reward_set and member_g.reward_ce_id is not None:
+                            locked_g_ces.add(member_g.reward_ce_id)
+                    if slot in target_set:
+                        est_cost = _lookup_ce_cost(None, slot, True)
+                        current_target_ce_ids[slot] = None
+                        current_target_ce_costs[slot] = est_cost
+                        freed_target_cost += est_cost
+                    if slot not in grand_reward_set and slot not in target_set:
+                        locked_g_ces |= found_g_ces
+                    else:
+                        locked_g_ces |= {cid for cid in found_g_ces if cid not in catalog}
+                        for cid in sorted(found_g_ces):
+                            if cid in catalog and cid not in locked_g_ces:
+                                live_party_owned_ces.append(
+                                    ScannedOwnedCe(
+                                        ce_id=cid, is_mlb=True, is_equipped=True, score=0.95
+                                    )
+                                )
+                    protected_grand_ce_ids |= locked_g_ces
+                    excluded_ce_ids.extend(sorted(locked_g_ces))
+
+                if locked_g_ces:
+                    g_names = [
+                        catalog[cid].display_name if cid in catalog else f"#{cid}"
+                        for cid in sorted(locked_g_ces)
+                    ]
+                    self._emit(
+                        "log",
+                        f"已保护 {slot + 1} 号位冠位固定礼装（不重复分配/不扒走）："
+                        + "、".join(g_names),
+                    )
+                continue
+
             if slot in target_set:
-                # If all party CEs were just cleared via 'パーティの概念礼装をすべて解除',
-                # or the CE slot is visually empty, NEVER let noisy OCR (e.g. '3+0' -> '3+9')
-                # hallucinate an equipped CE and trigger a spurious unequip/filter-reset!
                 if all_party_ces_cleared or not self.team_vision.is_team_ce_slot_equipped(
                     team_frame, slot
                 ):
@@ -5448,25 +6795,16 @@ class TeamFormationBuilder:
                     team_frame, slot, candidate_all_ids
                 )
                 current_target_ce_ids[slot] = detected_cid
-                slot_ce_cost = 0
-                if detected_cid is not None:
-                    if detected_cid in catalog:
-                        slot_ce_cost = catalog[detected_cid].cost
-                    else:
-                        # Look up cached Atlas equip cost, fallback 12 for 5★ / standard CE
-                        slot_ce_cost = 12
-                        for reg in (("CN", "JP") if self.device.mapper.server == "CN" else ("JP", "CN")):
-                            ent = self.atlas_cache.get_entity("equip", detected_cid, reg)
-                            if ent is not None:
-                                rc = ent.load_meta().get("cost")
-                                if isinstance(rc, int) and rc >= 0:
-                                    slot_ce_cost = rc
-                                break
-                else:
-                    # Target slot holds an unknown non-bond CE (e.g. event CE or Black Grail):
-                    # read exact CE COST from the card's 'COST svt+ce' row, fallback 12.
-                    ocr_ce_cost = self.team_vision.read_team_slot_ce_cost(team_frame, slot)
-                    slot_ce_cost = ocr_ce_cost if (ocr_ce_cost is not None and ocr_ce_cost > 0) else 12
+                slot_ce_cost = _lookup_ce_cost(detected_cid, slot, True)
+                if detected_cid is not None and detected_cid in catalog:
+                    live_party_owned_ces.append(
+                        ScannedOwnedCe(
+                            ce_id=detected_cid,
+                            is_mlb=self.team_vision.is_team_ce_slot_mlb(team_frame, slot),
+                            is_equipped=True,
+                            score=0.95,
+                        )
+                    )
                 current_target_ce_costs[slot] = slot_ce_cost
                 freed_target_cost += slot_ce_cost
             else:
@@ -5485,31 +6823,68 @@ class TeamFormationBuilder:
                     excluded_ce_ids.append(own_by_slot[slot].ce_id)
 
         # Ensure we are strictly back on Team Confirmation screen before tapping into CE Box
-        # (protects against a slow Servant Detail close animation).
         cur_before_ce = self._wait_for_team_screen(min(2.0, cfg.screen_wait_timeout_sec))
         if cur_before_ce is None:
             cur_before_ce = self._close_servant_detail_to_team(self.device.capture(), cfg)
         if cur_before_ce is not None:
             team_frame = cur_before_ce
 
-        # 2) Enter first target slot's CE Box, apply 5★ (+4★) + 絆アップ filter, and scan owned CEs
+        # 2) Enter CE Box (prefer a normal slot; fallback to Grand modal -> normal sub-box)
         step_idx += 1
         rar_desc = "5★/4★" if cfg.bond_include_4star else "5★"
         self._advance_step(
             step_idx, total_steps, f"筛选 {rar_desc}+絆アップ 扫描已拥有羁绊礼装"
         )
-        first_slot = active_target_slots[0]
-        cx, cy = self.device.mapper.get_point("team_ce_slots", first_slot)
-        self.device.tap(cx, cy)
-        box_frame = self._wait_leave_team_screen(cfg.screen_wait_timeout_sec)
+        scan_entry_slot: int | None = next(
+            (s for s in active_target_slots if s not in resolved_grand_slots),
+            None,
+        ) or next(
+            (
+                s
+                for s in range(6)
+                if s != game_support_slot
+                and s not in resolved_grand_slots
+                and (s in own_by_slot or s in loaded_slots)
+            ),
+            None,
+        )
+        scanned_via_grand_modal = False
+        if scan_entry_slot is not None:
+            cx, cy = self.device.mapper.get_point("team_ce_slots", scan_entry_slot)
+            self.device.tap(cx, cy)
+            box_frame = self._wait_leave_team_screen(cfg.screen_wait_timeout_sec)
+        elif resolved_grand_slots:
+            # All loaded own slots are Grand -> scan via Grand 3-CE modal -> 通常礼装 sub-box
+            g_scan_slot = min(resolved_grand_slots)
+            modal_fr = self._open_grand_ce_modal(g_scan_slot, cfg)
+            box_frame = None
+            if modal_fr is not None:
+                if "grand_ce_normal_slot" in self.device.mapper.layout.get("points", {}):
+                    nx, ny = self.device.mapper.get_point("grand_ce_normal_slot")
+                else:
+                    nx, ny = self.device.mapper.map_point((586, 465), "center")
+                self.device.tap(nx, ny)
+                sub_dl = time.monotonic() + cfg.screen_wait_timeout_sec
+                while not self._stop_event.is_set() and time.monotonic() < sub_dl:
+                    self._sleep(0.22)
+                    cur = self.device.capture()
+                    if not self.team_vision.is_grand_ce_modal_open(
+                        cur
+                    ) and not self.battle_vision.is_stage(cur, "team"):
+                        box_frame = cur
+                        scanned_via_grand_modal = True
+                        break
+        else:
+            box_frame = None
+
         if box_frame is None:
             if not self._stop_event.is_set():
                 self._trigger_alert(
                     reason="auto_team_box_entry_failed",
                     title="未能进入礼装选择界面，已停机",
-                    detail=f"点击 {first_slot + 1} 号位礼装槽准备扫描羁绊礼装时，画面未切换到礼装列表。",
+                    detail="准备扫描羁绊礼装时画面未能切换到礼装列表，请检查队伍编成后重试。",
                 )
-            return False, {}, step_idx
+            return False, {}, {}, step_idx
 
         if cost_reading is None:
             cost_reading = self.team_vision.read_total_cost(box_frame, on_box_screen=True)
@@ -5523,13 +6898,36 @@ class TeamFormationBuilder:
             catalog, cfg, bond_filter_applied=bond_filter_ok
         )
 
+        # Merge any bond CEs already seen equipped on live target / optimized Grand slots
+        # whose CE Box card was occluded by FGO's black '装備中 <Servant>' banner.
+        scanned_ce_ids = {o.ce_id for o in owned_ces}
+        supplemented_names: list[str] = []
+        for live_item in live_party_owned_ces:
+            if live_item.ce_id not in scanned_ce_ids:
+                owned_ces.append(live_item)
+                scanned_ce_ids.add(live_item.ce_id)
+                if live_item.ce_id in catalog:
+                    supplemented_names.append(catalog[live_item.ce_id].display_name)
+        if supplemented_names:
+            self._emit(
+                "log",
+                "补充纳入队内已佩戴羁绊礼装（避开「装備中」遮罩漏扫）："
+                + "、".join(supplemented_names),
+            )
+
         # Return to Team Confirmation screen cleanly
         bx, by = self.device.mapper.get_point("box_back_btn")
         self.device.tap(bx, by)
-        self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+        if scanned_via_grand_modal:
+            if self._wait_for_grand_ce_modal(cfg.screen_wait_timeout_sec) is not None:
+                self._close_grand_ce_modal(cfg, commit=False)
+            else:
+                self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
+        else:
+            self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
 
         if self._stop_event.is_set():
-            return False, {}, step_idx
+            return False, {}, {}, step_idx
 
         owned_names = [
             f"{catalog[o.ce_id].display_name}{'(满)' if o.is_mlb else ''}"
@@ -5539,7 +6937,11 @@ class TeamFormationBuilder:
         self._emit(
             "log",
             f"礼装 Box 扫描完成，共识别 {len(owned_ces)} 张羁绊礼装："
-            + ("、".join(owned_names[:10]) + ("…" if len(owned_names) > 10 else "") if owned_names else "无"),
+            + (
+                "、".join(owned_names[:10]) + ("…" if len(owned_names) > 10 else "")
+                if owned_names
+                else "无"
+            ),
         )
 
         if not owned_ces:
@@ -5551,7 +6953,7 @@ class TeamFormationBuilder:
                     "请确认羁绊礼装不在保管室内、已在「资料缓存」同步图源，或关闭「自动填充最优羁绊礼装」后重试。"
                 ),
             )
-            return False, {}, step_idx
+            return False, {}, {}, step_idx
 
         # 3) Compute available COST budget from OCR reading
         available_budget: int | None = None
@@ -5589,7 +6991,6 @@ class TeamFormationBuilder:
             f"计入羁绊收益从者（共 {sum(1 for s in servants if not s.is_support and not s.is_full_bond)} 人，"
             f"基础羁绊 {base_bond}）：{counted_desc or '无'}",
         )
-        # Emit top scanned candidate bond CE gains for transparent diagnostic verification
         from backend.core.engine.bond_ce import compute_ce_marginal_gain
 
         ranked_preview: list[tuple[float, str, int, bool]] = []
@@ -5613,43 +7014,114 @@ class TeamFormationBuilder:
             )
             self._emit("log", f"已扫礼装单卡收益排行：{top_str}")
 
-        # 4) Optimize & equip with automatic fallback re-optimization if a copy fails or exceeds COST
+        # 4) Optimize & auto-equip EVERY assignment (normal slots, Grand Normal, AND Grand Reward 0-COST)
         remaining_slots = list(active_target_slots)
+        remaining_grand_slots = list(active_grand_reward_slots)
         remaining_owned = list(owned_ces)
         remaining_excluded = list(excluded_ce_ids)
+        locked_party_ce_ids: set[int] = set(excluded_ce_ids) | set(protected_grand_ce_ids)
         remaining_budget = available_budget
         assigned_bond_ces: dict[int, tuple[int, str]] = {}
+        assigned_grand_reward_ces: dict[int, tuple[int, str]] = {}
+        completed_assign_dicts: list[dict[str, Any]] = []
+        completed_grand_hints: dict[int, dict[str, Any]] = {}
+        completed_gain = 0.0
+        completed_cost = 0
+        grand_normal_filter_ok = scanned_via_grand_modal and bond_filter_ok
+        grand_reward_filter_ok = False
         final_opt_dict: dict[str, Any] | None = None
 
-        for _attempt in range(len(active_target_slots) + 3):
-            if self._stop_event.is_set() or not remaining_slots:
+        def _publish_opt_snapshot(cur_opt: Any) -> None:
+            nonlocal final_opt_dict
+            snap = cur_opt.to_dict()
+            if completed_assign_dicts:
+                seen_keys = {
+                    (int(a.get("slot", -1)), str(a.get("slot_kind", "normal")))
+                    for a in completed_assign_dicts
+                }
+                merged_assigns = list(completed_assign_dicts) + [
+                    a
+                    for a in snap["assignments"]
+                    if (int(a.get("slot", -1)), str(a.get("slot_kind", "normal"))) not in seen_keys
+                ]
+                merged_assigns.sort(
+                    key=lambda item: (
+                        int(item.get("slot", 0)),
+                        0 if item.get("slot_kind", "normal") == "normal" else 1,
+                    )
+                )
+                snap["assignments"] = merged_assigns
+                rem_gain = sum(
+                    float(a.get("marginal_gain", 0.0))
+                    for a in snap["assignments"]
+                    if (int(a.get("slot", -1)), str(a.get("slot_kind", "normal"))) not in seen_keys
+                )
+                rem_cost = sum(
+                    int(a.get("effective_cost", 0))
+                    for a in snap["assignments"]
+                    if (int(a.get("slot", -1)), str(a.get("slot_kind", "normal"))) not in seen_keys
+                )
+                snap["total_bond_gain"] = round(completed_gain + rem_gain, 1)
+                snap["total_ce_cost"] = completed_cost + rem_cost
+                snap["available_cost_budget"] = available_budget
+            # Merge live equipped status into grand_reward_hints
+            merged_hints: dict[int, dict[str, Any]] = {
+                s: dict(h) for s, h in completed_grand_hints.items()
+            }
+            for gh in snap.get("grand_reward_hints", []):
+                gs = int(gh.get("slot", -1))
+                if gs not in merged_hints:
+                    merged_hints[gs] = dict(gh)
+            snap["grand_reward_hints"] = [merged_hints[k] for k in sorted(merged_hints)]
+            final_opt_dict = snap
+            self._update_status(bond_optimization=final_opt_dict)
+
+        max_attempts = len(active_target_slots) + len(active_grand_reward_slots) + 3
+        for _attempt in range(max_attempts):
+            if self._stop_event.is_set() or (not remaining_slots and not remaining_grand_slots):
                 break
             opt = optimize_bond_ces(
                 servants,
                 remaining_slots,
                 remaining_owned,
                 catalog,
+                grand_reward_slots=remaining_grand_slots,
                 excluded_ce_ids=remaining_excluded,
+                blacklisted_ce_ids=cfg.bond_excluded_ce_ids,
                 available_cost_budget=remaining_budget,
                 base_bond=base_bond,
                 atk_priority_slots=cfg.bond_atk_priority_slots,
                 prefer_frontline_atk=cfg.bond_prefer_frontline_atk,
                 include_4star=cfg.bond_include_4star,
             )
-            final_opt_dict = opt.to_dict()
-            self._update_status(bond_optimization=final_opt_dict)
+            for gh in opt.grand_reward_hints:
+                gh_slot = int(gh.get("slot", -1))
+                gh_cid = int(gh.get("ce_id", 0))
+                cur_rew = current_grand_reward_ce_ids.get(gh_slot)
+                gh["already_equipped"] = (
+                    cur_rew == gh_cid
+                    if gh_slot in current_grand_reward_ce_ids
+                    else gh_cid in live_grand_ces.get(gh_slot, set())
+                )
+                gh["auto_equipped"] = False
+
+            _publish_opt_snapshot(opt)
             if not opt.assignments:
                 for w in opt.warnings:
                     self._emit("log", f"羁绊礼装优化提示：{w}")
                 break
 
             plan_desc = " / ".join(
-                f"{a.slot + 1}号位→{a.ce.display_name}[{a.ce.atk_tier_label}, +{a.marginal_gain:.0f}]"
+                (
+                    f"{a.slot + 1}号位[冠位奖励·0 COST]→{a.ce.display_name}[{a.ce.atk_tier_label}, +{a.marginal_gain:.0f}]"
+                    if a.slot_kind == "grand_reward"
+                    else f"{a.slot + 1}号位→{a.ce.display_name}[{a.ce.atk_tier_label}, +{a.marginal_gain:.0f}]"
+                )
                 for a in opt.assignments
             )
             self._emit(
                 "log",
-                f"最优羁绊礼装方案（总增益 +{opt.total_bond_gain:.0f}，总 COST {opt.total_ce_cost}）：{plan_desc}",
+                f"最优羁绊礼装方案（总增益 +{opt.total_bond_gain:.0f}，普通槽 COST {opt.total_ce_cost}）：{plan_desc}",
             )
             for fh in opt.form_hints:
                 fh_ces = "、".join(f"「{c}」" for c in fh.get("triggered_ces", []))
@@ -5660,11 +7132,12 @@ class TeamFormationBuilder:
                     f"【{fh['recommended_form']}】{fh_cos}以吃满{fh_ces}加成（+{fh['extra_bond_gain']:.0f}）",
                 )
 
-            # 4a) Free COST FIRST: unequip any old CE sitting on COST-unallocated target slots
-            # so equipping a new CE onto a previously-empty slot never causes temporary COST overflow.
+            # 4a) Free COST FIRST: unequip old CE sitting on COST-unallocated normal target slots
             for u_slot in opt.unallocated_slots:
                 if self._stop_event.is_set():
-                    return False, assigned_bond_ces, step_idx
+                    return False, assigned_bond_ces, assigned_grand_reward_ces, step_idx
+                if u_slot in resolved_grand_slots:
+                    continue
                 old_cost = current_target_ce_costs.get(u_slot, 0)
                 if old_cost <= 0:
                     continue
@@ -5686,63 +7159,201 @@ class TeamFormationBuilder:
                         f"未能自动卸下 {u_slot + 1} 号位旧礼装，继续按当前剩余 COST 尝试装备",
                     )
 
-            # 4b) Execute assignments in cost-delta ascending order (replacements with delta <= 0
-            # BEFORE empty slots with delta > 0) so intermediate TOTAL COST never exceeds final COST.
-            ordered_assignments = sorted(
-                opt.assignments,
+            # 4b) Order assignments to avoid unnecessary CE transfer popups & intermediate COST caps:
+            # 1) grand_reward assignments whose target CE is NOT currently worn on a remaining normal slot
+            #    (replaces Grand's old reward CE first, freeing it cleanly for normal slots)
+            # 2) normal-slot assignments sorted by cost-delta ascending (delta <= 0 before empty slots)
+            # 3) remaining grand_reward assignments
+            normal_assigns = [a for a in opt.assignments if a.slot_kind == "normal"]
+            grand_reward_assigns = [a for a in opt.assignments if a.slot_kind == "grand_reward"]
+            normal_current_cids = {
+                current_target_ce_ids.get(a.slot)
+                for a in normal_assigns
+                if current_target_ce_ids.get(a.slot) is not None
+            }
+            early_grand_rewards = [
+                a for a in grand_reward_assigns if a.ce.ce_id not in normal_current_cids
+            ]
+            late_grand_rewards = [
+                a for a in grand_reward_assigns if a.ce.ce_id in normal_current_cids
+            ]
+            ordered_normal = sorted(
+                normal_assigns,
                 key=lambda a: (a.ce.cost - current_target_ce_costs.get(a.slot, 0), a.slot),
             )
+            execution_queue = early_grand_rewards + ordered_normal + late_grand_rewards
+            hints_by_slot = {int(h.get("slot", -1)): h for h in opt.grand_reward_hints}
 
             need_reopt = False
-            for assign in ordered_assignments:
+            for assign in execution_queue:
                 if self._stop_event.is_set():
-                    return False, assigned_bond_ces, step_idx
+                    return False, assigned_bond_ces, assigned_grand_reward_ces, step_idx
                 slot = assign.slot
                 ce_id = assign.ce.ce_id
                 ce_name = assign.ce.display_name
+                is_grand_rew = assign.slot_kind == "grand_reward"
+                is_grand_norm = (not is_grand_rew) and (slot in resolved_grand_slots)
 
                 step_idx = min(step_idx + 1, total_steps - 1)
-                self._advance_step(
-                    step_idx, total_steps, f"{slot + 1} 号位装备最优羁绊礼装「{ce_name}」"
+                step_title = (
+                    f"{slot + 1} 号位冠位奖励槽(0 COST)装备「{ce_name}」"
+                    if is_grand_rew
+                    else (
+                        f"{slot + 1} 号位冠位通常槽装备「{ce_name}」"
+                        if is_grand_norm
+                        else f"{slot + 1} 号位装备最优羁绊礼装「{ce_name}」"
+                    )
                 )
+                self._advance_step(step_idx, total_steps, step_title)
 
+                if is_grand_rew:
+                    cur_rew = current_grand_reward_ce_ids.get(slot)
+                    already_rew = (
+                        cur_rew == ce_id
+                        if slot in current_grand_reward_ce_ids
+                        else ce_id in live_grand_ces.get(slot, set())
+                    )
+                    if already_rew:
+                        self._emit(
+                            "log",
+                            f"✅ {slot + 1} 号位冠位奖励槽已佩戴最优羁绊礼装「{ce_name}」（0 COST），跳过重复操作",
+                        )
+                        assigned_grand_reward_ces[slot] = (ce_id, ce_name)
+                        completed_assign_dicts.append(assign.to_dict())
+                        completed_gain += assign.marginal_gain
+                        if slot in hints_by_slot:
+                            h_copy = dict(hints_by_slot[slot])
+                            h_copy["already_equipped"] = True
+                            h_copy["auto_equipped"] = False
+                            completed_grand_hints[slot] = h_copy
+                        remaining_grand_slots = [s for s in remaining_grand_slots if s != slot]
+                        remaining_excluded.append(ce_id)
+                        locked_party_ce_ids.add(ce_id)
+                        _publish_opt_snapshot(opt)
+                        continue
+
+                    protect_copy = ce_id in locked_party_ce_ids
+                    pick_res = self._pick_grand_sub_ce_by_id(
+                        slot,
+                        "reward",
+                        ce_id,
+                        ce_name,
+                        require_mlb=assign.is_mlb,
+                        cfg=cfg,
+                        skip_filter=grand_reward_filter_ok,
+                        apply_bond_filter=not grand_reward_filter_ok,
+                        alert_on_missing=False,
+                        max_scrolls_override=12,
+                        exclude_in_party=protect_copy,
+                        allow_steal_confirm=not protect_copy,
+                    )
+                    if pick_res == "ok":
+                        grand_reward_filter_ok = True
+                        assigned_grand_reward_ces[slot] = (ce_id, ce_name)
+                        current_grand_reward_ce_ids[slot] = ce_id
+                        completed_assign_dicts.append(assign.to_dict())
+                        completed_gain += assign.marginal_gain
+                        if slot in hints_by_slot:
+                            h_copy = dict(hints_by_slot[slot])
+                            h_copy["already_equipped"] = False
+                            h_copy["auto_equipped"] = True
+                            completed_grand_hints[slot] = h_copy
+                        with self._lock:
+                            if slot not in self._status.ces_updated:
+                                self._status.ces_updated.append(slot)
+                        remaining_grand_slots = [s for s in remaining_grand_slots if s != slot]
+                        remaining_excluded.append(ce_id)
+                        locked_party_ce_ids.add(ce_id)
+                        _publish_opt_snapshot(opt)
+                        continue
+                    if pick_res == "error":
+                        return False, assigned_bond_ces, assigned_grand_reward_ces, step_idx
+
+                    self._emit(
+                        "log",
+                        f"冠位奖励槽 Box 中未能选定「{ce_name}」，自动剔除并重算次优羁绊礼装",
+                    )
+                    remaining_owned = [
+                        o
+                        for o in remaining_owned
+                        if not (o.ce_id == ce_id and o.is_mlb == assign.is_mlb)
+                    ]
+                    need_reopt = True
+                    break
+
+                # Normal slot (or Grand Normal sub-slot)
                 if current_target_ce_ids.get(slot) == ce_id:
                     self._emit("log", f"{slot + 1} 号位已装备「{ce_name}」，跳过重复操作")
                     assigned_bond_ces[slot] = (ce_id, ce_name)
+                    completed_assign_dicts.append(assign.to_dict())
+                    completed_gain += assign.marginal_gain
+                    completed_cost += assign.effective_cost
                     current_target_ce_costs[slot] = assign.ce.cost
                     remaining_slots = [s for s in remaining_slots if s != slot]
                     remaining_excluded.append(ce_id)
+                    locked_party_ce_ids.add(ce_id)
                     if remaining_budget is not None:
                         remaining_budget = max(0, remaining_budget - assign.ce.cost)
+                    _publish_opt_snapshot(opt)
                     continue
 
-                pick_res = self._pick_ce_by_id_for_slot(
-                    slot,
-                    ce_id,
-                    ce_name,
-                    require_mlb=assign.is_mlb,
-                    cfg=cfg,
-                    skip_filter=bond_filter_ok,
-                    apply_bond_filter=not bond_filter_ok,
-                    alert_on_missing=False,
-                    max_scrolls_override=12,
-                )
+                protect_copy = ce_id in locked_party_ce_ids
+                if is_grand_norm:
+                    pick_res = self._pick_grand_sub_ce_by_id(
+                        slot,
+                        "normal",
+                        ce_id,
+                        ce_name,
+                        require_mlb=assign.is_mlb,
+                        cfg=cfg,
+                        skip_filter=grand_normal_filter_ok,
+                        apply_bond_filter=not grand_normal_filter_ok,
+                        alert_on_missing=False,
+                        max_scrolls_override=12,
+                        exclude_in_party=protect_copy,
+                        allow_steal_confirm=not protect_copy,
+                    )
+                else:
+                    pick_res = self._pick_ce_by_id_for_slot(
+                        slot,
+                        ce_id,
+                        ce_name,
+                        require_mlb=assign.is_mlb,
+                        cfg=cfg,
+                        skip_filter=bond_filter_ok,
+                        apply_bond_filter=not bond_filter_ok,
+                        alert_on_missing=False,
+                        max_scrolls_override=12,
+                        exclude_in_party=protect_copy,
+                        allow_steal_confirm=not protect_copy,
+                        allow_temp_cost_exceeded=(
+                            assign.ce.cost < current_target_ce_costs.get(slot, 0)
+                        ),
+                    )
                 if pick_res == "ok":
-                    bond_filter_ok = True
+                    if is_grand_norm:
+                        grand_normal_filter_ok = True
+                    else:
+                        bond_filter_ok = True
                     assigned_bond_ces[slot] = (ce_id, ce_name)
+                    completed_assign_dicts.append(assign.to_dict())
+                    completed_gain += assign.marginal_gain
+                    completed_cost += assign.effective_cost
                     current_target_ce_ids[slot] = ce_id
                     current_target_ce_costs[slot] = assign.ce.cost
                     with self._lock:
-                        self._status.ces_updated.append(slot)
+                        if slot not in self._status.ces_updated:
+                            self._status.ces_updated.append(slot)
                     remaining_slots = [s for s in remaining_slots if s != slot]
                     remaining_excluded.append(ce_id)
+                    locked_party_ce_ids.add(ce_id)
                     if remaining_budget is not None:
                         remaining_budget = max(0, remaining_budget - assign.ce.cost)
+                    _publish_opt_snapshot(opt)
                     continue
                 if pick_res == "error":
-                    return False, assigned_bond_ces, step_idx
+                    return False, assigned_bond_ces, assigned_grand_reward_ces, step_idx
 
-                # Dynamic fallback: remove failed CE (or tighten budget on COST overflow) and re-solve
                 if pick_res == "cost_exceeded":
                     self._emit(
                         "log",
@@ -5768,7 +7379,7 @@ class TeamFormationBuilder:
             if not need_reopt:
                 break
 
-        return True, assigned_bond_ces, step_idx
+        return True, assigned_bond_ces, assigned_grand_reward_ces, step_idx
 
     def _commit_team_edits_if_needed(self, cfg: TeamSyncConfig) -> bool:
         """If Team screen is in unsaved-edit state ('決定'), commit edits so 'マスター装備' is visible."""
@@ -5917,6 +7528,9 @@ class TeamFormationBuilder:
         own_by_slot: dict[int, TeamMember],
         *,
         assigned_bond_ces: dict[int, tuple[int, str]] | None = None,
+        assigned_grand_reward_ces: dict[int, tuple[int, str]] | None = None,
+        grand_ces_equipped: list[tuple[int, GrandCeSubSlot, int, str]] | None = None,
+        grand_slots: set[int] | None = None,
     ) -> bool:
         frame = self._wait_for_team_screen(cfg.screen_wait_timeout_sec)
         if frame is None:
@@ -5929,7 +7543,22 @@ class TeamFormationBuilder:
             return False
 
         bond_map = assigned_bond_ces or {}
+        grand_rew_map = assigned_grand_reward_ces or {}
+        grand_set = (
+            set(grand_slots)
+            if grand_slots is not None
+            else {s for s, m in own_by_slot.items() if m.is_grand}
+        )
         bond_target_set = set(cfg.bond_ce_slots) if cfg.auto_bond_ce else set()
+
+        # Collect expected Grand sub-slot CEs per Grand slot so each Grand slot opens modal at most once
+        expected_grand_sub: dict[int, dict[GrandCeSubSlot, tuple[int, str]]] = {}
+        for g_slot, sub_slot, cid, cname in grand_ces_equipped or []:
+            if g_slot in grand_set:
+                expected_grand_sub.setdefault(g_slot, {})[sub_slot] = (cid, cname)
+        for g_slot, (cid, cname) in grand_rew_map.items():
+            if g_slot in grand_set:
+                expected_grand_sub.setdefault(g_slot, {})["reward"] = (cid, cname)
 
         for slot, member in sorted(own_by_slot.items()):
             if self.battle_vision.has_team_servant_templates(member.svt_id):
@@ -5952,20 +7581,26 @@ class TeamFormationBuilder:
                 and (not cfg.respect_member_ce_toggle or member.check_ce)
                 and self.battle_vision.has_team_ce_templates(member.ce_id)
             ):
-                ce_ok, ce_sc = self.battle_vision.verify_team_ce(frame, slot, member.ce_id)
-                if not ce_ok:
-                    ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
-                    self._trigger_alert(
-                        reason="auto_team_verify_failed",
-                        title="礼装终态复核未通过，已自动停机",
-                        detail=(
-                            f"调整完成后复核 {slot + 1} 号位礼装「{ce_name}」未通过（匹配度 {ce_sc:.2f}）。\n"
-                            "请检查是否因 COST 超限导致礼装未能装备。"
-                        ),
-                    )
-                    return False
+                ce_name = member.ce_name_cn or member.ce_name or f"ID {member.ce_id}"
+                if slot in grand_set:
+                    expected_grand_sub.setdefault(slot, {}).setdefault("normal", (member.ce_id, ce_name))
+                else:
+                    ce_ok, ce_sc = self.battle_vision.verify_team_ce(frame, slot, member.ce_id)
+                    if not ce_ok:
+                        self._trigger_alert(
+                            reason="auto_team_verify_failed",
+                            title="礼装终态复核未通过，已自动停机",
+                            detail=(
+                                f"调整完成后复核 {slot + 1} 号位礼装「{ce_name}」未通过（匹配度 {ce_sc:.2f}）。\n"
+                                "请检查是否因 COST 超限导致礼装未能装备。"
+                            ),
+                        )
+                        return False
 
         for slot, (bond_ce_id, bond_ce_name) in sorted(bond_map.items()):
+            if slot in grand_set:
+                expected_grand_sub.setdefault(slot, {})["normal"] = (bond_ce_id, bond_ce_name)
+                continue
             if self.battle_vision.has_team_ce_templates(bond_ce_id):
                 ce_ok, ce_sc = self.battle_vision.verify_team_ce(frame, slot, bond_ce_id)
                 if not ce_ok:
@@ -5978,6 +7613,52 @@ class TeamFormationBuilder:
                         ),
                     )
                     return False
+
+        # Verify Grand sub-slot CEs via 3-CE modal (~0.6s, fallback to carousel)
+        sub_labels: dict[GrandCeSubSlot, str] = {
+            "normal": "通常礼装",
+            "bond": "羁绊礼装",
+            "reward": "奖励礼装",
+        }
+        for g_slot, sub_targets in sorted(expected_grand_sub.items()):
+            verifiable = {
+                sub: (cid, nm)
+                for sub, (cid, nm) in sub_targets.items()
+                if self.battle_vision.has_team_ce_templates(cid)
+            }
+            if not verifiable:
+                continue
+            target_cids = [cid for cid, _ in verifiable.values()]
+            sub_info, returned_fr = self._inspect_grand_slot_via_modal(g_slot, target_cids, cfg)
+            if returned_fr is not None:
+                frame = returned_fr
+            if sub_info:
+                for sub, (cid, nm) in verifiable.items():
+                    if sub_info.get(sub, (None, False, False))[0] != cid:
+                        self._trigger_alert(
+                            reason="auto_team_verify_failed",
+                            title="冠位礼装终态复核未通过，已自动停机",
+                            detail=(
+                                f"调整完成后复核 {g_slot + 1} 号位冠位「{sub_labels[sub]}」"
+                                f"礼装「{nm}」未通过，请检查冠位编成弹窗是否生效。"
+                            ),
+                        )
+                        return False
+            else:
+                found_g, frame = self._sample_grand_slot_ces(
+                    frame, g_slot, target_cids, cfg, stop_on_all_found=True
+                )
+                for sub, (cid, nm) in verifiable.items():
+                    if cid not in found_g:
+                        self._trigger_alert(
+                            reason="auto_team_verify_failed",
+                            title="冠位礼装终态复核未通过，已自动停机",
+                            detail=(
+                                f"轮播复核未检测到 {g_slot + 1} 号位冠位「{sub_labels[sub]}」"
+                                f"礼装「{nm}」，请检查是否成功保存。"
+                            ),
+                        )
+                        return False
 
         if cfg.sync_mystic_code and plan.mystic_code is not None:
             mc_ok, mc_sc = self.battle_vision.verify_mystic_code(frame, plan.mystic_code.mc_id)

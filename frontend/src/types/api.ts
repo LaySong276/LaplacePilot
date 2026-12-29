@@ -25,8 +25,10 @@ export interface AutoTeamConfig {
   keep_empty_slot_servants: boolean;
   auto_bond_ce?: boolean;
   bond_ce_slots?: number[];
+  bond_grand_reward_slots?: number[];
   bond_full_slots?: number[];
   bond_atk_priority_slots?: number[];
+  bond_excluded_ce_ids?: number[];
   bond_prefer_frontline_atk?: boolean;
   bond_include_4star?: boolean;
   bond_base_points?: number | null;
@@ -35,6 +37,10 @@ export interface AutoTeamConfig {
 
 export interface BondSlotAssignment {
   slot: number;
+  slot_kind?: "normal" | "grand_reward";
+  cost_free?: boolean;
+  effective_cost?: number;
+  manual_apply_required?: boolean;
   ce_id: number;
   ce_name: string;
   rarity: number;
@@ -70,6 +76,24 @@ export interface BondFormHint {
   extra_bond_gain: number;
 }
 
+export interface BondGrandRewardHint {
+  slot: number;
+  svt_id: number;
+  name: string;
+  ce_id: number;
+  ce_name: string;
+  is_mlb: boolean;
+  atk_tier_label: string;
+  marginal_gain: number;
+  already_equipped: boolean;
+  auto_equipped?: boolean;
+}
+
+export interface BondExcludedCeInfo {
+  ce_id: number;
+  ce_name: string;
+}
+
 export interface BondOptimizationResult {
   assignments: BondSlotAssignment[];
   total_bond_gain: number;
@@ -80,6 +104,8 @@ export interface BondOptimizationResult {
   counted_servants?: BondCountedServant[];
   unallocated_slots: number[];
   form_hints?: BondFormHint[];
+  grand_reward_hints?: BondGrandRewardHint[];
+  excluded_ces?: BondExcludedCeInfo[];
   warnings: string[];
   quest_bond?: number | null;
 }
