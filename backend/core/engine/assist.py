@@ -523,43 +523,69 @@ class AssistMatcher:
             if not filt.require_grand and filt.check_ce and filt.ce_id is not None and len(grand_req_ces) <= 1:
                 ce_tpls = self._load_ce_templates(filt.ce_id)
                 report.ce_template_counts[str(filt.ce_id)] = len(ce_tpls)
-                ce_scale = scale * (242.0 / 150.0)
+                ce_scales = (scale * (236.0 / 150.0), scale * (242.0 / 150.0))
+                raw_ce_hits: list[tuple[float, Rect]] = []
                 for tpl in ce_tpls:
-                    hits = match_template_all(list_roi, tpl, threshold=0.70, scale=ce_scale, max_hits=6)
-                    for row_idx, (score, local_rect) in enumerate(hits, 1):
-                        abs_rect = self._offset(list_rect, local_rect)
-                        trace = AssistCandidateTrace(row_index=row_idx, y=abs_rect[1], is_grand=False)
-                        report.candidates.append(trace)
-                        if filt.require_full_ce:
-                            mlb_ok, mlb_sc = self._check_mlb_star_detail(frame, abs_rect)
-                            trace.ce_detail.append(
-                                {"ce_id": filt.ce_id, "score": round(score, 3), "mlb_ok": mlb_ok, "mlb_score": mlb_sc}
-                            )
-                            if not mlb_ok:
-                                trace.ce_ok = False
-                                trace.reject_code = "ce_not_mlb"
-                                trace.reject_reason = "礼装未满破"
-                                continue
-                        row_y1 = max(0, abs_rect[1] - round(150 * scale))
-                        row_y2 = min(fh, abs_rect[3] + round(40 * scale))
-                        if filt.only_friend:
-                            fr_ok, fr_sc = self._check_friend_row_detail(frame, row_y1, row_y2)
-                            trace.friend_ok = fr_ok
-                            trace.friend_score = fr_sc
-                            if not fr_ok:
-                                trace.reject_code = "not_friend"
-                                trace.reject_reason = "非好友"
-                                continue
-                        trace.ce_ok = True
-                        trace.accepted = True
-                        report.matched = True
-                        cx = (abs_rect[0] + abs_rect[2]) // 2
-                        cy = (abs_rect[1] + abs_rect[3]) // 2
-                        return AssistMatch(
-                            click_pos=(cx, cy),
-                            score=score,
-                            boxes=[DetectionBox("Assist CE", abs_rect, score, category="assist")],
+                    ce_mask = self._build_event_safe_ce_mask(tpl, x_lo=0.06, x_hi=0.78)
+                    for ce_sc in ce_scales:
+                        hits = match_template_all(
+                            list_roi,
+                            tpl,
+                            mask=ce_mask,
+                            threshold=0.70,
+                            scale=ce_sc,
+                            max_hits=6,
                         )
+                        for sc, local_rect in hits:
+                            patch = crop_roi(list_roi, local_rect)
+                            if self._masked_color_similarity(patch, tpl, ce_mask) < 0.68:
+                                continue
+                            raw_ce_hits.append((sc, local_rect))
+                raw_ce_hits.sort(key=lambda item: item[0], reverse=True)
+                dedup_ce_hits: list[tuple[float, Rect]] = []
+                min_ce_gap = max(24, round(60 * scale))
+                for sc, local_rect in raw_ce_hits:
+                    cy_local = (local_rect[1] + local_rect[3]) // 2
+                    if any(
+                        abs(cy_local - ((r[1] + r[3]) // 2)) < min_ce_gap
+                        for _, r in dedup_ce_hits
+                    ):
+                        continue
+                    dedup_ce_hits.append((sc, local_rect))
+                for row_idx, (score, local_rect) in enumerate(dedup_ce_hits, 1):
+                    abs_rect = self._offset(list_rect, local_rect)
+                    trace = AssistCandidateTrace(row_index=row_idx, y=abs_rect[1], is_grand=False)
+                    report.candidates.append(trace)
+                    if filt.require_full_ce:
+                        mlb_ok, mlb_sc = self._check_mlb_star_detail(frame, abs_rect)
+                        trace.ce_detail.append(
+                            {"ce_id": filt.ce_id, "score": round(score, 3), "mlb_ok": mlb_ok, "mlb_score": mlb_sc}
+                        )
+                        if not mlb_ok:
+                            trace.ce_ok = False
+                            trace.reject_code = "ce_not_mlb"
+                            trace.reject_reason = "礼装未满破"
+                            continue
+                    row_y1 = max(0, abs_rect[1] - round(150 * scale))
+                    row_y2 = min(fh, abs_rect[3] + round(40 * scale))
+                    if filt.only_friend:
+                        fr_ok, fr_sc = self._check_friend_row_detail(frame, row_y1, row_y2)
+                        trace.friend_ok = fr_ok
+                        trace.friend_score = fr_sc
+                        if not fr_ok:
+                            trace.reject_code = "not_friend"
+                            trace.reject_reason = "非好友"
+                            continue
+                    trace.ce_ok = True
+                    trace.accepted = True
+                    report.matched = True
+                    cx = (abs_rect[0] + abs_rect[2]) // 2
+                    cy = (abs_rect[1] + abs_rect[3]) // 2
+                    return AssistMatch(
+                        click_pos=(cx, cy),
+                        score=score,
+                        boxes=[DetectionBox("Assist CE", abs_rect, score, category="assist")],
+                    )
 
             # Search Grand Servant rows across all 3 CE slots (order-independent!)
             if grand_req_ces:
@@ -911,15 +937,70 @@ class AssistMatcher:
                 loaded.append(crop)
         return loaded
 
+    @staticmethod
+    def _build_event_safe_ce_mask(
+        tpl: np.ndarray,
+        *,
+        x_lo: float,
+        x_hi: float,
+        bl_x_max: float = 0.44,
+        bl_y_start: float = 0.46,
+    ) -> np.ndarray:
+        """Build an L-shaped binary mask excluding FGO's bottom-left event bonus overlay.
+
+        During events, Support List CE strips draw an item icon + '+1'/' +2'/'+100%' badge across
+        roughly the bottom-left 44% width x 54% height of the CE strip. Masking only that corner
+        keeps both the full upper band and the center-right art intact while staying immune to
+        event overlays.
+        """
+        th, tw = tpl.shape[:2]
+        mask = np.full((th, tw), 255, dtype=np.uint8)
+        if th < 4 or tw < 4 or x_hi <= x_lo or bl_x_max <= x_lo:
+            return mask
+        cut_x = max(0, min(tw, round((bl_x_max - x_lo) / (x_hi - x_lo) * tw)))
+        cut_y = max(0, min(th, round(bl_y_start * th)))
+        if cut_x > 0 and cut_y < th:
+            mask[cut_y:, :cut_x] = 0
+        return mask
+
+    @staticmethod
+    def _masked_color_similarity(
+        patch: np.ndarray,
+        template: np.ndarray,
+        mask: np.ndarray | None = None,
+    ) -> float:
+        """Compute BGR MAE color similarity (0..1) over unmasked CE pixels only."""
+        if patch is None or template is None or patch.size == 0 or template.size == 0:
+            return 0.0
+        ph, pw = patch.shape[:2]
+        th, tw = template.shape[:2]
+        if ph < 2 or pw < 2 or th < 2 or tw < 2:
+            return 0.0
+        interp = cv2.INTER_AREA if (pw <= tw and ph <= th) else cv2.INTER_LINEAR
+        tpl_res = cv2.resize(template, (pw, ph), interpolation=interp).astype(np.float32)
+        p_f = patch.astype(np.float32)
+        if mask is not None and mask.size > 0:
+            m_res = cv2.resize(mask, (pw, ph), interpolation=cv2.INTER_NEAREST) > 127
+            if np.any(m_res):
+                mae = float(np.mean(np.abs(p_f[m_res] - tpl_res[m_res])))
+                return max(0.0, 1.0 - mae / 128.0)
+        mae = float(np.mean(np.abs(p_f - tpl_res)))
+        return max(0.0, 1.0 - mae / 128.0)
+
     def _load_ce_templates(self, ce_id: int) -> list[np.ndarray]:
         paths = self.atlas_cache.list_entity_assets("equip", ce_id, "equip_face")
         loaded: list[np.ndarray] = []
         for p in paths.values():
             img = load_image(p)
             if img is not None:
-                # Crop unobstructed left-center CE art (avoids bottom-right MLB star badge)
+                # Atlas `equip_face` is 150x68 (aspect 2.21), whereas FGO's Support List normal CE
+                # strip renders at ~236x67 on 1080p (aspect 3.52, center-cropped to ~63% height).
+                # Cropping y=[0.22..0.78] (~61..63px scaled) fits strictly inside the 67px strip
+                # without overhanging into the servant portrait above or gold border below, while
+                # x=[0.06..0.78] avoids the bottom-right MLB star and preserves `_check_mlb_star`
+                # right-edge alignment. Bottom-left event bonus icons are masked at match time.
                 h, w = img.shape[:2]
-                crop = img[int(h * 0.10) : int(h * 0.88), int(w * 0.08) : int(w * 0.78)]
+                crop = img[int(h * 0.22) : int(h * 0.78), int(w * 0.06) : int(w * 0.78)]
                 loaded.append(crop)
         return loaded
 
@@ -1078,14 +1159,19 @@ class AssistMatcher:
         best_raw: float | None = None
         best_hit: tuple[float, Rect] | None = None
         for tpl in grand_ce_tpls:
+            ce_mask = self._build_event_safe_ce_mask(tpl, x_lo=0.22, x_hi=0.78)
             for ce_sc in (scale * 1.56, scale * 1.62):
-                probe = match_template(roi, tpl, threshold=0.0, scale=ce_sc)
+                probe = match_template(roi, tpl, mask=ce_mask, threshold=0.0, scale=ce_sc)
                 if probe is None:
                     continue
                 if best_raw is None or probe[0] > best_raw:
                     best_raw = probe[0]
-                if probe[0] >= 0.68 and (best_hit is None or probe[0] > best_hit[0]):
-                    best_hit = (probe[0], self._offset(search_rect, probe[1]))
+                if probe[0] >= 0.68:
+                    patch = crop_roi(roi, probe[1])
+                    if self._masked_color_similarity(patch, tpl, ce_mask) < 0.65:
+                        continue
+                    if best_hit is None or probe[0] > best_hit[0]:
+                        best_hit = (probe[0], self._offset(search_rect, probe[1]))
         return best_hit, (round(best_raw, 3) if best_raw is not None else None)
 
     def _find_ce_in_grand_column(
@@ -1135,23 +1221,32 @@ class AssistMatcher:
         self, frame: np.ndarray, face_rect: Rect, ce_tpls: list[np.ndarray]
     ) -> tuple[Rect | None, float | None]:
         scale = self.mapper.metrics.scale
-        ce_scale = scale * (242.0 / 150.0)
+        ce_scales = (scale * (236.0 / 150.0), scale * (242.0 / 150.0))
         search_rect: Rect = (
             max(0, face_rect[0] - round(60 * scale)),
-            face_rect[3] - round(10 * scale),
+            max(0, face_rect[3] - round(18 * scale)),
             min(frame.shape[1], face_rect[2] + round(60 * scale)),
             min(frame.shape[0], face_rect[3] + round(160 * scale)),
         )
         roi = crop_roi(frame, search_rect)
         best_raw: float | None = None
+        best_hit: tuple[float, Rect] | None = None
         for tpl in ce_tpls:
-            probe = match_template(roi, tpl, threshold=0.0, scale=ce_scale)
-            if probe is None:
-                continue
-            if best_raw is None or probe[0] > best_raw:
-                best_raw = probe[0]
-            if probe[0] >= 0.66:
-                return self._offset(search_rect, probe[1]), round(probe[0], 3)
+            ce_mask = self._build_event_safe_ce_mask(tpl, x_lo=0.06, x_hi=0.78)
+            for ce_sc in ce_scales:
+                probe = match_template(roi, tpl, mask=ce_mask, threshold=0.0, scale=ce_sc)
+                if probe is None:
+                    continue
+                if best_raw is None or probe[0] > best_raw:
+                    best_raw = probe[0]
+                if probe[0] >= 0.68:
+                    patch = crop_roi(roi, probe[1])
+                    if self._masked_color_similarity(patch, tpl, ce_mask) < 0.65:
+                        continue
+                    if best_hit is None or probe[0] > best_hit[0]:
+                        best_hit = (probe[0], self._offset(search_rect, probe[1]))
+        if best_hit is not None:
+            return best_hit[1], round(best_hit[0], 3)
         return None, (round(best_raw, 3) if best_raw is not None else None)
 
     def _find_ce_below_face(

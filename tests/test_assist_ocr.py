@@ -505,5 +505,104 @@ def test_runner_empty_assist_any_switches_to_all_then_refreshes(tmp_path: Path) 
     assert abs(dev4.taps[2][0] - 138) <= 5  # Switched to ALL instead of infinite blind tapping!
 
 
+def test_assist_ce_thin_strip_and_event_bonus_overlay_regression(tmp_path: Path) -> None:
+    """Regression test for JP/CN Support List CE strips with Event Drop Bonus overlays (+2 icon):
+    1) FGO renders normal Support CEs as ~236x67 center-cropped strips of Atlas's 150x68 equip_face
+       (aspect 3.52, ~63% vertical height). Templates must not overhang into the portrait above or
+       gold frame below.
+    2) Event drop bonus icons + '+2' / '+100%' text occlude the bottom-left ~42% width x 52% height
+       of the CE strip; L-masked matching must accept both `servant_ce` and `ce_only` rows while
+       preserving MLB star alignment and rejecting unrelated CEs.
+    """
+    import cv2
+
+    from backend.config import PROJECT_ROOT
+    from backend.core.vision.matcher import load_image
+
+    cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
+    mapper = CoordinateMapper("JP")
+    mapper.update_screen_size(1920, 1080)
+    matcher = AssistMatcher(mapper, cache)
+
+    rng = np.random.default_rng(20261229)
+    svt_face = cv2.GaussianBlur(
+        rng.integers(25, 230, size=(128, 128, 3), dtype=np.uint8), (7, 7), 2.0
+    )
+    ce_target = cv2.GaussianBlur(
+        rng.integers(30, 225, size=(68, 150, 3), dtype=np.uint8), (5, 5), 1.5
+    )
+    ce_other = cv2.GaussianBlur(
+        rng.integers(30, 225, size=(68, 150, 3), dtype=np.uint8), (5, 5), 1.5
+    )
+
+    p_svt = cache.asset_file_path("servant", 2801400, "faces", "asc_1")
+    cv2.imwrite(str(p_svt), svt_face)
+    cache.upsert_asset("servant", 2801400, "faces", "asc_1", "https://local/svt", p_svt)
+
+    for cid, img in ((9409830, ce_target), (9409999, ce_other)):
+        p_ce = cache.asset_file_path("equip", cid, "equip_face", f"equip_{cid}")
+        cv2.imwrite(str(p_ce), img)
+        cache.upsert_asset("equip", cid, "equip_face", f"equip_{cid}", f"https://local/{cid}", p_ce)
+
+    # Build a realistic 1920x1080 normal Assist row:
+    # - Light card body so empty-list detector sees an active row
+    # - Servant portrait at x=77..313, y=264..457 (top 193px of 236x236 scaled face)
+    # - Center-cropped 236x67 CE strip at x=77..313, y=458..525
+    # - Bright white/black Event Bonus icon + '+2' stamped over bottom-left 40% x 50% of CE strip
+    # - Real golden MLB star stamped at bottom-right of CE strip
+    frame = np.full((1080, 1920, 3), (120, 70, 25), dtype=np.uint8)
+    frame[265:525, 340:1780] = (230, 225, 220)  # Light support row body
+
+    svt_rz = cv2.resize(svt_face, (236, 236), interpolation=cv2.INTER_LINEAR)
+    frame[264 : 264 + 193, 77 : 77 + 236] = svt_rz[:193, :]
+
+    ce_rz = cv2.resize(ce_target, (236, round(68 * 236 / 150)), interpolation=cv2.INTER_LINEAR)
+    y0 = (ce_rz.shape[0] - 67) // 2
+    frame[458 : 458 + 67, 77 : 77 + 236] = ce_rz[y0 : y0 + 67, :]
+    # Gold border directly beneath the 67px CE strip
+    frame[525:530, 72:318] = (30, 215, 250)
+    # Event drop bonus stocking icon + '+2' occluding bottom-left 40% width x 50% height
+    frame[458 + 34 : 534, 77 : 77 + 95] = (250, 250, 250)
+    frame[458 + 44 : 528, 86 : 120] = (18, 18, 18)
+
+    star_tpl = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "shared" / "star.png")
+    star_mask = load_image(PROJECT_ROOT / "backend" / "assets" / "ui" / "shared" / "starMask.png")
+    assert star_tpl is not None and star_mask is not None
+    sh, sw = star_tpl.shape[:2]
+    sx, sy = 272, 485
+    m_bin = (star_mask[:, :, 0] if star_mask.ndim == 3 else star_mask) > 127
+    frame[sy : sy + sh, sx : sx + sw][m_bin] = star_tpl[m_bin]
+
+    # 1. `servant_ce` with require_full_ce=True must match cleanly despite '+2' event overlay!
+    filt_sc = AssistFilter(
+        mode="servant_ce",
+        svt_id=2801400,
+        svt_name="卑弥呼＆壱与",
+        ce_id=9409830,
+        check_ce=True,
+        require_full_ce=True,
+        min_skill_lvs=[0, 0, 0],
+    )
+    hit_sc = matcher.find_match(frame, filt_sc)
+    assert hit_sc is not None
+    assert matcher.last_scan_report is not None
+    assert matcher.last_scan_report.matched is True
+
+    # 2. `ce_only` with require_full_ce=True must also match cleanly!
+    filt_co = AssistFilter(
+        mode="ce_only",
+        ce_id=9409830,
+        check_ce=True,
+        require_full_ce=True,
+    )
+    hit_co = matcher.find_match(frame, filt_co)
+    assert hit_co is not None
+
+    # 3. Requiring a different CE must still be firmly rejected!
+    assert matcher.find_match(frame, filt_sc.model_copy(update={"ce_id": 9409999})) is None
+    assert matcher.find_match(frame, filt_co.model_copy(update={"ce_id": 9409999})) is None
+
+
+
 
 

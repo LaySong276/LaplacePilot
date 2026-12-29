@@ -1,15 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  Activity,
   AlertTriangle,
   ArrowUpRight,
   BookmarkCheck,
-  Camera,
   Check,
-  CheckCircle2,
-  Download,
   DownloadCloud,
-  Eye,
   HelpCircle,
   Link2,
   Loader2,
@@ -20,21 +15,19 @@ import {
   SlidersHorizontal,
   Square,
   Swords,
-  Terminal,
   Unplug,
-  X,
   Zap,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { AutoTeamEntryCard } from "../components/AutoTeamEntryCard";
 import { ChaldeaLauncher } from "../components/ChaldeaLauncher";
+import { LiveMonitorCards } from "../components/LiveMonitorCards";
 import { TeamGrid } from "../components/TeamGrid";
-import { AutoTeamPanel } from "../components/AutoTeamPanel";
 import { AssistAndTeamCheckCard } from "../components/AssistAndTeamCheckCard";
 import { AppleIcon, CardEmblem, NpSwordIcon, ToggleSwitch } from "../components/GameIcons";
 import type {
   AssistFilter,
   AtlasSyncSummary,
-  AutoTeamConfig,
   BattlePlan,
   CardMissPolicy,
   ChaldeaBrowserStatus,
@@ -43,9 +36,7 @@ import type {
   EngineStatus,
   PersistedSettings,
   PlanSummary,
-  PostSyncAction,
   ServerRegion,
-  SupportPolicy,
   TeamCheckConfig,
   TeamSyncStatus,
 } from "../types/api";
@@ -59,13 +50,19 @@ interface DashboardPageProps {
   onDeviceStatusChange: (status: DeviceStatus) => void;
   onSelectPlan: (plan: BattlePlan | null) => void;
   onRefreshPlans: () => Promise<void>;
-  onNavigate: (nav: "workbench" | "devices" | "cache") => void;
+  onNavigate: (nav: "auto_team" | "workbench" | "devices" | "cache") => void;
   onScanDevices: () => void;
   onOpenHelp: () => void;
   chaldeaStatus: ChaldeaBrowserStatus | null;
   openingChaldea: boolean;
   onOpenChaldea: (site?: ChaldeaSite) => void;
   onSwitchChaldeaSite: (site: ChaldeaSite) => void;
+  engineStatus: EngineStatus;
+  teamSyncStatus: TeamSyncStatus;
+  wsState: string;
+  logs: string[];
+  onStartBattle: () => Promise<void>;
+  onStopBattle: () => Promise<void>;
 }
 
 const APPLE_TYPES = [
@@ -106,6 +103,12 @@ export function DashboardPage({
   openingChaldea,
   onOpenChaldea,
   onSwitchChaldeaSite,
+  engineStatus,
+  teamSyncStatus,
+  wsState,
+  logs,
+  onStartBattle,
+  onStopBattle,
 }: DashboardPageProps) {
   const [shareInput, setShareInput] = useState("");
   const [importing, setImporting] = useState(false);
@@ -115,225 +118,33 @@ export function DashboardPage({
   const [settingsSavedFlash, setSettingsSavedFlash] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [syncInfo, setSyncInfo] = useState<AtlasSyncSummary | null>(null);
+  const [connectFrameTick, setConnectFrameTick] = useState(0);
 
   const [deviceSerial, setDeviceSerial] = useState(
     deviceStatus.serial ?? settings.last_device_serial ?? "",
   );
-  const [wsState, setWsState] = useState("连接中");
-  const [debugOverlay, setDebugOverlay] = useState(true);
-  const [frameTick, setFrameTick] = useState(0);
-  const [logs, setLogs] = useState<string[]>([]);
-  const [exportingLogs, setExportingLogs] = useState(false);
-  const [exportLogHint, setExportLogHint] = useState<string | null>(null);
-  const [alertModal, setAlertModal] = useState<{
-    title: string;
-    detail: string;
-    reason?: string;
-  } | null>(null);
-  const [noticeModal, setNoticeModal] = useState<{
-    id: number;
-    title: string;
-    detail: string;
-    reason?: string;
-  } | null>(null);
-  const dismissedNoticeIdRef = useRef<number>(0);
-  const onDeviceStatusChangeRef = useRef(onDeviceStatusChange);
-  onDeviceStatusChangeRef.current = onDeviceStatusChange;
-  const [engineStatus, setEngineStatus] = useState<EngineStatus>({
-    state: "idle",
-    plan_id: null,
-    plan_name: null,
-    runs_completed: 0,
-    target_runs: 0,
-    current_stage: "unknown",
-    current_wave: null,
-    current_turn: 0,
-    avg_run_sec: 0,
-    stuck_restarts: 0,
-    last_message: "空闲",
-    last_error: null,
-  });
-  const [teamSyncStatus, setTeamSyncStatus] = useState<TeamSyncStatus>({
-    state: "idle",
-    plan_id: null,
-    plan_name: null,
-    step_index: 0,
-    total_steps: 0,
-    current_step_label: null,
-    slots_updated: [],
-    ces_updated: [],
-    mc_updated: false,
-    last_message: "空闲",
-    last_error: null,
-  });
 
   const isRunning = engineStatus.state === "running" || engineStatus.state === "stopping";
   const isTeamSyncRunning =
     teamSyncStatus.state === "running" || teamSyncStatus.state === "stopping";
 
-  useEffect(() => {
-    void api
-      .getEngineStatus()
-      .then((st) => {
-        setEngineStatus(st);
-        if (st.state === "paused_alert" && st.alert_title) {
-          setAlertModal({
-            title: st.alert_title,
-            detail: st.alert_detail || st.last_error || "",
-            reason: st.alert_reason || undefined,
-          });
-        }
-        if (
-          st.state === "running" &&
-          st.notice_id &&
-          st.notice_title &&
-          st.notice_id > dismissedNoticeIdRef.current
-        ) {
-          setNoticeModal({
-            id: st.notice_id,
-            title: st.notice_title,
-            detail: st.notice_detail || "",
-            reason: st.notice_reason || undefined,
-          });
-        }
-      })
-      .catch(() => undefined);
-    void api
-      .getTeamSyncStatus()
-      .then((ts) => {
-        setTeamSyncStatus(ts);
-        if (ts.state === "paused_alert" && ts.alert_title) {
-          setAlertModal({
-            title: ts.alert_title,
-            detail: ts.alert_detail || ts.last_error || "",
-            reason: ts.alert_reason || undefined,
-          });
-        }
-      })
-      .catch(() => undefined);
-  }, []);
-
-  useEffect(() => {
-    if ((!isRunning && !isTeamSyncRunning) || !deviceStatus.connected) return;
-    const timer = window.setInterval(() => setFrameTick((t) => t + 1), 1500);
-    return () => window.clearInterval(timer);
-  }, [isRunning, isTeamSyncRunning, deviceStatus.connected]);
-
-  const handleStartBattle = async () => {
-    if (!activePlan?.plan_id) {
-      setError("请先选择或导入一个刷本剧本");
-      return;
-    }
-    if (!deviceStatus.connected) {
-      setError("请先在顶部点击「连接」连接 ADB 设备");
-      return;
-    }
+  const handleStartBattleClick = async () => {
     setError(null);
     try {
       if (planDirty) {
         await handleSavePlan();
       }
-      const next = await api.startEngine({
-        plan_id: activePlan.plan_id,
-        target_runs: settings.target_runs,
-        apple_priority: settings.apple_priority,
-        allow_other_apple: settings.allow_other_apple,
-        clear_ap_after_target: settings.clear_ap_after_target,
-        stop_on_full_bond: settings.stop_on_full_bond,
-        on_card_miss: settings.on_card_miss,
-      });
-      setAlertModal(null);
-      setNoticeModal(null);
-      dismissedNoticeIdRef.current = 0;
-      setEngineStatus(next);
+      await onStartBattle();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleStopBattle = async () => {
+  const handleStopBattleClick = async () => {
     try {
-      const next = await api.stopEngine();
-      setEngineStatus(next);
+      await onStopBattle();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleStartTeamSync = async (payload: {
-    plan_id: string;
-    support_policy: SupportPolicy;
-    sync_ce: boolean;
-    respect_member_ce_toggle: boolean;
-    require_mlb_ce: boolean;
-    sync_mystic_code: boolean;
-    use_box_filter: boolean;
-    auto_bond_ce: boolean;
-    bond_ce_slots: number[];
-    bond_grand_reward_slots: number[];
-    bond_full_slots: number[];
-    bond_atk_priority_slots: number[];
-    bond_excluded_ce_ids: number[];
-    bond_prefer_frontline_atk: boolean;
-    bond_include_4star: boolean;
-    bond_base_points: number | null;
-    post_sync_action: PostSyncAction;
-  }) => {
-    if (!deviceStatus.connected) {
-      setError("请先在顶部点击「连接」连接 ADB 设备");
-      return;
-    }
-    setError(null);
-    try {
-      if (planDirty) {
-        await handleSavePlan();
-      }
-      const next = await api.startTeamSync(payload);
-      setAlertModal(null);
-      setTeamSyncStatus(next);
-      // Reload plan in case startTeamSync aligned support or check_ce toggles
-      if (activePlan?.plan_id) {
-        const refreshed = await api.getPlan(activePlan.plan_id).catch(() => null);
-        if (refreshed) onSelectPlan(refreshed);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleStopTeamSync = async () => {
-    try {
-      const next = await api.stopTeamSync();
-      setTeamSyncStatus(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleExportDebugLogs = async () => {
-    setExportingLogs(true);
-    setExportLogHint(null);
-    try {
-      const res = await api.exportDebugLogs(activePlan?.plan_id ?? null);
-      const blob = new Blob([res.content], { type: "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = res.filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setExportLogHint(
-        res.saved_rel_path
-          ? `已导出 ${res.entry_count} 条详细日志（已备份至 ${res.saved_rel_path}）`
-          : `已导出 ${res.entry_count} 条详细日志`,
-      );
-      window.setTimeout(() => setExportLogHint(null), 6000);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setExportingLogs(false);
     }
   };
 
@@ -353,7 +164,7 @@ export function DashboardPage({
         prefer_droidcast: true,
       });
       onDeviceStatusChange(next);
-      setFrameTick((t) => t + 1);
+      setConnectFrameTick((t) => t + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -372,92 +183,6 @@ export function DashboardPage({
       setDeviceSerial(settings.last_device_serial ?? "");
     }
   }, [deviceStatus.connected, settings.last_device_serial]);
-
-  useEffect(() => {
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${window.location.host}/ws/monitor`);
-    ws.onopen = () => setWsState("就绪");
-    ws.onclose = () => setWsState("断开");
-    ws.onmessage = (ev) => {
-      try {
-        const data = JSON.parse(ev.data);
-        if (data.status) {
-          const nextStatus = data.status as EngineStatus;
-          setEngineStatus(nextStatus);
-          if (nextStatus.state === "paused_alert" && nextStatus.alert_title) {
-            setAlertModal({
-              title: nextStatus.alert_title,
-              detail: nextStatus.alert_detail || nextStatus.last_error || "",
-              reason: nextStatus.alert_reason || undefined,
-            });
-          }
-          if (
-            nextStatus.state === "running" &&
-            nextStatus.notice_id &&
-            nextStatus.notice_title &&
-            nextStatus.notice_id > dismissedNoticeIdRef.current
-          ) {
-            setNoticeModal({
-              id: nextStatus.notice_id,
-              title: nextStatus.notice_title,
-              detail: nextStatus.notice_detail || "",
-              reason: nextStatus.notice_reason || undefined,
-            });
-          } else if (!nextStatus.notice_reason) {
-            setNoticeModal((prev) => (prev?.reason === "droidcast_degraded" ? null : prev));
-          }
-        }
-        if (data.team_sync_status) {
-          const nextTeamSync = data.team_sync_status as TeamSyncStatus;
-          setTeamSyncStatus(nextTeamSync);
-          if (nextTeamSync.state === "paused_alert" && nextTeamSync.alert_title) {
-            setAlertModal({
-              title: nextTeamSync.alert_title,
-              detail: nextTeamSync.alert_detail || nextTeamSync.last_error || "",
-              reason: nextTeamSync.alert_reason || undefined,
-            });
-          }
-        }
-        if (data.completed_modal && data.completed_modal.title) {
-          setAlertModal({
-            title: String(data.completed_modal.title),
-            detail: String(data.completed_modal.detail || data.message || ""),
-            reason: String(data.completed_modal.reason || "auto_team_completed"),
-          });
-        }
-        if (data.type === "alert" && data.title) {
-          setAlertModal({
-            title: String(data.title),
-            detail: String(data.detail || data.message || ""),
-            reason: data.reason ? String(data.reason) : undefined,
-          });
-        }
-        if (data.type === "notice" && data.title) {
-          const nid = Number(data.notice_id ?? 0);
-          if (nid === 0 || nid > dismissedNoticeIdRef.current) {
-            setNoticeModal({
-              id: nid,
-              title: String(data.title),
-              detail: String(data.detail || data.message || ""),
-              reason: data.reason ? String(data.reason) : undefined,
-            });
-          }
-          void api
-            .getDeviceStatus()
-            .then((st) => onDeviceStatusChangeRef.current(st))
-            .catch(() => undefined);
-        }
-        if (data.message) {
-          setLogs((prev) =>
-            [`[${new Date().toLocaleTimeString()}] ${data.message}`, ...prev].slice(0, 60),
-          );
-        }
-      } catch {
-        // ignore
-      }
-    };
-    return () => ws.close();
-  }, []);
 
   const persistSettingPatch = async (patch: Partial<PersistedSettings>) => {
     const next = { ...settings, ...patch };
@@ -536,45 +261,6 @@ export function DashboardPage({
     if (!activePlan) return;
     onSelectPlan({ ...activePlan, team_check: next });
     setPlanDirty(true);
-  };
-
-  const handleUpdatePlanAutoTeam = async (patch: Partial<AutoTeamConfig>) => {
-    if (!activePlan) return;
-    const base: AutoTeamConfig = {
-      support_policy:
-        activePlan.auto_team?.support_policy ??
-        (activePlan.team.some((m) => m.is_support) ? "keep" : "self_replace"),
-      sync_ce: activePlan.auto_team?.sync_ce ?? true,
-      respect_member_ce_toggle: activePlan.auto_team?.respect_member_ce_toggle ?? true,
-      require_mlb_ce: activePlan.auto_team?.require_mlb_ce ?? true,
-      sync_mystic_code: activePlan.auto_team?.sync_mystic_code ?? activePlan.mystic_code != null,
-      keep_empty_slot_servants: activePlan.auto_team?.keep_empty_slot_servants ?? true,
-      auto_bond_ce: activePlan.auto_team?.auto_bond_ce ?? false,
-      bond_ce_slots: activePlan.auto_team?.bond_ce_slots ?? [],
-      bond_full_slots: activePlan.auto_team?.bond_full_slots ?? [],
-      bond_atk_priority_slots: activePlan.auto_team?.bond_atk_priority_slots ?? [],
-      bond_prefer_frontline_atk: activePlan.auto_team?.bond_prefer_frontline_atk ?? true,
-      bond_include_4star: activePlan.auto_team?.bond_include_4star ?? true,
-      bond_base_points: activePlan.auto_team?.bond_base_points ?? null,
-      post_sync_action: activePlan.auto_team?.post_sync_action ?? "stop_and_notify",
-    };
-    const nextPlan: BattlePlan = {
-      ...activePlan,
-      auto_team: { ...base, ...patch },
-    };
-    onSelectPlan(nextPlan);
-    if (nextPlan.plan_id) {
-      try {
-        const saved = await api.savePlan(nextPlan.plan_id, nextPlan);
-        onSelectPlan(saved);
-        setPlanDirty(false);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-        setPlanDirty(true);
-      }
-    } else {
-      setPlanDirty(true);
-    }
   };
 
   const handleSavePlan = async () => {
@@ -852,18 +538,16 @@ export function DashboardPage({
                 onToggleCheckCe={handleToggleCheckCe}
               />
 
-              {/* Auto-Team Formation Builder Panel + First-Time Tutorial */}
-              <AutoTeamPanel
+              {/* Prominent Entry Point to Dedicated Auto-Team Tab */}
+              <AutoTeamEntryCard
                 plan={activePlan}
-                settings={settings}
-                deviceConnected={deviceStatus.connected}
-                farmingRunning={isRunning}
                 teamSyncStatus={teamSyncStatus}
-                onUpdateSettings={persistSettingPatch}
-                onUpdatePlanAutoTeam={handleUpdatePlanAutoTeam}
-                onCancelPlanSupport={() => void handleToggleSupport(null)}
-                onStartTeamSync={handleStartTeamSync}
-                onStopTeamSync={handleStopTeamSync}
+                onEnterAutoTeam={() => {
+                  if (planDirty) {
+                    void handleSavePlan();
+                  }
+                  onNavigate("auto_team");
+                }}
               />
 
               {/* Assist Filter + Pre-battle Team Check Rules */}
@@ -1368,15 +1052,22 @@ export function DashboardPage({
               </section>
             </>
           ) : (
-            <div className="flex min-h-[380px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-800 bg-slate-900/35 p-8 text-center">
-              <DownloadCloud className="h-9 w-9 text-sky-400/75" />
-              <h3 className="mt-3 text-sm font-semibold text-slate-200">
-                在顶部选择本地剧本，或粘贴 Chaldea 链接一键开刷
-              </h3>
-              <p className="mt-1 max-w-md text-xs text-slate-400">
-                导入后将自动从 Atlas Academy 拉取所需立绘与技能元数据，并自动推导助战技能等级与配队检测规则。
-              </p>
-            </div>
+            <>
+              <AutoTeamEntryCard
+                plan={null}
+                teamSyncStatus={teamSyncStatus}
+                onEnterAutoTeam={() => onNavigate("auto_team")}
+              />
+              <div className="flex min-h-[320px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-800 bg-slate-900/35 p-8 text-center">
+                <DownloadCloud className="h-9 w-9 text-sky-400/75" />
+                <h3 className="mt-3 text-sm font-semibold text-slate-200">
+                  在顶部选择本地剧本，或粘贴 Chaldea 链接一键开刷
+                </h3>
+                <p className="mt-1 max-w-md text-xs text-slate-400">
+                  导入后将自动从 Atlas Academy 拉取所需立绘与技能元数据，并自动推导助战技能等级与配队检测规则。
+                </p>
+              </div>
+            </>
           )}
         </div>
 
@@ -1544,7 +1235,7 @@ export function DashboardPage({
                   !deviceStatus.connected ||
                   !activePlan?.plan_id
                 }
-                onClick={() => void handleStartBattle()}
+                onClick={() => void handleStartBattleClick()}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 px-4 py-2.5 text-xs font-bold text-white shadow-lg shadow-emerald-950/50 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {isRunning ? (
@@ -1561,7 +1252,7 @@ export function DashboardPage({
               <button
                 type="button"
                 disabled={!isRunning}
-                onClick={() => void handleStopBattle()}
+                onClick={() => void handleStopBattleClick()}
                 className="inline-flex items-center justify-center rounded-xl border border-rose-500/50 bg-rose-500/20 px-3 py-2.5 text-rose-100 transition hover:bg-rose-500/35 disabled:cursor-not-allowed disabled:opacity-35"
                 title="停止刷本"
               >
@@ -1616,306 +1307,17 @@ export function DashboardPage({
             })()}
           </section>
 
-          {/* Compact Live Screen Preview */}
-          <section className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-3.5">
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-semibold text-slate-200">
-                <Activity className="h-3.5 w-3.5 shrink-0 text-sky-400" /> 实时画面
-              </span>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <label className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap text-[11px] text-slate-400">
-                  <Eye className="h-3 w-3 shrink-0" />
-                  <input
-                    type="checkbox"
-                    checked={debugOverlay}
-                    onChange={(e) => {
-                      setDebugOverlay(e.target.checked);
-                      setFrameTick((t) => t + 1);
-                    }}
-                    className="h-3 w-3 accent-sky-500"
-                  />
-                  识别框
-                </label>
-                {deviceStatus.connected && (
-                  <button
-                    type="button"
-                    onClick={() => setFrameTick((t) => t + 1)}
-                    className="shrink-0 rounded bg-slate-800 p-1 text-slate-300 hover:text-sky-300"
-                    title="刷新截屏"
-                  >
-                    <Camera className="h-3 w-3" />
-                  </button>
-                )}
-                <span className="shrink-0 whitespace-nowrap rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] leading-tight text-emerald-300">
-                  WS {wsState}
-                </span>
-              </div>
-            </div>
-            {deviceStatus.connected && (
-              <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px]">
-                <span
-                  className={`inline-flex min-w-0 items-center gap-1.5 truncate ${
-                    deviceStatus.capture_backend === "adb_screencap"
-                      ? "text-amber-300"
-                      : "text-emerald-300"
-                  }`}
-                  title={
-                    deviceStatus.capture_backend === "adb_screencap"
-                      ? "当前处于兼容截屏模式（较慢），建议在周回结束后重新连接设备以恢复 DroidCast"
-                      : "高速截屏通道正常"
-                  }
-                >
-                  <span
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                      deviceStatus.capture_backend === "adb_screencap"
-                        ? "bg-amber-400"
-                        : "bg-emerald-400"
-                    }`}
-                  />
-                  {deviceStatus.capture_backend} · {deviceStatus.last_capture_ms}ms
-                </span>
-                {deviceStatus.width > 0 && deviceStatus.height > 0 && (
-                  <span className="shrink-0 whitespace-nowrap text-slate-500">
-                    {deviceStatus.width}×{deviceStatus.height}
-                  </span>
-                )}
-              </div>
-            )}
-            <div className="mt-2.5 flex aspect-video flex-col items-center justify-center overflow-hidden rounded-xl border border-dashed border-slate-800 bg-slate-950/80 text-center">
-              {deviceStatus.connected ? (
-                <img
-                  src={`/api/devices/screenshot?overlay=${
-                    debugOverlay ? "true" : "false"
-                  }&plan_id=${encodeURIComponent(activePlan?.plan_id ?? "")}&t=${frameTick}`}
-                  alt="Live Preview"
-                  className="h-full w-full object-contain"
-                />
-              ) : (
-                <>
-                  <span className="text-[11px] text-slate-400">点击顶部「连接」接入 ADB 实机画面</span>
-                  <span className="mt-0.5 text-[10px] text-slate-600">
-                    调试叠加：{debugOverlay ? "开" : "关"}
-                  </span>
-                </>
-              )}
-            </div>
-          </section>
-
-          {/* Compact Event Stream */}
-          <section className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-                <Terminal className="h-3.5 w-3.5 text-sky-400" /> 实时日志
-              </div>
-              <button
-                type="button"
-                disabled={exportingLogs}
-                onClick={() => void handleExportDebugLogs()}
-                title="导出详细调试日志（包含画面映射参数、剧本筛选配置与逐条识别打分）"
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/80 px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:border-sky-500/50 hover:bg-sky-500/15 hover:text-sky-200 disabled:opacity-50"
-              >
-                {exportingLogs ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Download className="h-3 w-3 text-sky-400" />
-                )}
-                导出日志
-              </button>
-            </div>
-            {exportLogHint && (
-              <div className="mt-1.5 truncate rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-200" title={exportLogHint}>
-                {exportLogHint}
-              </div>
-            )}
-            <div className="mt-2 h-32 space-y-1 overflow-y-auto rounded-xl bg-slate-950/80 p-2.5 font-mono text-[10px] text-slate-400">
-              {logs.length === 0 ? (
-                <div>等待状态推送...</div>
-              ) : (
-                logs.map((line, idx) => (
-                  <div key={idx} className="leading-relaxed text-slate-300">
-                    {line}
-                  </div>
-                ))
-              )}
-            </div>
-          </section>
+          <LiveMonitorCards
+            deviceStatus={deviceStatus}
+            activePlanId={activePlan?.plan_id ?? null}
+            wsState={wsState}
+            logs={logs}
+            isActiveRunning={isRunning || isTeamSyncRunning}
+            externalFrameTick={connectFrameTick}
+            onError={setError}
+          />
         </aside>
       </div>
-
-      {/* Stop / Pause / Completion Alert Modal */}
-      {alertModal && (() => {
-        const isTeamCompleted = alertModal.reason === "auto_team_completed";
-        const isFullBond =
-          !isTeamCompleted &&
-          (alertModal.reason === "full_bond" || alertModal.title.includes("羁绊"));
-        const alertSubtitle = isTeamCompleted
-          ? "自动配队已完成并通过复核 · 已停在编队确认页"
-          : isFullBond
-            ? "检测到从者羁绊已满 · 已按设置自动停机"
-            : alertModal.reason === "data_update"
-              ? "检测到游戏数据更新 · 已安全暂停"
-              : alertModal.reason === "battle_defeat"
-                ? "检测到战斗失败（团灭续关弹窗） · 已安全暂停"
-                : alertModal.reason === "screen_stuck"
-                  ? "画面长时间无变化 · 已安全暂停"
-                  : alertModal.reason?.startsWith("auto_team_support") ||
-                      alertModal.reason === "auto_team_wrong_screen" ||
-                      alertModal.reason === "auto_team_no_plan_support"
-                    ? "自动配队前置条件未满足 · 已安全停机"
-                    : alertModal.reason?.startsWith("auto_team_")
-                      ? "自动配队识别异常 · 已安全停机"
-                      : "检测到校验/选卡异常 · 已安全暂停";
-        return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-            <div
-              className={`w-full max-w-md rounded-2xl border bg-slate-900 p-5 shadow-2xl shadow-black/60 ${
-                isTeamCompleted ? "border-emerald-500/55" : "border-amber-500/50"
-              }`}
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <div
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ring-1 ${
-                      isTeamCompleted
-                        ? "bg-emerald-500/20 text-emerald-300 ring-emerald-400/40"
-                        : "bg-amber-500/20 text-amber-300 ring-amber-400/40"
-                    }`}
-                  >
-                    {isTeamCompleted ? (
-                      <CheckCircle2 className="h-5 w-5" />
-                    ) : isFullBond ? (
-                      <img
-                        src="/icons/bond_cup.png"
-                        alt="满羁绊"
-                        className="h-5 w-5 object-contain"
-                      />
-                    ) : (
-                      <AlertTriangle className="h-5 w-5" />
-                    )}
-                  </div>
-                  <div>
-                    <div
-                      className={`text-sm font-bold ${
-                        isTeamCompleted ? "text-emerald-100" : "text-amber-100"
-                      }`}
-                    >
-                      {alertModal.title}
-                    </div>
-                    <div className="text-[11px] text-slate-400">{alertSubtitle}</div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setAlertModal(null)}
-                  className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              <div className="mt-4 whitespace-pre-line rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-xs leading-relaxed text-slate-200">
-                {alertModal.detail}
-              </div>
-
-              <div className="mt-4 flex flex-wrap justify-end gap-2">
-                {isTeamCompleted && deviceStatus.connected && activePlan?.plan_id && !isRunning && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAlertModal(null);
-                      void handleStartBattle();
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
-                  >
-                    <Play className="h-3.5 w-3.5" /> 立即开始刷本
-                  </button>
-                )}
-                {alertModal.title.includes("指令卡") && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void persistSettingPatch({ on_card_miss: "max_damage" });
-                      setAlertModal(null);
-                    }}
-                    className="rounded-xl border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25"
-                  >
-                    切换为「伤害最大化选卡」
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setAlertModal(null)}
-                  className={`rounded-xl px-4 py-2 text-xs font-bold transition ${
-                    isTeamCompleted
-                      ? "border border-slate-700 bg-slate-800 text-slate-100 hover:bg-slate-700"
-                      : "bg-amber-500 text-slate-950 hover:bg-amber-400"
-                  }`}
-                >
-                  知道了
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
-
-      {/* Non-Blocking Fallback Notice Modal (does NOT interrupt background farming) */}
-      {noticeModal && !alertModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-sky-500/50 bg-slate-900 p-5 shadow-2xl shadow-black/60">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/40">
-                  <AlertTriangle className="h-5 w-5" />
-                </div>
-                <div>
-                  <div className="text-sm font-bold text-sky-100">{noticeModal.title}</div>
-                  <div className="mt-0.5 inline-flex items-center gap-1.5 text-[11px] text-emerald-300">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
-                    后台刷本仍在继续 · 未被打断
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  dismissedNoticeIdRef.current = Math.max(
-                    dismissedNoticeIdRef.current,
-                    noticeModal.id,
-                  );
-                  setNoticeModal(null);
-                }}
-                className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="mt-4 whitespace-pre-line rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-xs leading-relaxed text-slate-200">
-              {noticeModal.detail}
-            </div>
-
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] text-slate-400">
-                关闭此提示不会影响当前周回执行
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  dismissedNoticeIdRef.current = Math.max(
-                    dismissedNoticeIdRef.current,
-                    noticeModal.id,
-                  );
-                  setNoticeModal(null);
-                }}
-                className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-sky-400"
-              >
-                我知道了（继续后台刷本）
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

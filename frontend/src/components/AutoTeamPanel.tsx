@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { AutoTeamTutorialModal } from "./AutoTeamTutorialModal";
 import { ToggleSwitch } from "./GameIcons";
 import type {
   AutoTeamConfig,
@@ -31,85 +32,7 @@ import type {
   TeamSyncStatus,
 } from "../types/api";
 
-interface AutoTeamTutorialModalProps {
-  open: boolean;
-  onClose: () => void;
-}
-
-export function AutoTeamTutorialModal({ open, onClose }: AutoTeamTutorialModalProps) {
-  if (!open) return null;
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-lg rounded-2xl border border-sky-500/45 bg-slate-900 p-5 shadow-2xl shadow-black/70">
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/40">
-              <Wand2 className="h-5 w-5" />
-            </div>
-            <div>
-              <h3 className="text-sm font-bold text-slate-100">自动配队使用须知</h3>
-              <p className="text-[11px] text-slate-400">
-                开始前请确认以下准备，避免误覆盖队伍或中途拦截
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
-            aria-label="关闭教程"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <div className="mt-4 space-y-2.5 text-xs leading-relaxed text-slate-200">
-          <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3">
-            <div className="font-semibold text-sky-300">
-              1. 提前打开到「副本编队确认页」并选好目标队伍
-            </div>
-            <p className="mt-1 text-slate-300">
-              自动配队<strong>仅在进入副本后的编队确认页</strong>使用。请先选完助战进入编队页，
-              并左右切换到<strong>希望被覆盖的队伍编号</strong>，再启动自动配队。
-            </p>
-          </div>
-
-          <div className="rounded-xl border border-amber-500/30 bg-amber-500/8 p-3">
-            <div className="font-semibold text-amber-200">
-              2. 提前调整好「助战栏（SUPPORT）」位置
-            </div>
-            <p className="mt-1 text-slate-300">
-              • 选择<strong>保留助战</strong>时，请先在游戏编队页把助战栏放到剧本指定的助战槽位；
-              <br />• 选择<strong>取消助战（改为自出）</strong>时，请把游戏强制助战栏移到剧本空位（如 6 号位）；
-              <br />• 若助战栏位置不符或发生冲突，脚本将<strong>直接弹窗告知并停机</strong>，不会盲目覆盖。
-            </p>
-          </div>
-
-          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/8 p-3">
-            <div className="font-semibold text-emerald-200">
-              3. 自动筛选最优羁绊礼装（免手动维护 Box）
-            </div>
-            <p className="mt-1 text-slate-300">
-              • 开启后勾选需要替换为羁绊礼装的槽位，可单独标记<strong>已满绊</strong>（不计收益）与<strong>优先 ATK</strong>；
-              <br />• 配队时自动通过游戏内筛选器勾选<strong>五星（可选含四星）+ 絆アップ</strong>扫描你实际拥有的羁绊礼装，并 OCR 读取当前队伍 <strong>TOTAL COST</strong>，自动求解羁绊最大化且优先给前排/指定打手配高 ATK 礼装的编队。
-            </p>
-          </div>
-        </div>
-
-        <div className="mt-4 flex items-center justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-sky-400"
-          >
-            我知道了，进入自动配队
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
+export { AutoTeamTutorialModal };
 
 interface AutoTeamPanelProps {
   plan: BattlePlan;
@@ -117,6 +40,8 @@ interface AutoTeamPanelProps {
   deviceConnected: boolean;
   farmingRunning: boolean;
   teamSyncStatus: TeamSyncStatus;
+  alwaysExpanded?: boolean;
+  onOpenTutorial?: () => void;
   onUpdateSettings: (patch: Partial<PersistedSettings>) => Promise<void> | void;
   onUpdatePlanAutoTeam: (patch: Partial<AutoTeamConfig>) => Promise<void> | void;
   onCancelPlanSupport: () => Promise<void> | void;
@@ -148,16 +73,19 @@ export function AutoTeamPanel({
   deviceConnected,
   farmingRunning,
   teamSyncStatus,
+  alwaysExpanded = false,
+  onOpenTutorial,
   onUpdateSettings,
   onUpdatePlanAutoTeam,
   onCancelPlanSupport,
   onStartTeamSync,
   onStopTeamSync,
 }: AutoTeamPanelProps) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(alwaysExpanded);
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [bondPreview, setBondPreview] = useState<BondOptimizationResult | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const isExpanded = alwaysExpanded || expanded;
 
   const supportMember = plan.team.find((m) => m.is_support) ?? null;
   const supportSlot = supportMember?.slot ?? plan.assist.slot ?? null;
@@ -260,7 +188,7 @@ export function AutoTeamPanel({
 
   useEffect(() => {
     const planId = plan.plan_id;
-    if (!expanded || !autoBondCe || !planId || totalBondTargetCount === 0) {
+    if (!isExpanded || !autoBondCe || !planId || totalBondTargetCount === 0) {
       setBondPreview(null);
       return;
     }
@@ -293,7 +221,7 @@ export function AutoTeamPanel({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [expanded, autoBondCe, previewKey, totalBondTargetCount]);
+  }, [isExpanded, autoBondCe, previewKey, totalBondTargetCount]);
 
   const isRunning = teamSyncStatus.state === "running" || teamSyncStatus.state === "stopping";
   const fullTeamCancelConflict = supportPolicy === "self_replace" && occupiedSlots >= 6;
@@ -418,78 +346,115 @@ export function AutoTeamPanel({
       <section className="rounded-2xl border border-slate-800/90 bg-slate-900/65 p-3.5">
         {/* Header Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={handleToggleExpand}
-            className="flex min-w-0 flex-1 items-center gap-2 text-left"
-          >
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-300 ring-1 ring-sky-400/30">
-              <Wand2 className="h-3.5 w-3.5" />
-            </span>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-sm font-semibold text-slate-100">
-                  自动配队（按剧本同步游戏编队）
-                </span>
-                <span className="rounded-md border border-slate-700/80 bg-slate-950/80 px-1.5 py-0.5 text-[10px] text-slate-400">
-                  仅编队确认页
-                </span>
-                {autoBondCe && totalBondTargetCount > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-full border border-rose-400/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-200">
-                    <Heart className="h-2.5 w-2.5" /> 自动羁绊礼装 {totalBondTargetCount} 槽
-                    {cleanGrandRewardSlots.length > 0 ? "（含冠位奖励槽）" : ""}
-                  </span>
-                )}
-                {isRunning && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-200">
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                    执行中 {teamSyncStatus.step_index}/{teamSyncStatus.total_steps || "?"}
-                  </span>
-                )}
-                {!isRunning &&
-                  teamSyncStatus.state === "finished" &&
-                  teamSyncStatus.plan_id === plan.plan_id && (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
-                      <CheckCircle2 className="h-2.5 w-2.5" /> 已同步
+          {alwaysExpanded ? (
+            <div className="flex min-w-0 flex-1 items-center gap-2 text-left">
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-300 ring-1 ring-sky-400/30">
+                <Wand2 className="h-3.5 w-3.5" />
+              </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-sm font-semibold text-slate-100">配队策略与详细配置</span>
+                  {autoBondCe && totalBondTargetCount > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-rose-400/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-200">
+                      <Heart className="h-2.5 w-2.5" /> 自动羁绊礼装 {totalBondTargetCount} 槽
+                      {cleanGrandRewardSlots.length > 0 ? "（含冠位奖励槽）" : ""}
                     </span>
                   )}
+                  {isRunning && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-200">
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      执行中 {teamSyncStatus.step_index}/{teamSyncStatus.total_steps || "?"}
+                    </span>
+                  )}
+                  {!isRunning &&
+                    teamSyncStatus.state === "finished" &&
+                    teamSyncStatus.plan_id === plan.plan_id && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        <CheckCircle2 className="h-2.5 w-2.5" /> 已同步
+                      </span>
+                    )}
+                </div>
+                <p className="truncate text-[11px] text-slate-400">
+                  修改项自动保存到当前剧本；缺角色或助战栏位置不符时自动弹窗停机
+                </p>
               </div>
-              <p className="truncate text-[11px] text-slate-400">
-                按设定同步从者、固定礼装、最优羁绊礼装与御主礼装；缺角色或助战栏位置不符时自动弹窗停机
-              </p>
             </div>
-          </button>
-
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setTutorialOpen(true)}
-              title="查看自动配队使用须知"
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[11px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-200"
-            >
-              <HelpCircle className="h-3.5 w-3.5 text-sky-400" />
-              须知
-            </button>
+          ) : (
             <button
               type="button"
               onClick={handleToggleExpand}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-slate-700 hover:bg-slate-800"
+              className="flex min-w-0 flex-1 items-center gap-2 text-left"
             >
-              {expanded ? (
-                <>
-                  收起 <ChevronUp className="h-3.5 w-3.5" />
-                </>
-              ) : (
-                <>
-                  展开配置 <ChevronDown className="h-3.5 w-3.5" />
-                </>
-              )}
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-300 ring-1 ring-sky-400/30">
+                <Wand2 className="h-3.5 w-3.5" />
+              </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-sm font-semibold text-slate-100">
+                    自动配队（按剧本同步游戏编队）
+                  </span>
+                  <span className="rounded-md border border-slate-700/80 bg-slate-950/80 px-1.5 py-0.5 text-[10px] text-slate-400">
+                    仅编队确认页
+                  </span>
+                  {autoBondCe && totalBondTargetCount > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-rose-400/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-200">
+                      <Heart className="h-2.5 w-2.5" /> 自动羁绊礼装 {totalBondTargetCount} 槽
+                      {cleanGrandRewardSlots.length > 0 ? "（含冠位奖励槽）" : ""}
+                    </span>
+                  )}
+                  {isRunning && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-200">
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      执行中 {teamSyncStatus.step_index}/{teamSyncStatus.total_steps || "?"}
+                    </span>
+                  )}
+                  {!isRunning &&
+                    teamSyncStatus.state === "finished" &&
+                    teamSyncStatus.plan_id === plan.plan_id && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        <CheckCircle2 className="h-2.5 w-2.5" /> 已同步
+                      </span>
+                    )}
+                </div>
+                <p className="truncate text-[11px] text-slate-400">
+                  按设定同步从者、固定礼装、最优羁绊礼装与御主礼装；缺角色或助战栏位置不符时自动弹窗停机
+                </p>
+              </div>
             </button>
-          </div>
+          )}
+
+          {!alwaysExpanded && (
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => (onOpenTutorial ? onOpenTutorial() : setTutorialOpen(true))}
+                title="查看自动配队使用教程"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[11px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-200"
+              >
+                <HelpCircle className="h-3.5 w-3.5 text-sky-400" />
+                使用教程
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleExpand}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-slate-700 hover:bg-slate-800"
+              >
+                {expanded ? (
+                  <>
+                    收起 <ChevronUp className="h-3.5 w-3.5" />
+                  </>
+                ) : (
+                  <>
+                    展开配置 <ChevronDown className="h-3.5 w-3.5" />
+                  </>
+                )}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Expanded Config & Action Area */}
-        {expanded && (
+        {isExpanded && (
           <div className="mt-3 space-y-3 border-t border-slate-800/80 pt-3">
             <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
               {/* Support Policy */}
@@ -1225,7 +1190,9 @@ export function AutoTeamPanel({
         )}
       </section>
 
-      <AutoTeamTutorialModal open={tutorialOpen} onClose={handleCloseTutorial} />
+      {!onOpenTutorial && (
+        <AutoTeamTutorialModal open={tutorialOpen} onClose={handleCloseTutorial} />
+      )}
     </>
   );
 }
