@@ -29,6 +29,7 @@ from backend.core.laplace.models import (
     SkillAction,
     TurnPlan,
 )
+from backend.core.vision.append_skills import detect_team_append_levels
 from backend.core.vision.matcher import DetectionBox, crop_roi, load_image, match_template
 from backend.core.vision.recognizer import BattleStage, BattleVision
 
@@ -763,7 +764,65 @@ class BattleRunner:
                 self._sleep(0.75)
                 return
 
-        match = self.assist_matcher.find_match(frame, plan.assist)
+        need_append = any(lv > 0 for lv in plan.assist.required_append_lvs)
+        need_active_skills = (
+            plan.assist.mode in ("servant_only", "servant_ce")
+            and any(lv > 0 for lv in plan.assist.min_skill_lvs[:3])
+        )
+        match = None
+        if self.assist_matcher.read_append is not None:
+            match = self.assist_matcher.find_match(frame, plan.assist)
+        elif need_append:
+            skill_mode = self.assist_matcher.detect_skill_mode(frame)
+            if not need_active_skills:
+                if skill_mode == "active":
+                    tx, ty = self.assist_matcher.get_skill_toggle_point()
+                    self._emit("log", "助战列表切换至被动技能视图")
+                    self.device.tap(tx, ty)
+                    self._sleep(0.65)
+                    return
+                match = self.assist_matcher.find_match(frame, plan.assist)
+            elif skill_mode == "active":
+                pre_match = self.assist_matcher.find_match(frame, plan.assist, skip_append=True)
+                if pre_match is not None:
+                    tx, ty = self.assist_matcher.get_skill_toggle_point()
+                    self._emit("log", "命中候选助战，切换至被动技能视图复核被动 1~5")
+                    self.device.tap(tx, ty)
+                    self._sleep(0.65)
+                    append_frame = self.device.capture()
+                    if self.assist_matcher.detect_skill_mode(append_frame) != "append":
+                        self._sleep(0.45)
+                        append_frame = self.device.capture()
+                    match = self.assist_matcher.find_match(
+                        frame, plan.assist, append_frame=append_frame
+                    )
+            elif skill_mode == "append":
+                pre_match = self.assist_matcher.find_match(
+                    frame, plan.assist, skip_active_skills=True
+                )
+                if pre_match is not None:
+                    tx, ty = self.assist_matcher.get_skill_toggle_point()
+                    self._emit("log", "助战被动校验通过，切回固有技能视图复核主动技能")
+                    self.device.tap(tx, ty)
+                    self._sleep(0.65)
+                    active_frame = self.device.capture()
+                    if self.assist_matcher.detect_skill_mode(active_frame) != "active":
+                        self._sleep(0.45)
+                        active_frame = self.device.capture()
+                    match = self.assist_matcher.find_match(
+                        active_frame, plan.assist, append_frame=frame
+                    )
+            else:
+                match = self.assist_matcher.find_match(frame, plan.assist)
+        else:
+            if need_active_skills and self.assist_matcher.detect_skill_mode(frame) == "append":
+                tx, ty = self.assist_matcher.get_skill_toggle_point()
+                self._emit("log", "助战列表当前处于被动技能视图，自动切回固有技能视图")
+                self.device.tap(tx, ty)
+                self._sleep(0.65)
+                return
+            match = self.assist_matcher.find_match(frame, plan.assist)
+
         scan_report = self.assist_matcher.last_scan_report
         if scan_report and scan_report.append_unknown:
             name = plan.assist.svt_name or f"#{plan.assist.svt_id}"
@@ -971,8 +1030,8 @@ class BattleRunner:
         self._sleep(0.55)
 
     def _pause_append(self, reason: str, details: list[str]) -> None:
-        title = "追加技能等级不足" if reason == "append_low" else "请人工核对追加技能"
-        detail = "\n".join(details) + "\n核对后可关闭对应追加检查再启动。"
+        title = "被动技能未满 10 级" if reason == "append_low" else "请人工核对被动技能"
+        detail = "\n".join(details) + "\n核对后可关闭对应被动检查再启动。"
         self._alert_triggered = True
         self._stop_event.set()
         self._update_status(
@@ -1435,22 +1494,66 @@ class BattleRunner:
                     )
 
             if first_visit and check_own:
-                issues = []
-                low = False
-                for member in plan.team:
-                    if member.is_support or not any(member.min_append_lvs or []):
-                        continue
-                    read = partial(self.read_own_append, member.slot) if self.read_own_append else None
-                    failures, unknown = append_differences(member.min_append_lvs or [], read)
-                    if failures or unknown:
-                        low |= bool(failures)
-                        name = member.name_cn or member.name or f"#{member.svt_id}"
-                        issues.append(
-                            f"{member.slot + 1} 号位 {name}：" + "、".join(failures + unknown)
-                        )
-                if issues:
-                    self._pause_append("append_low" if low else "append_unknown", issues)
-                    return True
+                own_append_members = [
+                    m for m in plan.team if not m.is_support and any(m.min_append_lvs or [])
+                ]
+                if own_append_members:
+                    detected_team_append: list[list[int | None]] = [[None] * 5 for _ in range(6)]
+                    if self.read_own_append is None:
+                        required_slots = {
+                            m.slot for m in own_append_members if 0 <= m.slot < 6
+                        }
+
+                        def _merge_team_append(cur: np.ndarray) -> bool:
+                            mode, levels = detect_team_append_levels(cur, self.device.mapper)
+                            if mode != "append":
+                                return False
+                            for s_idx in required_slots:
+                                for a_idx, val in enumerate(levels[s_idx][:5]):
+                                    if val is not None:
+                                        detected_team_append[s_idx][a_idx] = val
+                            return all(
+                                all(
+                                    detected_team_append[m.slot][i] is not None
+                                    for i, req_lv in enumerate((m.min_append_lvs or [])[:5])
+                                    if req_lv > 0
+                                )
+                                for m in own_append_members
+                                if 0 <= m.slot < 6
+                            )
+
+                        if not _merge_team_append(frame):
+                            self._emit("log", "等待编队界面轮播至被动技能条以核对己方被动...")
+                            for _ in range(14):
+                                if self._stop_event.is_set():
+                                    return True
+                                self._sleep(0.35)
+                                cur_frame = self.device.capture()
+                                if not isinstance(cur_frame, np.ndarray):
+                                    break
+                                if _merge_team_append(cur_frame):
+                                    break
+
+                    issues = []
+                    low = False
+                    for member in own_append_members:
+                        if self.read_own_append is not None:
+                            read = partial(self.read_own_append, member.slot)
+                        elif 0 <= member.slot < 6:
+                            read = partial(list, detected_team_append[member.slot])
+                        else:
+                            read = None
+                        failures, unknown = append_differences(member.min_append_lvs or [], read)
+                        if failures or unknown:
+                            low |= bool(failures)
+                            name = member.name_cn or member.name or f"#{member.svt_id}"
+                            issues.append(
+                                f"{member.slot + 1} 号位 {name}：" + "、".join(failures + unknown)
+                            )
+                    if issues:
+                        self._pause_append("append_low" if low else "append_unknown", issues)
+                        return True
+                    self._emit("log", f"己方被动技能校验通过（已核对 {len(own_append_members)} 名从者）")
 
             self._team_checked_once = True
 

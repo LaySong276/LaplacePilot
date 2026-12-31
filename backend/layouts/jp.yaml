@@ -14,6 +14,7 @@ points:
   battle_speed_btn:    { pos: [1707, 98], anchor: top_right }
   master_skill_toggle: { pos: [1795, 470], anchor: master }
   list_update_btn:     { pos: [1395, 195], anchor: classIcon }
+  assist_skill_toggle: { pos: [1276, 195], anchor: classIcon }
   list_update_confirm: { pos: [1255, 845], anchor: center }
   start_quest_btn:     { pos: [1760, 1005], anchor: start }
   next_btn:            { pos: [1670, 1005], anchor: start }

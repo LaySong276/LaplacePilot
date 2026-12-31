@@ -1,4 +1,4 @@
-"""Append skill checks. Only a confirmed locked slot may be reported as zero."""
+"""Append skill (被动技能) checks. Only a confirmed locked/low slot may fail."""
 
 from collections.abc import Callable, Sequence
 
@@ -20,9 +20,16 @@ def append_differences(
                     continue
                 del required[i]
                 if lv < minimum:
-                    actual = f"{lv} 级" if lv else "未解锁"
-                    failures.append(f"AS{i + 1} {actual}，要求 ≥ {minimum} 级")
+                    if lv == 0:
+                        failures.append(f"被动{i + 1} 未开启，要求满 {minimum} 级")
+                    elif minimum >= 10:
+                        failures.append(f"被动{i + 1} 未满 10 级")
+                    else:
+                        failures.append(f"被动{i + 1} {lv} 级，要求 ≥ {minimum} 级")
             if not required or failures:
                 break
-    unknown = [f"AS{i + 1} 未知，要求 ≥ {lv} 级" for i, lv in required.items()]
+    unknown = [
+        f"被动{i + 1} 无法确认（要求满 {lv} 级）" if lv >= 10 else f"被动{i + 1} 无法确认（要求 ≥ {lv} 级）"
+        for i, lv in required.items()
+    ]
     return failures, unknown

@@ -18,6 +18,11 @@ from backend.core.atlas.cache import AtlasCacheStore
 from backend.core.device.mapper import CoordinateMapper, Rect
 from backend.core.engine.append_skills import append_differences
 from backend.core.laplace.models import AssistFilter
+from backend.core.vision.append_skills import (
+    SkillViewMode,
+    detect_assist_skill_mode,
+    read_assist_row_append_levels,
+)
 from backend.core.vision.class_board import full_support_rows
 from backend.core.vision.matcher import (
     DetectionBox,
@@ -227,6 +232,23 @@ class AssistMatcher:
         idx = CLASS_TAB_NAMES.index(tab_name)
         return self.mapper.get_point("assist_class_tabs", idx)
 
+    def get_skill_toggle_point(self) -> tuple[int, int]:
+        return self.mapper.get_point("assist_skill_toggle")
+
+    def detect_skill_mode(self, frame: np.ndarray) -> SkillViewMode:
+        return detect_assist_skill_mode(frame, self.mapper)
+
+    def read_row_append_levels(
+        self, frame: np.ndarray, row_y1: int, row_y2: int
+    ) -> list[int | None]:
+        return read_assist_row_append_levels(
+            frame,
+            self.mapper,
+            row_y1,
+            row_y2,
+            shared_dir=self.shared_dir,
+        )
+
     def detect_active_class_tab(self, frame: np.ndarray) -> str | None:
         """Detect which Assist List class filter tab currently has the bright cyan active border."""
         scale = self.mapper.metrics.scale
@@ -430,7 +452,15 @@ class AssistMatcher:
 
         return True, "助战列表为空（当前页无可选助战）", detail
 
-    def find_match(self, frame: np.ndarray, filt: AssistFilter) -> AssistMatch | None:
+    def find_match(
+        self,
+        frame: np.ndarray,
+        filt: AssistFilter,
+        *,
+        append_frame: np.ndarray | None = None,
+        skip_active_skills: bool = False,
+        skip_append: bool = False,
+    ) -> AssistMatch | None:
         scale = self.mapper.metrics.scale
         fh, fw = frame.shape[:2]
         report = AssistScanReport(
@@ -900,7 +930,7 @@ class AssistMatcher:
                     )
                     continue
 
-            if any(lv > 0 for lv in filt.min_skill_lvs[:3]):
+            if not skip_active_skills and any(lv > 0 for lv in filt.min_skill_lvs[:3]):
                 sk_ok, sk_scores = self._check_row_skills_min_detail(
                     frame, row_y1, row_y2, filt.min_skill_lvs
                 )
@@ -927,15 +957,28 @@ class AssistMatcher:
             if not board_ok(trace, abs_rect[1] + round(185 * scale)):
                 continue
 
-            minimums = filt.required_append_lvs
+            minimums = [] if skip_append else filt.required_append_lvs
             if any(minimums):
-                read = partial(self.read_append, abs_rect) if self.read_append else None
+                if self.read_append is not None:
+                    read = partial(self.read_append, abs_rect)
+                    src_frame = None
+                else:
+                    src_frame = append_frame if append_frame is not None else frame
+                    read = partial(self.read_row_append_levels, src_frame, row_y1, row_y2)
                 failures, unknown = append_differences(minimums, read)
                 if failures:
                     trace.reject_code = "append_low"
                     trace.reject_reason = "、".join(failures)
                     continue
                 if unknown:
+                    if (
+                        src_frame is not None
+                        and self.detect_skill_mode(src_frame) == "append"
+                        and (row_y1 < round(260 * scale) or row_y2 > round(990 * scale))
+                    ):
+                        trace.reject_code = "append_clipped"
+                        trace.reject_reason = "被动图标被遮挡"
+                        continue
                     trace.reject_code = "append_unknown"
                     trace.reject_reason = "、".join(unknown)
                     report.append_unknown = unknown

@@ -21,6 +21,11 @@ from backend.core.laplace import (
     recompute_assist_and_team_check,
     swap_plan_frontline_slots,
 )
+from backend.core.vision.append_skills import (
+    detect_assist_skill_mode,
+    detect_team_append_levels,
+    read_assist_row_append_levels,
+)
 from tests.test_laplace_and_atlas import SAMPLE_SHARE_URL
 
 
@@ -55,7 +60,7 @@ def test_passive_roundtrip(tmp_path: Path) -> None:
     assert type(member)(slot=0, svt_id=42).custom_passives is None
 
 
-AS2 = [0, 10, 0, 0, 0]
+PASSIVE2 = [0, 10, 0, 0, 0]
 
 
 def test_own_minimum_api(tmp_path: Path) -> None:
@@ -68,47 +73,63 @@ def test_own_minimum_api(tmp_path: Path) -> None:
     for invalid in ([1], [0, 11, 0, 0, 0], [0, -1, 0, 0, 0]):
         body["team"][0]["min_append_lvs"] = invalid
         assert client.put(url, json=body).status_code == 422
-    body["team"][0]["min_append_lvs"] = AS2
+    body["team"][0]["min_append_lvs"] = PASSIVE2
     assert client.put(url, json=body).status_code == 200
     saved = BattlePlan.model_validate(client.get(url).json())
     swap_plan_frontline_slots(saved, 0, 1)
     member = next(m for m in saved.team if m.slot == 1)
-    assert member.min_append_lvs == AS2
+    assert member.min_append_lvs == PASSIVE2
     assert member.append_lvs == [0, 10, 3, 4, 5]
 
 
-def test_append_retry() -> None:
+def test_append_retry_and_all_five_slots() -> None:
     read = Mock(side_effect=[[None], [None, 10]])
-    assert append_differences(AS2, read) == ([], [])
+    assert append_differences(PASSIVE2, read) == ([], [])
     assert read.call_count == 2
     read = Mock(return_value=[10, None])
-    assert append_differences(AS2, read)[1]
+    assert append_differences(PASSIVE2, read)[1]
     assert read.call_count == 2
+
+    # Every passive slot (被动1..被动5) must be checked independently.
+    for slot_idx in range(5):
+        req = [10 if i == slot_idx else 0 for i in range(5)]
+        all_ten = [10] * 5
+        assert append_differences(req, lambda v=all_ten: v) == ([], [])
+        locked = [0 if i == slot_idx else 10 for i in range(5)]
+        failures, unknown = append_differences(req, lambda v=locked: v)
+        assert not unknown and failures == [f"被动{slot_idx + 1} 未开启，要求满 10 级"]
+        not_max = [1 if i == slot_idx else 10 for i in range(5)]
+        failures, unknown = append_differences(req, lambda v=not_max: v)
+        assert not unknown and failures == [f"被动{slot_idx + 1} 未满 10 级"]
 
 
 def make_runner(tmp_path: Path) -> BattleRunner:
     device = Mock(mapper=CoordinateMapper("JP", screen_size=(1920, 1080)))
+    device.capture.return_value = np.zeros((1080, 1920, 3), dtype=np.uint8)
     cache = AtlasCacheStore(tmp_path / "index.sqlite", tmp_path / "assets")
     runner = BattleRunner(device, cache)
     runner._sleep = Mock()
     return runner
 
 
-@pytest.mark.parametrize("level,detail", [(None, "未知"), (0, "未解锁"), (9, "9 级"), (10, "")])
+@pytest.mark.parametrize(
+    "level,detail",
+    [(None, "无法确认"), (0, "未开启"), (9, "未满 10 级"), (10, "")],
+)
 def test_own_gate(tmp_path: Path, level: int | None, detail: str) -> None:
     runner = make_runner(tmp_path)
     plan = sample_plan()
     plan.team_check.check_mystic_code = "never"
     plan.team_check.check_support_servant = "never"
     plan.team[0].is_support = False
-    plan.team[0].min_append_lvs = AS2
+    plan.team[0].min_append_lvs = PASSIVE2
     if level is not None:
         runner.read_own_append = Mock(return_value=[None, level])
     frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
     assert runner._handle_team(frame, plan) == bool(detail)
     if detail:
         runner.device.tap.assert_not_called()
-        assert f"AS2 {detail}" in runner.status().alert_detail
+        assert f"被动2 {detail}" in (runner.status().alert_detail or "")
     else:
         runner._handle_team(frame, plan)
         runner.read_own_append.assert_called_once_with(0)
@@ -126,15 +147,15 @@ def test_assist_append_recompute(tmp_path: Path) -> None:
     assert not plan.assist.required_append_lvs
     plan.assist.check_append_lvs = True
     assert plan.assist.required_append_lvs == plan.assist.min_append_lvs
-    plan.assist.append_lvs_override = AS2
+    plan.assist.append_lvs_override = PASSIVE2
     swap_plan_frontline_slots(plan, 0, 1)
     for mode in ("ce_only", "any", "servant_ce"):
         recompute_assist_and_team_check(plan, mode_override=mode)
-        assert plan.assist.required_append_lvs == (AS2 if mode == "servant_ce" else [])
-        assert plan.assist.append_lvs_override == AS2
+        assert plan.assist.required_append_lvs == (PASSIVE2 if mode == "servant_ce" else [])
+        assert plan.assist.append_lvs_override == PASSIVE2
     plan.team[0].svt_id = plan.team[1].svt_id
     assert client.put(url, json=plan.model_dump(mode="json")).status_code == 200
-    assert client.get(url).json()["assist"]["append_lvs_override"] == AS2
+    assert client.get(url).json()["assist"]["append_lvs_override"] == PASSIVE2
     changed = client.post(url + "/support", json={"slot": 0}).json()["assist"]
     assert changed["append_lvs_override"] is None
     assert not changed["check_append_lvs"]
@@ -152,7 +173,7 @@ def test_assist_append_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr("backend.core.engine.assist.match_template_all", Mock(return_value=hits))
     plan = sample_plan()
     filt = plan.assist = AssistFilter(
-        mode="servant_only", svt_id=42, min_skill_lvs=[10, 0, 0], min_append_lvs=AS2
+        mode="servant_only", svt_id=42, min_skill_lvs=[10, 0, 0], min_append_lvs=PASSIVE2
     )
     matcher.read_append = Mock(side_effect=[[0, 9], [0, 10]])
     first = matcher.find_match(frame, filt)
@@ -168,6 +189,61 @@ def test_assist_append_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert runner.status().alert_reason == "append_unknown"
     runner.device.tap.assert_not_called()
     runner.device.swipe.assert_not_called()
+
+
+def test_assist_auto_toggle_two_phase_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = make_runner(tmp_path)
+    matcher = runner.assist_matcher
+    active_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    append_frame = np.ones((1080, 1920, 3), dtype=np.uint8)
+    runner.device.capture.return_value = append_frame
+
+    matcher.is_assist_list_empty = Mock(return_value=(False, "", {}))
+    matcher._load_servant_face_templates = Mock(return_value=[active_frame])
+    matcher._verify_servant_name_ocr = Mock(return_value=(True, "test", 1.0))
+    matcher._check_row_skills_min_detail = Mock(return_value=(True, {"S1": 1.0}))
+    hits = [(0.99, (20, 120, 240, 340)), (0.98, (20, 420, 240, 640))]
+    monkeypatch.setattr("backend.core.engine.assist.match_template_all", Mock(return_value=hits))
+    matcher.detect_skill_mode = Mock(
+        side_effect=lambda f: "append" if int(f[0, 0, 0]) == 1 else "active"
+    )
+    # Row 1 lacks 被动3 (locked), Row 2 has 被动1 & 被动3 Lv.10 -> must skip Row 1 and click Row 2!
+    matcher.read_row_append_levels = Mock(
+        side_effect=lambda _f, y1, _y2: [10, 0, 0, 0, 0] if y1 < 400 else [10, 0, 10, 0, 0]
+    )
+
+    plan = sample_plan()
+    plan.assist = AssistFilter(
+        mode="servant_only",
+        svt_id=42,
+        min_skill_lvs=[10, 0, 0],
+        min_append_lvs=[10, 0, 10, 0, 0],
+        check_append_lvs=True,
+    )
+    runner._handle_assist(active_frame, plan, RunConfig())
+    assert runner.status().state != "paused_alert"
+    # Tap 1: skill toggle button; Tap 2: Row 2 support card
+    assert runner.device.tap.call_count == 2
+    toggle_pt = matcher.get_skill_toggle_point()
+    assert runner.device.tap.call_args_list[0].args == toggle_pt
+    assert runner.device.tap.call_args_list[1].args[1] > 600
+
+
+def test_assist_auto_restores_active_view_when_append_disabled(tmp_path: Path) -> None:
+    runner = make_runner(tmp_path)
+    append_frame = np.ones((1080, 1920, 3), dtype=np.uint8)
+    runner.assist_matcher.detect_skill_mode = Mock(return_value="append")
+    plan = sample_plan()
+    plan.assist = AssistFilter(
+        mode="servant_only",
+        svt_id=42,
+        min_skill_lvs=[10, 0, 0],
+        check_append_lvs=False,
+    )
+    runner._handle_assist(append_frame, plan, RunConfig())
+    runner.device.tap.assert_called_once_with(*runner.assist_matcher.get_skill_toggle_point())
 
 
 def _jp_capture(name: str) -> np.ndarray:
@@ -201,12 +277,56 @@ def test_jp_party_rotation() -> None:
     assert replay.party_consensus(frames[:3]) == unknown
     consensus = replay.party_consensus(frames)
     assert consensus == expected
-    assert append_differences(AS2, lambda: consensus[0]) == ([], [])
-    assert append_differences(AS2, lambda: consensus[4])[0]
+    assert append_differences(PASSIVE2, lambda: consensus[0]) == ([], [])
+    assert append_differences(PASSIVE2, lambda: consensus[4])[0]
     frames[0][1236:1298, 280:350] = 0
     assert replay.party_consensus(frames)[0][1] is None
     frames[3][1225:1300, 127:201] = 0
     assert replay.party(frames[3]) == ("unknown", unknown)
+
+
+@pytest.mark.parametrize("width", [3840, 1920, 1280])
+def test_live_append_vision_multi_resolution_replay(width: int) -> None:
+    height = width * 9 // 16
+    mapper = CoordinateMapper("JP", screen_size=(width, height))
+    scale = height / 1080.0
+
+    active = cv2.resize(_jp_capture("support.png"), (width, height), interpolation=cv2.INTER_AREA)
+    assert detect_assist_skill_mode(active, mapper) == "active"
+
+    toggle = cv2.resize(
+        _jp_capture("support_toggle.png"), (width, height), interpolation=cv2.INTER_AREA
+    )
+    assert detect_assist_skill_mode(toggle, mapper) == "append"
+    row1 = read_assist_row_append_levels(toggle, mapper, round(300 * scale), round(580 * scale))
+    row2 = read_assist_row_append_levels(toggle, mapper, round(600 * scale), round(880 * scale))
+    assert row1 == [0, 10, 0, 10, 10]
+    assert row2 == [0, 10, 0, 0, 0]
+
+    ok, jpg = cv2.imencode(".jpg", toggle, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    assert ok
+    toggle_jpg = cv2.imdecode(jpg, cv2.IMREAD_COLOR)
+    assert read_assist_row_append_levels(
+        toggle_jpg, mapper, round(300 * scale), round(580 * scale)
+    ) == [0, 10, 0, 10, 10]
+
+    party_append = cv2.resize(
+        _jp_capture("party_0.png"), (width, height), interpolation=cv2.INTER_AREA
+    )
+    mode, levels = detect_team_append_levels(party_append, mapper)
+    assert mode == "append"
+    assert levels == [
+        [0, 10, 0, 0, 10],
+        [0, 10, 0, 0, 0],
+        [0, 10, 0, 0, 0],
+        [0, 10, 0, 10, 10],
+        [0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0],
+    ]
+    party_active = cv2.resize(
+        _jp_capture("party_4.png"), (width, height), interpolation=cv2.INTER_AREA
+    )
+    assert detect_team_append_levels(party_active, mapper)[0] == "active"
 
 
 def test_jp_append_private_replay() -> None:
@@ -219,15 +339,15 @@ def test_jp_append_private_replay() -> None:
     rows = replay.support(support)
     assert replay.support(np.roll(support, 12, axis=0)) == rows
     assert rows == [("append", [0, 10, 0, 10, 10]), ("append", [0, 10, 0, 0, 0])]
-    assert append_differences(AS2, lambda: rows[1][1]) == ([], [])
-    as4 = [0, 0, 0, 10, 0]
-    assert append_differences(as4, lambda: rows[0][1]) == ([], [])
-    failures, unknown = append_differences(as4, lambda: rows[1][1])
-    assert not unknown and "未解锁" in failures[0]
+    assert append_differences(PASSIVE2, lambda: rows[1][1]) == ([], [])
+    p4 = [0, 0, 0, 10, 0]
+    assert append_differences(p4, lambda: rows[0][1]) == ([], [])
+    failures, unknown = append_differences(p4, lambda: rows[1][1])
+    assert not unknown and "未开启" in failures[0]
     support[1030:1094, 2604:2704] = 0
     masked = replay.support(support)[0][1]
     assert masked[1] is None
-    failures, unknown = append_differences(AS2, lambda: masked)
+    failures, unknown = append_differences(PASSIVE2, lambda: masked)
     assert not failures and unknown
     support[896:980, 2540:2850] = 0
     assert replay.support(support)[0] == ("unknown", [None] * 5)
@@ -237,7 +357,7 @@ def test_jp_append_private_replay() -> None:
     own = replay.own(first, second)
     assert replay.own(first, np.roll(second, 12, axis=0)) == own
     assert own == [0, 10, 0, 0, 10]
-    assert append_differences(AS2, lambda: own) == ([], [])
+    assert append_differences(PASSIVE2, lambda: own) == ([], [])
     assert replay.own(second, first) == [None] * 5
     second[820:980, 2280:3270] = 0
     assert replay.own(first, second) == [None] * 5

@@ -161,22 +161,36 @@ export function AssistAndTeamCheckCard({
 
         {/* Compact Skill Level Tiles */}
         {(assist.mode === "servant_only" || assist.mode === "servant_ce") && (
-          <div className="mt-2.5 space-y-2 rounded-xl border border-slate-800 p-2 text-xs text-slate-300">
-            <label className="flex items-center gap-2">
-              <input type="checkbox" checked={assist.check_append_lvs ?? false}
-                onChange={e => onChangeAssist({ ...assist, check_append_lvs: e.target.checked })} />
-              助战追加技能人工核对
+          <div className="mt-2.5 space-y-2 rounded-xl border border-slate-800 bg-slate-950/40 p-2.5 text-xs text-slate-300">
+            <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-100">
+              <input
+                type="checkbox"
+                checked={assist.check_append_lvs ?? false}
+                onChange={(e) =>
+                  onChangeAssist({ ...assist, check_append_lvs: e.target.checked })
+                }
+              />
+              助战被动确认满10
             </label>
             {assist.check_append_lvs && (
               <>
-                <p>{assist.append_lvs_override ? "自定义下限" : "沿用剧本建议"} · 剧本 {assist.min_append_lvs.join("/") || "未提供"}</p>
-                <AppendEditor levels={assist.append_lvs_override ?? assist.min_append_lvs}
+                <p className="text-[11px] text-slate-400">
+                  {assist.append_lvs_override ? "自定义满10项" : "沿用剧本建议"} · 剧本{" "}
+                  {assist.min_append_lvs.length ? assist.min_append_lvs.slice(0, 5).join("/") : "未提供"}
+                </p>
+                <AppendEditor
+                  levels={assist.append_lvs_override ?? assist.min_append_lvs}
                   suggested={assist.min_append_lvs}
-                  onEdit={levels => onChangeAssist({ ...assist, append_lvs_override: levels })} />
+                  hint="助战筛选时自动切换被动视图核对被动 1~5 是否满 10 级，未满自动跳过；无法读取时停机提示。"
+                  onEdit={(levels) => onChangeAssist({ ...assist, append_lvs_override: levels })}
+                />
                 {assist.append_lvs_override && (
-                  <button type="button" className="text-sky-300"
-                    onClick={() => onChangeAssist({ ...assist, append_lvs_override: null })}>
-                    清除自定义下限，沿用剧本
+                  <button
+                    type="button"
+                    className="text-[11px] text-sky-300 transition hover:text-sky-200"
+                    onClick={() => onChangeAssist({ ...assist, append_lvs_override: null })}
+                  >
+                    恢复沿用剧本建议
                   </button>
                 )}
               </>
