@@ -159,6 +159,20 @@ points:
     "1": { pos: [1527, 352], anchor: center }
 
 # Detection ROIs [x1, y1, x2, y2] on 1920x1080
+# Offline replay only. Two fixed support rows and two overlapping detail viewports.
+append_replay:
+  party_icon_x: [82, 382, 682, 1004, 1304, 1604]
+  party_strip_y: [618, 649]
+  support_header_y: [471, 771]
+  support_title_x: [1270, 1425]
+  support_icon_x: [1246, 1302, 1358, 1414, 1470]
+  own_header: [761, 432, 965, 482]
+  own_row_y: [[536, 742, 950], [452, 658, 864]]
+  own_index_x: [882, 914]
+  own_label_x: [790, 882]
+  own_icon_x: [970, 1100]
+  own_title_x: [1140, 1635]
+
 rois:
   attack_btn:       { rect: [1650, 940, 1850, 1040], anchor: attack }
   back_btn:         { rect: [1700, 980, 1900, 1070], anchor: lzDecide }

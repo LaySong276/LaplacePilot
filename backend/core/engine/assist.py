@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +16,9 @@ import numpy as np
 from backend.config import PROJECT_ROOT
 from backend.core.atlas.cache import AtlasCacheStore
 from backend.core.device.mapper import CoordinateMapper, Rect
+from backend.core.engine.append_skills import append_differences
 from backend.core.laplace.models import AssistFilter
+from backend.core.vision.class_board import full_support_rows
 from backend.core.vision.matcher import (
     DetectionBox,
     crop_roi,
@@ -129,6 +133,7 @@ class AssistScanReport:
     list_empty: bool = False
     empty_detail: dict[str, Any] = field(default_factory=dict)
     matched: bool = False
+    append_unknown: list[str] = field(default_factory=list)
     candidates: list[AssistCandidateTrace] = field(default_factory=list)
     note: str | None = None
 
@@ -203,6 +208,7 @@ class AssistMatcher:
         base_ui = ui_assets_dir or (PROJECT_ROOT / "backend" / "assets" / "ui")
         self.ui_dir = base_ui / mapper.server.lower()
         self.shared_dir = base_ui / "shared"
+        self.read_append: Callable[[Rect], list[int | None]] | None = None
         self.last_scan_report: AssistScanReport | None = None
 
     @staticmethod
@@ -451,6 +457,22 @@ class AssistMatcher:
             )
             return None
 
+        check_full_board = filt.check_full_class_board
+        if check_full_board and self.mapper.server != "JP":
+            report.note = "仅支持日服普通满树检测"
+            return None
+        full_rows = full_support_rows(frame) if check_full_board else []
+        if check_full_board and not full_rows:
+            report.note = "未识别到普通满树 +62"
+            return None
+
+        def board_ok(trace: AssistCandidateTrace, center: int) -> bool:
+            if not check_full_board or any(abs(y - center) <= 85 * scale for y in full_rows):
+                return True
+            trace.reject_code = "board_unverified"
+            trace.reject_reason = "无法确认普通满树 +62"
+            return False
+
         # Mode 1: "any" -> click first support row (or first matching Grand row if require_grand)
         if filt.mode == "any":
             if filt.require_grand:
@@ -485,6 +507,8 @@ class AssistMatcher:
                             trace.reject_code = "no_bond_np50"
                             trace.reject_reason = "无羁绊NP50%"
                             continue
+                    if not board_ok(trace, gnlz_y + round(200 * scale)):
+                        continue
                     trace.accepted = True
                     report.matched = True
                     cx = round(650 * scale + self.mapper.metrics.dx)
@@ -501,6 +525,10 @@ class AssistMatcher:
 
             report.matched = True
             pos = self.mapper.map_point((650, 360), "assistHead")
+            if check_full_board:
+                # Aim at the card body, never the score button itself. A partial
+                # top row can have its center hidden behind the fixed tab bar.
+                pos = (pos[0], max(round(300 * scale), full_rows[0] - round(90 * scale)))
             return AssistMatch(
                 click_pos=pos,
                 score=1.0,
@@ -577,6 +605,8 @@ class AssistMatcher:
                             trace.reject_reason = "非好友"
                             continue
                     trace.ce_ok = True
+                    if not board_ok(trace, (abs_rect[1] + abs_rect[3]) // 2):
+                        continue
                     trace.accepted = True
                     report.matched = True
                     cx = (abs_rect[0] + abs_rect[2]) // 2
@@ -627,6 +657,8 @@ class AssistMatcher:
                     if ce_hit is None:
                         trace.reject_code = "grand_ce_mismatch"
                         trace.reject_reason = ce_reason or "冠位礼装不匹配"
+                        continue
+                    if not board_ok(trace, gnlz_y + round(200 * scale)):
                         continue
                     trace.accepted = True
                     report.matched = True
@@ -891,6 +923,23 @@ class AssistMatcher:
                         filt.min_skill_lvs[:3],
                     )
                     continue
+
+            if not board_ok(trace, abs_rect[1] + round(185 * scale)):
+                continue
+
+            minimums = filt.required_append_lvs
+            if any(minimums):
+                read = partial(self.read_append, abs_rect) if self.read_append else None
+                failures, unknown = append_differences(minimums, read)
+                if failures:
+                    trace.reject_code = "append_low"
+                    trace.reject_reason = "、".join(failures)
+                    continue
+                if unknown:
+                    trace.reject_code = "append_unknown"
+                    trace.reject_reason = "、".join(unknown)
+                    report.append_unknown = unknown
+                    return None
 
             trace.accepted = True
             report.matched = True

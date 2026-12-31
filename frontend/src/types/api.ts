@@ -134,6 +134,12 @@ export interface TeamMember {
   skill_ids: number[];
   skill_lvs: number[];
   append_lvs: number[];
+  min_append_lvs?: number[] | null;
+  command_code_ids?: (number | null)[] | null;
+  disabled_extra_skills?: number[] | null;
+  allowed_extra_skills?: number[] | null;
+  custom_passives?: Record<string, unknown>[] | null;
+  custom_passive_lvs?: number[] | null;
   ce_id: number | null;
   ce_name: string | null;
   ce_name_cn: string | null;
@@ -146,6 +152,7 @@ export interface TeamMember {
   bond_ce_asset?: string | null;
   check_bond_ce?: boolean;
   grand_bond_np50?: boolean;
+  class_board_data?: Record<string, unknown> | null;
   reward_ce_id?: number | null;
   reward_ce_name?: string | null;
   reward_ce_name_cn?: string | null;
@@ -178,6 +185,7 @@ export interface AssistFilter {
   check_ce?: boolean;
   require_full_ce: boolean;
   require_grand?: boolean;
+  check_full_class_board?: boolean;
   bond_ce_id?: number | null;
   bond_ce_name?: string | null;
   check_bond_ce?: boolean;
@@ -188,6 +196,8 @@ export interface AssistFilter {
   min_skill_lvs: number[];
   used_skill_indices: number[];
   min_append_lvs: number[];
+  check_append_lvs?: boolean;
+  append_lvs_override?: number[] | null;
   check_td_lv: boolean;
   min_td_lv: number;
   only_friend: boolean;

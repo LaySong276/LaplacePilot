@@ -1,3 +1,6 @@
+import { ClassBoardDetails } from "./ClassBoardDetails";
+import { CommandCodesDetails } from "./CommandCodesDetails";
+import { PassiveSkillsDetails } from "./PassiveSkillsDetails";
 import { useRef } from "react";
 import {
   ChevronLeft,
@@ -19,6 +22,7 @@ interface TeamGridProps {
   mysticCode: MysticCodePlan | null;
   checkOwnPolicy?: CheckPolicy;
   supportRequireGrand?: boolean;
+  onAppendChange?: (slot: number, levels: number[]) => void;
   onToggleSupport: (slot: number | null) => void;
   onToggleCheckCe?: (slot: number, enabled: boolean, field?: TeamCeCheckField) => void;
 }
@@ -28,6 +32,7 @@ export function TeamGrid({
   mysticCode,
   checkOwnPolicy = "auto",
   supportRequireGrand,
+  onAppendChange,
   onToggleSupport,
   onToggleCheckCe,
 }: TeamGridProps) {
@@ -213,6 +218,7 @@ export function TeamGrid({
                 </div>
               </div>
 
+              <PassiveSkillsDetails member={member} skipped={checkOwnPolicy === "never"} onChange={onAppendChange} />
               {/* Craft Essence Bar */}
               <div className="mt-3 flex items-center gap-1.5 rounded-xl border border-slate-800/90 bg-slate-950/65 px-2.5 py-1.5">
                 {member.ce_asset ? (
@@ -405,6 +411,10 @@ export function TeamGrid({
                     )}
                   </div>
                 )}
+              <div className="mt-2 flex flex-col">
+                <ClassBoardDetails member={member} />
+                <CommandCodesDetails ids={member.command_code_ids} />
+              </div>
             </div>
           );
         })}

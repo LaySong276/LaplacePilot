@@ -393,10 +393,18 @@ export function WorkbenchPage({
               supportRequireGrand={Boolean(activePlan.assist.require_grand)}
               onToggleSupport={(slot) => void handleToggleSupport(slot)}
               onToggleCheckCe={handleToggleCheckCe}
+              onAppendChange={(slot, levels) => {
+                onSelectPlan({
+                  ...activePlan,
+                  team: activePlan.team.map(m => m.slot === slot ? { ...m, min_append_lvs: levels } : m),
+                });
+                setDirty(true);
+              }}
             />
 
             {/* Assist Filter + Team Check Rules */}
             <AssistAndTeamCheckCard
+              server={activePlan.server}
               assist={activePlan.assist}
               teamCheck={activePlan.team_check}
               team={activePlan.team}

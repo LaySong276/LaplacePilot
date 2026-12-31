@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -393,6 +394,11 @@ class LaplaceCompiler:
             skill_ids=list(svt.skillIds),
             skill_lvs=list(svt.skillLvs),
             append_lvs=list(svt.appendLvs),
+            command_code_ids=list(svt.commandCodeIds) if svt.commandCodeIds is not None else None,
+            disabled_extra_skills=deepcopy(svt.disabledExtraSkills),
+            allowed_extra_skills=deepcopy(svt.allowedExtraSkills),
+            custom_passives=deepcopy(svt.customPassives),
+            custom_passive_lvs=deepcopy(svt.customPassiveLvs),
             ce_id=ce_id,
             ce_name=ce_hint.name if ce_hint else None,
             ce_name_cn=ce_hint.name_cn if ce_hint else None,
@@ -403,6 +409,7 @@ class LaplaceCompiler:
             bond_ce_name_cn=bond_ce_hint.name_cn if bond_ce_hint else None,
             bond_ce_asset=bond_ce_hint.icon_or_face if bond_ce_hint else None,
             grand_bond_np50=bool(effective_grand and svt.resolved_grand_bond_np50),
+            class_board_data=deepcopy(svt.classBoardData),
             reward_ce_id=reward_ce_id,
             reward_ce_name=reward_ce_hint.name if reward_ce_hint else None,
             reward_ce_name_cn=reward_ce_hint.name_cn if reward_ce_hint else None,
@@ -809,6 +816,7 @@ def recompute_assist_and_team_check(
                     uses_support_cards = True
 
     uses_support_skill = len(used_support_skills) > 0
+    check_full_board = preserve_policies and plan.assist.check_full_class_board
     prev_check = plan.team_check
     plan.team_check = TeamCheckConfig(
         check_own_servants=prev_check.check_own_servants if preserve_policies else "auto",
@@ -849,6 +857,7 @@ def recompute_assist_and_team_check(
             )
         plan.assist = AssistFilter(
             mode="any",
+            check_full_class_board=check_full_board,
             min_skill_lvs=[0, 0, 0],
             used_skill_indices=[],
             check_td_lv=False,
@@ -883,6 +892,12 @@ def recompute_assist_and_team_check(
     check_td_lv = uses_support_np and support_member.td_lv > 1
     min_td_lv = max(1, min(5, support_member.td_lv)) if check_td_lv else 1
 
+    # Slot swaps remap assist.slot together with the member, including duplicate servants.
+    same_support = (
+        not inferred_from_share
+        and plan.assist.slot == support_member.slot
+        and plan.assist.svt_id == support_member.svt_id
+    )
     plan.assist = AssistFilter(
         mode=mode,  # type: ignore[arg-type]
         slot=support_member.slot,
@@ -894,6 +909,7 @@ def recompute_assist_and_team_check(
         check_ce=support_member.ce_id is not None and mode in ("servant_ce", "ce_only"),
         require_full_ce=support_member.ce_limit_break,
         require_grand=bool(support_member.is_grand),
+        check_full_class_board=check_full_board,
         bond_ce_id=support_member.bond_ce_id,
         bond_ce_name=support_member.bond_ce_name_cn or support_member.bond_ce_name,
         check_bond_ce=bool(
@@ -912,6 +928,8 @@ def recompute_assist_and_team_check(
         min_skill_lvs=min_skill_lvs,
         used_skill_indices=sorted(used_support_skills),
         min_append_lvs=list(support_member.append_lvs),
+        check_append_lvs=same_support and plan.assist.check_append_lvs,
+        append_lvs_override=plan.assist.append_lvs_override if same_support else None,
         check_td_lv=check_td_lv,
         min_td_lv=min_td_lv,
         only_friend=(

@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.config import ServerRegion
 
+AppendMinimums = Annotated[
+    list[Annotated[int, Field(strict=True, ge=0, le=10)]], Field(min_length=5, max_length=5)
+]
 CardColor = Literal["A", "B", "Q"]
 FallbackCardMode = Literal["avoid_chain", "max_damage", "max_crit_damage", "np_gain"]
 CardMissPolicy = Literal["max_damage", "stop_and_alert"]
@@ -58,6 +61,11 @@ class LaplaceServant(BaseModel):
     skillIds: list[int] = Field(default_factory=list)
     skillLvs: list[int] = Field(default_factory=lambda: [10, 10, 10])
     appendLvs: list[int] = Field(default_factory=list)
+    commandCodeIds: list[int | None] | None = None
+    disabledExtraSkills: list[int] | None = None
+    allowedExtraSkills: list[int] | None = None
+    customPassives: list[dict[str, Any]] | None = None
+    customPassiveLvs: list[int] | None = None
     tdId: int | None = None
     tdLv: int = 1
     lv: int = 90
@@ -191,6 +199,13 @@ class TeamMember(BaseModel):
     skill_ids: list[int] = Field(default_factory=list)
     skill_lvs: list[int] = Field(default_factory=lambda: [10, 10, 10])
     append_lvs: list[int] = Field(default_factory=list)
+    min_append_lvs: AppendMinimums | None = None
+    # None means unspecified. Preserve explicit empty slots and malformed lengths.
+    command_code_ids: list[int | None] | None = None
+    disabled_extra_skills: list[int] | None = None
+    allowed_extra_skills: list[int] | None = None
+    custom_passives: list[dict[str, Any]] | None = None
+    custom_passive_lvs: list[int] | None = None
     ce_id: int | None = None
     ce_name: str | None = None
     ce_name_cn: str | None = None
@@ -203,6 +218,7 @@ class TeamMember(BaseModel):
     bond_ce_asset: str | None = None
     check_bond_ce: bool = True
     grand_bond_np50: bool = False
+    class_board_data: dict[str, Any] | None = None
     reward_ce_id: int | None = None
     reward_ce_name: str | None = None
     reward_ce_name_cn: str | None = None
@@ -280,6 +296,7 @@ class AssistFilter(BaseModel):
     check_ce: bool = True
     require_full_ce: bool = True
     require_grand: bool = False
+    check_full_class_board: bool = False
     bond_ce_id: int | None = None
     bond_ce_name: str | None = None
     check_bond_ce: bool = False
@@ -291,10 +308,19 @@ class AssistFilter(BaseModel):
     min_skill_lvs: list[int] = Field(default_factory=lambda: [0, 0, 0])
     used_skill_indices: list[int] = Field(default_factory=list)
     min_append_lvs: list[int] = Field(default_factory=list)
+    check_append_lvs: bool = False
+    append_lvs_override: AppendMinimums | None = None
+
     check_td_lv: bool = False
     min_td_lv: int = Field(default=1, ge=1, le=5)
     only_friend: bool = False
     inferred_from_share: bool = False
+
+    @property
+    def required_append_lvs(self) -> list[int]:
+        if not self.check_append_lvs or self.mode not in ("servant_only", "servant_ce"):
+            return []
+        return self.append_lvs_override or self.min_append_lvs[:5]
 
 
 class SkillAction(BaseModel):

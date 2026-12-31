@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,6 +16,7 @@ import numpy as np
 
 from backend.core.atlas.cache import AtlasCacheStore
 from backend.core.device.driver import DeviceDriver
+from backend.core.engine.append_skills import append_differences
 from backend.core.engine.assist import CLASS_TAB_LABELS_CN, AssistMatcher
 from backend.core.engine.cards import CardPicker
 from backend.core.laplace.models import (
@@ -98,6 +100,7 @@ class BattleRunner:
         self.logs_dir = logs_dir
         self._on_event = on_event
 
+        self.read_own_append: Callable[[int], list[int | None]] | None = None
         self.vision = BattleVision(device.mapper, atlas_cache=atlas_cache)
         self.assist_matcher = AssistMatcher(device.mapper, atlas_cache)
         self.card_picker = CardPicker()
@@ -127,6 +130,8 @@ class BattleRunner:
         self._assist_tab_checked_all = False
         self._assist_any_tap_streak = 0
         self._team_checked_once = False
+        self._full_board_selected = False
+        self._board_refresh_attempts = 0
         self._skill_confirm_checked = False
         self._battle_speed_checked = False
         self._saw_settlement = False
@@ -205,6 +210,8 @@ class BattleRunner:
         return self.status()
 
     def _reset_battle_state(self, plan: BattlePlan) -> None:
+        self._full_board_selected = False
+        self._board_refresh_attempts = 0
         self._turn_counter = 0
         self._turn_actions_done = False
         self._assist_scroll_count = 0
@@ -701,7 +708,32 @@ class BattleRunner:
         self.device.tap(x, y)
         self._sleep(1.5)
 
+    def _pause_board_check(self, detail: str) -> None:
+        title = "无法确认助战普通满树，已暂停"
+        reason = "support_board_unverified"
+        self._alert_triggered = True
+        self._stop_event.set()
+        self._update_status(
+            state="paused_alert",
+            last_message=title,
+            last_error=detail,
+            alert_title=title,
+            alert_detail=detail,
+            alert_reason=reason,
+        )
+        self._emit("alert", title, extra={"title": title, "detail": detail, "reason": reason})
+
     def _handle_assist(self, frame: np.ndarray, plan: BattlePlan, cfg: RunConfig) -> None:
+        self._full_board_selected = False
+        check_board = plan.assist.check_full_class_board
+        if check_board and (
+            plan.server != "JP"
+            or self.device.mapper.server != "JP"
+            or frame.shape[0] < 720
+            or frame.shape[1] * 9 != frame.shape[0] * 16
+        ):
+            self._pause_board_check("助战满树检测目前仅支持日服 16:9 画面（至少 1280×720）。")
+            return
         # 0. Ensure we are on the right Assist class filter tab before searching!
         target_tab = (
             self.assist_matcher.resolve_class_tab(plan.assist.class_name)
@@ -733,6 +765,12 @@ class BattleRunner:
 
         match = self.assist_matcher.find_match(frame, plan.assist)
         scan_report = self.assist_matcher.last_scan_report
+        if scan_report and scan_report.append_unknown:
+            name = plan.assist.svt_name or f"#{plan.assist.svt_id}"
+            self._pause_append(
+                "append_unknown", [f"助战 {name}：" + "、".join(scan_report.append_unknown)]
+            )
+            return
         list_empty = bool(scan_report and scan_report.list_empty)
         if scan_report is not None:
             self._emit_debug(
@@ -772,6 +810,10 @@ class BattleRunner:
             grand_tag = "冠位" if match.is_grand else ""
             self._emit("log", f"命中目标{grand_tag}助战（图像 {match.score:.2f}{ocr_part}），点击选择")
             self.device.tap(*match.click_pos)
+            self._full_board_selected = check_board
+            self._board_refresh_attempts = 0
+            if check_board:
+                self._emit("log", "助战普通满树校验通过（+62）")
             self._assist_scroll_count = 0
             self._assist_tab_checked_extra = False
             self._assist_tab_checked_all = False
@@ -856,6 +898,12 @@ class BattleRunner:
                 self._sleep(0.75)
                 return
 
+            if check_board:
+                # Count cooldowns too. An unsupported badge layout must not loop forever.
+                if self._board_refresh_attempts >= 3:
+                    self._pause_board_check("多次刷新后仍无法确认匹配助战的独立金色 +62 标记。")
+                    return
+                self._board_refresh_attempts += 1
             self._emit(
                 "log",
                 "当前助战列表为空，刷新助战列表" if list_empty else "当前助战列表未找到匹配项，刷新助战列表",
@@ -922,7 +970,21 @@ class BattleRunner:
         self._assist_scroll_count += 1
         self._sleep(0.55)
 
+    def _pause_append(self, reason: str, details: list[str]) -> None:
+        title = "追加技能等级不足" if reason == "append_low" else "请人工核对追加技能"
+        detail = "\n".join(details) + "\n核对后可关闭对应追加检查再启动。"
+        self._alert_triggered = True
+        self._stop_event.set()
+        self._update_status(
+            state="paused_alert", last_message=title, last_error=detail,
+            alert_title=title, alert_detail=detail, alert_reason=reason,
+        )
+        self._emit("alert", title, extra={"title": title, "detail": detail, "reason": reason})
+
     def _handle_team(self, frame: np.ndarray, plan: BattlePlan) -> bool:
+        if plan.assist.check_full_class_board and not self._full_board_selected:
+            self._pause_board_check("本局未核对助战分数，请从助战选择页开始。")
+            return True
         # 0. Dismiss any centered modal overlay (e.g. Grand Duel '編成制限' popup) before checking cards
         modal_close_pt = self.vision.detect_team_modal_close(frame)
         if modal_close_pt is not None:
@@ -1371,6 +1433,24 @@ class BattleRunner:
                         f"己方编队校验通过（已核对 {checked_svt_count} 名从者 / "
                         f"{checked_ce_count} 张礼装）",
                     )
+
+            if first_visit and check_own:
+                issues = []
+                low = False
+                for member in plan.team:
+                    if member.is_support or not any(member.min_append_lvs or []):
+                        continue
+                    read = partial(self.read_own_append, member.slot) if self.read_own_append else None
+                    failures, unknown = append_differences(member.min_append_lvs or [], read)
+                    if failures or unknown:
+                        low |= bool(failures)
+                        name = member.name_cn or member.name or f"#{member.svt_id}"
+                        issues.append(
+                            f"{member.slot + 1} 号位 {name}：" + "、".join(failures + unknown)
+                        )
+                if issues:
+                    self._pause_append("append_low" if low else "append_unknown", issues)
+                    return True
 
             self._team_checked_once = True
 

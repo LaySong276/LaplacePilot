@@ -6,16 +6,19 @@ import {
   UserCheck,
   Users,
 } from "lucide-react";
+import { AppendEditor } from "./PassiveSkillsDetails";
 import { ClassIcon, MysticCodePortrait, NpSwordIcon } from "./GameIcons";
 import type {
   AssistFilter,
   CheckPolicy,
   MysticCodePlan,
+  ServerRegion,
   TeamCheckConfig,
   TeamMember,
 } from "../types/api";
 
 interface AssistAndTeamCheckCardProps {
+  server: ServerRegion;
   assist: AssistFilter;
   teamCheck: TeamCheckConfig;
   team?: TeamMember[];
@@ -38,6 +41,7 @@ const POLICY_OPTIONS: { value: CheckPolicy; label: string }[] = [
 ];
 
 export function AssistAndTeamCheckCard({
+  server,
   assist,
   teamCheck,
   team = [],
@@ -156,6 +160,29 @@ export function AssistAndTeamCheckCard({
         </div>
 
         {/* Compact Skill Level Tiles */}
+        {(assist.mode === "servant_only" || assist.mode === "servant_ce") && (
+          <div className="mt-2.5 space-y-2 rounded-xl border border-slate-800 p-2 text-xs text-slate-300">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={assist.check_append_lvs ?? false}
+                onChange={e => onChangeAssist({ ...assist, check_append_lvs: e.target.checked })} />
+              助战追加技能人工核对
+            </label>
+            {assist.check_append_lvs && (
+              <>
+                <p>{assist.append_lvs_override ? "自定义下限" : "沿用剧本建议"} · 剧本 {assist.min_append_lvs.join("/") || "未提供"}</p>
+                <AppendEditor levels={assist.append_lvs_override ?? assist.min_append_lvs}
+                  suggested={assist.min_append_lvs}
+                  onEdit={levels => onChangeAssist({ ...assist, append_lvs_override: levels })} />
+                {assist.append_lvs_override && (
+                  <button type="button" className="text-sky-300"
+                    onClick={() => onChangeAssist({ ...assist, append_lvs_override: null })}>
+                    清除自定义下限，沿用剧本
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
         {assist.mode !== "any" && assist.mode !== "ce_only" && (
           <div className="mt-2.5 grid grid-cols-3 gap-2">
             {[0, 1, 2].map((idx) => {
@@ -298,7 +325,28 @@ export function AssistAndTeamCheckCard({
           >
             <UserCheck className="h-3.5 w-3.5" /> 仅好友
           </button>
+          <button
+            type="button"
+            aria-pressed={assist.check_full_class_board ?? false}
+            disabled={server !== "JP" && !assist.check_full_class_board}
+            title="仅支持日服 16:9 助战列表，需单独显示金色 +62。冠位分数不参与。"
+            onClick={() =>
+              onChangeAssist({ ...assist, check_full_class_board: !assist.check_full_class_board })
+            }
+            className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+              assist.check_full_class_board
+                ? "border-amber-400/50 bg-amber-500/20 text-amber-200"
+                : "border-slate-800 bg-slate-950/65 text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <ShieldCheck className="h-3.5 w-3.5" /> 检测普通满树
+          </button>
         </div>
+        {assist.check_full_class_board && (
+          <p className="mt-1.5 text-[11px] text-amber-200">
+            仅支持日服 16:9。请从助战列表开始，仅选择单独显示金色 +62 的助战。
+          </p>
+        )}
 
         {/* Independent 3-CE Toggles for Grand Support (order-independent across all 3 CE slots) */}
         {assist.require_grand &&
