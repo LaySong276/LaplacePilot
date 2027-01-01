@@ -153,6 +153,7 @@ points:
     "1": { pos: [1527, 352], anchor: center }
 
 rois:
+  skill_choice: { rect: [170, 120, 1750, 900], anchor: center }
   attack_btn:       { rect: [1650, 940, 1850, 1040], anchor: attack }
   back_btn:         { rect: [1700, 980, 1900, 1070], anchor: lzDecide }
   battle_menu_btn:  { rect: [1710, 240, 1885, 385], anchor: master }

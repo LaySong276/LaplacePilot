@@ -7,6 +7,7 @@ import {
   Zap,
 } from "lucide-react";
 import { CardEmblem } from "./GameIcons";
+import { specialSkillState } from "../lib/specialSkills";
 import type {
   CardColor,
   FallbackCardMode,
@@ -55,7 +56,7 @@ export function TurnTimeline({ turns, team, onUpdateTurn }: TurnTimelineProps) {
     return slot != null ? `${slot + 1}号·${shortName}` : shortName;
   };
 
-  const renderActionChip = (action: TurnAction, idx: number) => {
+  const renderActionChip = (action: TurnAction, idx: number, turnIndex: number) => {
     if (action.kind === "enemy_target") {
       const posHint = ["右/前", "中", "左/里"][Math.max(0, Math.min(2, action.enemy_index))];
       return (
@@ -90,6 +91,7 @@ export function TurnTimeline({ turns, team, onUpdateTurn }: TurnTimelineProps) {
     }
 
     const isMaster = action.source === "master";
+    const special = specialSkillState(action);
     const ownerLabel = isMaster
       ? `御主 S${action.skill_index + 1}`
       : `${labelForSlot(action.slot, action.svt_id)} S${action.skill_index + 1}`;
@@ -97,7 +99,7 @@ export function TurnTimeline({ turns, team, onUpdateTurn }: TurnTimelineProps) {
     return (
       <div
         key={idx}
-        className={`inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs ${
+        className={`inline-flex max-w-full flex-wrap items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs ${
           isMaster
             ? "border-amber-500/40 bg-amber-500/15 text-amber-100"
             : "border-slate-700/80 bg-slate-800/75 text-slate-100"
@@ -120,9 +122,35 @@ export function TurnTimeline({ turns, team, onUpdateTurn }: TurnTimelineProps) {
             {action.ally_target + 1}号位
           </span>
         )}
-        {action.special_choice && (
-          <span className="rounded-md bg-fuchsia-500/20 px-1.5 py-0.5 text-[10px] text-fuchsia-200">
-            {action.special_choice}
+        {special?.editable ? (
+          <select
+            aria-label={`第 ${turnIndex} 回合 ${ownerLabel} 技能选项`}
+            aria-invalid={!!special.issue}
+            title={special.issue ?? special.label ?? undefined}
+            value={special.label ? action.special_choice_index! : ""}
+            onChange={(event) => {
+              const index = Number(event.target.value);
+              onUpdateTurn(turnIndex, (turn) => ({
+                ...turn,
+                actions: turn.actions.map((step, i) =>
+                  i === idx && step.kind === "skill"
+                    ? { ...step, special_choice_index: index, special_choice: step.special_options[index] }
+                    : step,
+                ),
+              }));
+            }}
+            className={`max-w-full rounded-md border bg-slate-950 px-1.5 py-1 text-xs focus:border-sky-400 ${
+              special.issue ? "border-amber-500/60 text-amber-200" : "border-fuchsia-500/40 text-fuchsia-200"
+            }`}
+          >
+            <option value="" disabled>请选择技能选项</option>
+            {action.special_options.map((label, i) => (
+              <option key={i} value={i}>{i + 1} · {label}</option>
+            ))}
+          </select>
+        ) : special && (
+          <span className="rounded-md bg-amber-500/20 px-1.5 py-0.5 text-xs text-amber-200">
+            {special.issue}
           </span>
         )}
       </div>
@@ -212,7 +240,7 @@ export function TurnTimeline({ turns, team, onUpdateTurn }: TurnTimelineProps) {
                 <div className="text-xs text-slate-500">本回合无技能操作</div>
               ) : (
                 <div className="flex flex-wrap gap-2">
-                  {turn.actions.map((act, idx) => renderActionChip(act, idx))}
+                  {turn.actions.map((act, idx) => renderActionChip(act, idx, turn.turn_index))}
                 </div>
               )}
             </div>

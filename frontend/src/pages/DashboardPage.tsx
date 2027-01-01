@@ -19,6 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { specialSkillIssue, specialSkillState } from "../lib/specialSkills";
 import { AutoTeamEntryCard } from "../components/AutoTeamEntryCard";
 import { ChaldeaLauncher } from "../components/ChaldeaLauncher";
 import { LiveMonitorCards } from "../components/LiveMonitorCards";
@@ -48,7 +49,8 @@ interface DashboardPageProps {
   plans: PlanSummary[];
   deviceStatus: DeviceStatus;
   onDeviceStatusChange: (status: DeviceStatus) => void;
-  onSelectPlan: (plan: BattlePlan | null) => void;
+  planDirty: boolean;
+  onSelectPlan: (plan: BattlePlan | null, dirty?: boolean) => void;
   onRefreshPlans: () => Promise<void>;
   onNavigate: (nav: "auto_team" | "workbench" | "devices" | "cache") => void;
   onScanDevices: () => void;
@@ -95,6 +97,7 @@ export function DashboardPage({
   deviceStatus,
   onDeviceStatusChange,
   onSelectPlan,
+  planDirty,
   onRefreshPlans,
   onNavigate,
   onScanDevices,
@@ -114,7 +117,7 @@ export function DashboardPage({
   const [importing, setImporting] = useState(false);
   const [connectingDevice, setConnectingDevice] = useState(false);
   const [savingPlan, setSavingPlan] = useState(false);
-  const [planDirty, setPlanDirty] = useState(false);
+  const skillIssue = specialSkillIssue(activePlan);
   const [settingsSavedFlash, setSettingsSavedFlash] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [syncInfo, setSyncInfo] = useState<AtlasSyncSummary | null>(null);
@@ -131,9 +134,6 @@ export function DashboardPage({
   const handleStartBattleClick = async () => {
     setError(null);
     try {
-      if (planDirty) {
-        await handleSavePlan();
-      }
       await onStartBattle();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -205,7 +205,6 @@ export function DashboardPage({
       });
       onSelectPlan(resp.plan);
       setSyncInfo(resp.sync);
-      setPlanDirty(false);
       setShareInput("");
       await onRefreshPlans();
     } catch (err) {
@@ -221,7 +220,6 @@ export function DashboardPage({
     try {
       const loaded = await api.getPlan(planId);
       onSelectPlan(loaded);
-      setPlanDirty(false);
       setSyncInfo(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -235,7 +233,6 @@ export function DashboardPage({
     }
     const updated = await api.setPlanSupport(activePlan.plan_id, slot, null);
     onSelectPlan(updated);
-    setPlanDirty(false);
   };
 
   const handleToggleCheckCe = (
@@ -247,20 +244,17 @@ export function DashboardPage({
     onSelectPlan({
       ...activePlan,
       team: activePlan.team.map((m) => (m.slot === slot ? { ...m, [field]: enabled } : m)),
-    });
-    setPlanDirty(true);
+    }, true);
   };
 
   const handleChangeAssist = (next: AssistFilter) => {
     if (!activePlan) return;
-    onSelectPlan({ ...activePlan, assist: next });
-    setPlanDirty(true);
+    onSelectPlan({ ...activePlan, assist: next }, true);
   };
 
   const handleChangeTeamCheck = (next: TeamCheckConfig) => {
     if (!activePlan) return;
-    onSelectPlan({ ...activePlan, team_check: next });
-    setPlanDirty(true);
+    onSelectPlan({ ...activePlan, team_check: next }, true);
   };
 
   const handleSavePlan = async () => {
@@ -269,7 +263,6 @@ export function DashboardPage({
     try {
       const saved = await api.savePlan(activePlan.plan_id, activePlan);
       onSelectPlan(saved);
-      setPlanDirty(false);
       await onRefreshPlans();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -540,8 +533,7 @@ export function DashboardPage({
                   onSelectPlan({
                     ...activePlan,
                     team: activePlan.team.map(m => m.slot === slot ? { ...m, min_append_lvs: levels } : m),
-                  });
-                  setPlanDirty(true);
+                  }, true);
                 }}
               />
 
@@ -699,10 +691,11 @@ export function DashboardPage({
                         icon: act.skill_icon ?? null,
                       };
                     }
-                    const tgt =
+                    const choice = specialSkillState(act)?.label;
+                    const tgt = (
                       act.needs_ally_target && act.ally_target != null
                         ? `→${act.ally_target + 1}`
-                        : "";
+                        : "") + (choice ? ` · ${choice}` : "");
                     if (act.source === "master") {
                       return {
                         label: `御主S${act.skill_index + 1}${tgt}`,
@@ -1234,6 +1227,15 @@ export function DashboardPage({
             </div>
 
             {/* Launch Buttons */}
+            {skillIssue && (
+              <button
+                type="button"
+                onClick={() => onNavigate("workbench")}
+                className="mt-3 w-full rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-left text-xs text-amber-200 hover:bg-amber-500/20"
+              >
+                {skillIssue} ↗
+              </button>
+            )}
             <div className="mt-4 grid grid-cols-[1fr_auto] gap-2">
               <button
                 type="button"
@@ -1241,7 +1243,9 @@ export function DashboardPage({
                   isRunning ||
                   isTeamSyncRunning ||
                   !deviceStatus.connected ||
-                  !activePlan?.plan_id
+                  !activePlan?.plan_id ||
+                  !!skillIssue ||
+                  savingPlan
                 }
                 onClick={() => void handleStartBattleClick()}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 px-4 py-2.5 text-xs font-bold text-white shadow-lg shadow-emerald-950/50 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"

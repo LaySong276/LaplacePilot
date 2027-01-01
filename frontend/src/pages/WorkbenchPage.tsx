@@ -11,6 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { specialSkillIssue } from "../lib/specialSkills";
 import { ChaldeaLauncher } from "../components/ChaldeaLauncher";
 import { TeamGrid } from "../components/TeamGrid";
 import { TurnTimeline } from "../components/TurnTimeline";
@@ -30,7 +31,8 @@ import type {
 interface WorkbenchPageProps {
   defaultServer: ServerRegion;
   activePlan: BattlePlan | null;
-  onSelectPlan: (plan: BattlePlan | null) => void;
+  dirty: boolean;
+  onSelectPlan: (plan: BattlePlan | null, dirty?: boolean) => void;
   chaldeaStatus: ChaldeaBrowserStatus | null;
   openingChaldea: boolean;
   onOpenChaldea: (site?: ChaldeaSite) => void;
@@ -41,6 +43,7 @@ export function WorkbenchPage({
   defaultServer,
   activePlan,
   onSelectPlan,
+  dirty,
   chaldeaStatus,
   openingChaldea,
   onOpenChaldea,
@@ -50,7 +53,7 @@ export function WorkbenchPage({
   const [server, setServer] = useState<ServerRegion>(defaultServer);
   const [importing, setImporting] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [dirty, setDirty] = useState(false);
+  const skillIssue = specialSkillIssue(activePlan);
   const [error, setError] = useState<string | null>(null);
   const [syncInfo, setSyncInfo] = useState<AtlasSyncSummary | null>(null);
   const [plans, setPlans] = useState<PlanSummary[]>([]);
@@ -89,7 +92,6 @@ export function WorkbenchPage({
       });
       onSelectPlan(resp.plan);
       setSyncInfo(resp.sync);
-      setDirty(false);
       setShareInput("");
       await refreshPlans();
     } catch (err) {
@@ -104,7 +106,6 @@ export function WorkbenchPage({
     try {
       const loaded = await api.getPlan(planId);
       onSelectPlan(loaded);
-      setDirty(false);
       setSyncInfo(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -126,7 +127,6 @@ export function WorkbenchPage({
     }
     const updated = await api.setPlanSupport(activePlan.plan_id, slot, null);
     onSelectPlan(updated);
-    setDirty(false);
   };
 
   const handleToggleCheckCe = (
@@ -138,20 +138,17 @@ export function WorkbenchPage({
     onSelectPlan({
       ...activePlan,
       team: activePlan.team.map((m) => (m.slot === slot ? { ...m, [field]: enabled } : m)),
-    });
-    setDirty(true);
+    }, true);
   };
 
   const handleChangeAssist = (next: AssistFilter) => {
     if (!activePlan) return;
-    onSelectPlan({ ...activePlan, assist: next });
-    setDirty(true);
+    onSelectPlan({ ...activePlan, assist: next }, true);
   };
 
   const handleChangeTeamCheck = (next: TeamCheckConfig) => {
     if (!activePlan) return;
-    onSelectPlan({ ...activePlan, team_check: next });
-    setDirty(true);
+    onSelectPlan({ ...activePlan, team_check: next }, true);
   };
 
   const handleUpdateTurn = (turnIndex: number, updater: (t: TurnPlan) => TurnPlan) => {
@@ -159,8 +156,7 @@ export function WorkbenchPage({
     onSelectPlan({
       ...activePlan,
       turns: activePlan.turns.map((t) => (t.turn_index === turnIndex ? updater(t) : t)),
-    });
-    setDirty(true);
+    }, true);
   };
 
   const handleSave = async () => {
@@ -169,7 +165,6 @@ export function WorkbenchPage({
     try {
       const saved = await api.savePlan(activePlan.plan_id, activePlan);
       onSelectPlan(saved);
-      setDirty(false);
       await refreshPlans();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -346,8 +341,7 @@ export function WorkbenchPage({
                   type="text"
                   value={activePlan.name}
                   onChange={(e) => {
-                    onSelectPlan({ ...activePlan, name: e.target.value });
-                    setDirty(true);
+                    onSelectPlan({ ...activePlan, name: e.target.value }, true);
                   }}
                   className="w-full bg-transparent text-base font-bold text-slate-100 focus:outline-none"
                 />
@@ -374,6 +368,11 @@ export function WorkbenchPage({
             </div>
 
             {/* Warnings */}
+            {skillIssue && (
+              <div role="alert" className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+                {skillIssue}
+              </div>
+            )}
             {activePlan.warnings.length > 0 && (
               <div className="flex items-start gap-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
@@ -397,8 +396,7 @@ export function WorkbenchPage({
                 onSelectPlan({
                   ...activePlan,
                   team: activePlan.team.map(m => m.slot === slot ? { ...m, min_append_lvs: levels } : m),
-                });
-                setDirty(true);
+                }, true);
               }}
             />
 

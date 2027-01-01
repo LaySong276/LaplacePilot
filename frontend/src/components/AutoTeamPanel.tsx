@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { specialSkillIssue } from "../lib/specialSkills";
 import { AutoTeamTutorialModal } from "./AutoTeamTutorialModal";
 import { ToggleSwitch } from "./GameIcons";
 import type {
@@ -127,6 +128,7 @@ export function AutoTeamPanel({
   const bondInclude4Star = planAutoTeam.bond_include_4star;
   const bondBasePoints = planAutoTeam.bond_base_points;
   const postSyncAction: PostSyncAction = planAutoTeam.post_sync_action;
+  const skillIssue = postSyncAction === "start_battle" ? specialSkillIssue(plan) : null;
 
   const effectiveSupportSlot = supportPolicy === "keep" ? supportSlot : null;
   const memberBySlot = useMemo(() => {
@@ -1096,6 +1098,11 @@ export function AutoTeamPanel({
             </div>
 
             {/* Inline Precheck Guard Hints */}
+            {skillIssue && (
+              <div role="alert" className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                {skillIssue}
+              </div>
+            )}
             {(fullTeamCancelConflict || keepMissingSupport || bondNoSlotsSelected) && (
               <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                 <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
@@ -1135,6 +1142,7 @@ export function AutoTeamPanel({
                     farmingRunning ||
                     !deviceConnected ||
                     !plan.plan_id ||
+                    !!skillIssue ||
                     fullTeamCancelConflict ||
                     keepMissingSupport ||
                     bondNoSlotsSelected

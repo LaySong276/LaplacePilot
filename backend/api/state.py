@@ -31,6 +31,7 @@ from backend.core.laplace.models import (
     SkillAction,
 )
 from backend.core.plan_store import PersistedSettings, PlanStore, SettingsStore
+from backend.core.skill_choices import check_plan_skill_choices
 from backend.core.updater import AppUpdater
 from backend.core.vision import BattleVision
 
@@ -191,6 +192,7 @@ class AppContext:
                 ).start()
 
     def start_battle(self, plan: BattlePlan, run_cfg: RunConfig) -> EngineStatus:
+        check_plan_skill_choices(plan)
         if self.device is None or not self.device.stats().connected:
             raise RuntimeError("请先在顶部连接 ADB 设备后再启动刷本")
         if self.runner is not None and self.runner.is_running():
@@ -222,6 +224,8 @@ class AppContext:
         *,
         auto_battle_run_cfg: RunConfig | None = None,
     ) -> TeamSyncStatus:
+        if cfg.post_sync_action == "start_battle":
+            check_plan_skill_choices(plan)
         if self.device is None or not self.device.stats().connected:
             raise RuntimeError("请先在顶部连接 ADB 设备后再启动自动配队")
         if self.is_farming_running():
@@ -322,6 +326,9 @@ class AppContext:
                                     "slot": a.slot,
                                     "skill_index": a.skill_index,
                                     "ally_target": a.ally_target if a.needs_ally_target else None,
+                                    "special_kind": a.special_kind,
+                                    "special_choice_index": a.special_choice_index,
+                                    "special_choice": a.special_choice,
                                 }
                             )
                         )

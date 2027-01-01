@@ -29,9 +29,11 @@ from backend.core.laplace.models import (
     SkillAction,
     TurnPlan,
 )
+from backend.core.skill_choices import skill_choice_error
 from backend.core.vision.append_skills import detect_team_append_levels
 from backend.core.vision.matcher import DetectionBox, crop_roi, load_image, match_template
 from backend.core.vision.recognizer import BattleStage, BattleVision
+from backend.core.vision.skill_choice import read_skill_modal
 
 logger = logging.getLogger(__name__)
 
@@ -1783,6 +1785,8 @@ class BattleRunner:
                         total_steps=total_acts,
                         action_label=action_label,
                     )
+                    if self._stop_event.is_set():
+                        return
             else:
                 self._update_status(
                     current_action_index=0,
@@ -1939,6 +1943,97 @@ class BattleRunner:
             self._sleep(0.10)
         return False
 
+    def _pause_skill_choice(self, step: str, reason: str) -> None:
+        if self._stop_event.is_set():
+            return
+        title = "特殊技能需要人工确认，已暂停"
+        detail = f"{step}\n{reason}。请核对剧本选项和游戏画面。"
+        self._alert_triggered = True
+        self._stop_event.set()
+        self._update_status(
+            state="paused_alert", last_message=title, last_error=detail,
+            alert_title=title, alert_detail=detail, alert_reason="skill_choice",
+        )
+        self._emit("alert", title, extra={
+            "title": title, "detail": detail, "reason": "skill_choice",
+        })
+
+    def _resolve_skill_modals(
+        self, act: SkillAction, target: tuple[int, int] | None, step: str,
+    ) -> None:
+        """Handle ally and option dialogs in either order. Never retry an ambiguous tap."""
+        choice = act.special_choice_index
+        choice_rect = None
+        choice_image = None
+        while choice is not None or target is not None:
+            self._sleep(0.3)
+            deadline = None
+            previous: tuple[str, int, int] | None = None
+            while not self._stop_event.is_set() and (
+                deadline is None or time.monotonic() < deadline
+            ):
+                frame = self.device.capture()
+                rects, ally = read_skill_modal(frame, self.device.mapper, act.special_options)
+                # The first OCR invocation can include lazy ONNX model initialization.
+                if deadline is None:
+                    deadline = time.monotonic() + 5.0
+                candidate = None
+                if rects and choice is not None:
+                    x1, y1, x2, y2 = rects[choice]
+                    candidate = ("choice", (x1 + x2) // 2, (y1 + y2) // 2)
+                elif ally and target is not None and self.vision.detect_target_selector_open(frame):
+                    candidate = ("ally", *target)
+                if (
+                    candidate and previous and candidate[0] == previous[0]
+                    and abs(candidate[1] - previous[1]) <= 5
+                    and abs(candidate[2] - previous[2]) <= 5
+                ):
+                    if self._stop_event.is_set():
+                        return
+                    kind, x, y = candidate
+                    if kind == "choice" and choice is not None:
+                        label = act.special_options[choice]
+                        choice_rect = rects[choice]
+                        choice_image = crop_roi(frame, choice_rect).copy()
+                        choice = None
+                    else:
+                        label = f"我方 {(act.ally_target or 0) + 1} 号"
+                        target = None
+                    self._emit_debug("engine.action", f"{step} 选择 {label}", {
+                        "kind": kind, "tap": [x, y], "label": label,
+                    })
+                    self.device.tap(x, y)
+                    break
+                previous = candidate
+                self._sleep(0.12)
+            else:
+                expected = " / ".join(act.special_options) if choice is not None else "我方目标"
+                self._pause_skill_choice(step, f"未能稳定识别技能弹窗（等待 {expected}）")
+                return
+
+        # Attack can remain visible underneath a selector. Do not use _wait_for_stage
+        # here: it auto-dismisses overlays and could silently cancel the skill.
+        self._sleep(0.5)
+        deadline = time.monotonic() + 10.0
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            frame = self.device.capture()
+            if (
+                choice_rect is not None and choice_image is not None
+                and self.vision.is_stage(frame, "battle_main")
+                and not self.vision.detect_target_selector_open(frame)
+                and not self.vision.detect_stray_popup_close(frame)
+            ):
+                # A transient OCR miss alone is insufficient proof of dismissal.
+                current = crop_roi(frame, choice_rect)
+                if current.shape == choice_image.shape and (
+                    cv2.absdiff(current, choice_image).mean() > 12
+                ):
+                    rects, ally = read_skill_modal(frame, self.device.mapper, act.special_options)
+                    if not rects and not ally:
+                        return
+            self._sleep(0.2)
+        self._pause_skill_choice(step, "特殊技能点击后未确认弹窗关闭")
+
     def _execute_action(
         self,
         act: Any,
@@ -2042,13 +2137,20 @@ class BattleRunner:
             return
 
         if isinstance(act, SkillAction):
+            error = skill_choice_error(act)
+            if error:
+                self._pause_skill_choice(step_prefix, error)
+                return
             pre_frame = self.device.capture()
             if self._dismiss_stray_popup(pre_frame, context=f"{step_prefix}前"):
                 pre_frame = self.device.capture()
 
             target_pt: tuple[int, int] | None = None
             if act.needs_ally_target and act.ally_target is not None:
-                target_pt = self.device.mapper.get_point("ally_targets", act.ally_target)
+                group = "ally_targets"
+                if act.svt_id == 506200 and act.skill_index == 0 and self.device.mapper.server == "JP":
+                    group = "np_copy_targets"
+                target_pt = self.device.mapper.get_point(group, act.ally_target)
 
             if act.source == "master":
                 mx, my = self.device.mapper.get_point("master_skill_toggle")
@@ -2090,6 +2192,20 @@ class BattleRunner:
             closed_bar_sig = (
                 self._crop_master_skill_bar(pre_frame) if act.source == "master" else None
             )
+
+            if act.special_kind or act.special_options:
+                if act.needs_ally_target and target_pt is None:
+                    self._pause_skill_choice(step_prefix, "缺少我方目标")
+                    return
+                if act.source == "master" and not self._open_master_skill_bar(
+                    closed_bar_sig, step_prefix=step_prefix
+                ):
+                    self._pause_skill_choice(step_prefix, "未确认御主技能栏展开")
+                    return
+                self.device.tap(sx, sy)
+                self._resolve_skill_modals(act, target_pt, step_prefix)
+                self._sleep(cfg.action_delay_sec)
+                return
 
             if target_pt is not None:
                 # Targeted skills MUST confirm the target selector modal opened before tapping

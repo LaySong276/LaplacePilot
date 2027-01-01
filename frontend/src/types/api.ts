@@ -216,6 +216,9 @@ export interface SkillAction {
   needs_ally_target: boolean;
   ally_target: number | null;
   special_choice: string | null;
+  special_options: string[];
+  special_choice_index: number | null;
+  special_kind: string | null;
   target_inferred: boolean;
 }
 
@@ -264,6 +267,7 @@ export interface TurnPlan {
 }
 
 export interface BattlePlan {
+  unresolved_special_choices?: boolean;
   schema_version: number;
   plan_id: string | null;
   name: string;

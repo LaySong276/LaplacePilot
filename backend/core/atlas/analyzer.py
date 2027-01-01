@@ -21,11 +21,35 @@ class AssetDownloadSpec:
     url: str
 
 
+def _choice_levels(skill_json: dict[str, Any]) -> list[list[str]]:
+    """Preserve button positions, including image-only buttons and malformed entries."""
+    script = skill_json.get("script")
+    levels = script.get("SelectAddInfo") if isinstance(script, dict) else None
+    if not isinstance(levels, list):
+        return []
+    result = []
+    for info in levels:
+        buttons = info.get("btn") if isinstance(info, dict) else None
+        labels = []
+        for button in buttons if isinstance(buttons, list) else []:
+            name = button.get("name") if isinstance(button, dict) else None
+            labels.append(name.strip() if isinstance(name, str) else "")
+        result.append(labels)
+    return result
+
+
 def analyze_skill_functions(skill_json: dict[str, Any]) -> SkillMetaHint:
     """Infer whether a servant or mystic-code skill needs an ally target or triggers order change."""
     functions = skill_json.get("functions") or []
     is_order_change = False
-    needs_ally_target = False
+    # Chaldea asks for playerTarget before resolving an NP-dependent branch
+    # (Touko S1). The top-level functions alone may all target self.
+    script = skill_json.get("script") or {}
+    branches = script.get("condBranchSkillInfo") if isinstance(script, dict) else None
+    needs_ally_target = isinstance(branches, list) and any(
+        isinstance(branch, dict) and branch.get("condType") == "condType3"
+        for branch in branches
+    )
 
     for fn in functions:
         if not isinstance(fn, dict):
@@ -48,6 +72,7 @@ def analyze_skill_functions(skill_json: dict[str, Any]) -> SkillMetaHint:
         icon=skill_json.get("icon"),
         needs_ally_target=needs_ally_target and not is_order_change,
         is_order_change=is_order_change,
+        select_add_levels=_choice_levels(skill_json),
         resolved=True,
     )
 

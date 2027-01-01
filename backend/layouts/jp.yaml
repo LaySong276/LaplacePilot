@@ -43,6 +43,10 @@ points:
     - { pos: [1626, 470], anchor: master }
 
   # Ally target selector (3 frontline servants)
+  np_copy_targets:
+    - { pos: [470, 530], anchor: center }
+    - { pos: [960, 530], anchor: center }
+    - { pos: [1450, 530], anchor: center }
   ally_targets:
     - { pos: [490, 650], anchor: center }
     - { pos: [960, 650], anchor: center }
@@ -175,6 +179,8 @@ append_replay:
   own_title_x: [1140, 1635]
 
 rois:
+  skill_choice: { rect: [170, 120, 1750, 900], anchor: center }
+  skill_choice_row: { rect: [230, 565, 1690, 705], anchor: center }
   attack_btn:       { rect: [1650, 940, 1850, 1040], anchor: attack }
   back_btn:         { rect: [1700, 980, 1900, 1070], anchor: lzDecide }
   battle_menu_btn:  { rect: [1710, 240, 1885, 385], anchor: master }

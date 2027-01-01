@@ -45,6 +45,48 @@ class SkillMetaHint:
     needs_ally_target: bool = False
     is_order_change: bool = False
     resolved: bool = False
+    select_add_levels: list[list[str]] = field(default_factory=list)
+
+
+def _bind_choices(
+    turns: list[TurnPlan], delegate: dict, warnings: list[str]
+) -> bool:
+    """Bind only complete queues. Chaldea stores no action IDs for these records."""
+    unresolved = False
+    for kind, key in (
+        ("select_add", "skillActSelectSelections"),
+        ("td_type", "tdTypeChanges"),
+    ):
+        skills = [
+            action for turn in turns for action in turn.actions
+            if isinstance(action, SkillAction) and action.special_kind == kind
+        ]
+        queue = delegate.get(key, [])
+        if not isinstance(queue, list) or len(queue) != len(skills):
+            if not isinstance(queue, list) or len(queue) > len(skills):
+                unresolved = True
+                warnings.append(f"{key} 存在无法定位的技能选择，请更新从者数据后重新导入。")
+            else:
+                warnings.append(f"导入时 {key} 记录不足，未自动填写该类技能选项。")
+            continue
+        for skill, value in zip(skills, queue, strict=True):
+            if kind == "td_type":
+                # Chaldea records Arts=1, Buster=2, Quick=3 (legacy exports use names).
+                # Three-button selectors are Q/A/B, two-button selectors are A/B
+                # or BB Dubai's attack/defense, in TD ID order.
+                if isinstance(value, str):
+                    value = {"arts": 1, "buster": 2, "quick": 3}.get(value)
+                codes = [3, 1, 2] if len(skill.special_options) == 3 else [1, 2]
+                if type(value) is int and value in codes:
+                    value = codes.index(value)
+                else:
+                    value = None
+            if type(value) is int and 0 <= value < len(skill.special_options):
+                skill.special_choice_index = value
+                skill.special_choice = skill.special_options[value]
+            else:
+                warnings.append(f"导入时从者 {skill.svt_id} 技能 {skill.skill_index + 1} 选项无效。")
+    return unresolved
 
 
 @dataclass(slots=True)
@@ -231,6 +273,30 @@ class LaplaceCompiler:
 
         # Track live slot mapping across order-change swaps
         live_slots: list[LaplaceServant | None] = list(slot_svts)
+        swap_records = share.delegate.get("replaceMemberIndexes", [])
+        swap_index = 0
+
+        def apply_swap(swap: OrderChangeAction, record: LaplaceAction) -> None:
+            nonlocal swap_index
+            if swap_records:
+                if not isinstance(swap_records, list) or swap_index >= len(swap_records):
+                    raise ValueError("换人记录不完整，无法确定后续技能归属。")
+                pair = swap_records[swap_index]
+                if (
+                    not isinstance(pair, list) or len(pair) != 2
+                    or not all(type(i) is int and 0 <= i <= 2 for i in pair)
+                ):
+                    raise ValueError("换人记录中的前排或后排位置无效。")
+                front, back = pair[0], pair[1] + 3
+                if (
+                    record.options.onFieldSvt is not None and swap.front_slot != front
+                    or record.options.subSvt is not None and swap.back_slot != back
+                ):
+                    raise ValueError("换人记录与技能位置冲突，无法确定后续技能归属。")
+                swap.front_slot, swap.back_slot = front, back
+                swap_index += 1
+            front, back = swap.front_slot, swap.back_slot
+            live_slots[front], live_slots[back] = live_slots[back], live_slots[front]
 
         def snapshot_frontline_ids() -> list[int | None]:
             return [s.svtId if s is not None else None for s in live_slots[:3]]
@@ -275,35 +341,27 @@ class LaplaceCompiler:
             _maybe_switch_enemy_target(action.options.enemyTarget)
 
             if action.type == "skill":
-                compiled_action, swap_pair, note = self._compile_skill_action(
+                compiled_action = self._compile_skill_action(
                     action=action,
                     live_slots=live_slots,
                     mc_id=mc_plan.mc_id if mc_plan else None,
                     metadata=metadata,
                 )
-                if compiled_action is not None:
-                    current_actions.append(compiled_action)
-                if note:
-                    current_notes.append(note)
-                if swap_pair is not None:
-                    f_slot, b_slot = swap_pair
-                    live_slots[f_slot], live_slots[b_slot] = live_slots[b_slot], live_slots[f_slot]
+                if isinstance(compiled_action, OrderChangeAction):
+                    apply_swap(compiled_action, action)
+                current_actions.append(compiled_action)
             elif action.type in ("orderChange", "order_change", "swap"):
                 front_slot = action.options.onFieldSvt if action.options.onFieldSvt is not None else 0
                 back_slot = action.options.subSvt if action.options.subSvt is not None else 3
                 if back_slot < 3:
                     back_slot += 3
-                current_actions.append(
-                    OrderChangeAction(
-                        master_skill_index=action.skill if action.skill is not None else 2,
-                        front_slot=front_slot,
-                        back_slot=back_slot,
-                    )
+                swap = OrderChangeAction(
+                    master_skill_index=action.skill if action.skill is not None else 2,
+                    front_slot=front_slot,
+                    back_slot=back_slot,
                 )
-                live_slots[front_slot], live_slots[back_slot] = (
-                    live_slots[back_slot],
-                    live_slots[front_slot],
-                )
+                apply_swap(swap, action)
+                current_actions.append(swap)
             else:
                 warnings.append(f"Unsupported Laplace action type '{action.type}' skipped.")
 
@@ -325,6 +383,11 @@ class LaplaceCompiler:
 
         has_any_crit = share.isCritTeam or any(t.cards.is_crit_turn for t in turns)
 
+        unresolved = _bind_choices(turns, share.delegate, warnings)
+        if swap_records and (not isinstance(swap_records, list) or swap_index != len(swap_records)):
+            unresolved = True
+            warnings.append("无法定位换人动作，请更新御主礼装数据后重新导入。")
+
         plan = BattlePlan(
             name=resolved_name,
             server=server,
@@ -336,6 +399,7 @@ class LaplaceCompiler:
             extra_turn_fallback="max_crit_damage" if has_any_crit else "max_damage",
             is_crit_team=has_any_crit,
             warnings=warnings,
+            unresolved_special_choices=unresolved,
         )
         plan = recompute_assist_and_team_check(plan, inferred_from_share=True)
         plan, _swapped = normalize_grand_duel_support_slot(plan)
@@ -428,7 +492,7 @@ class LaplaceCompiler:
         live_slots: list[LaplaceServant | None],
         mc_id: int | None,
         metadata: SkillMetadataProvider | None,
-    ) -> tuple[TurnAction | None, tuple[int, int] | None, str | None]:
+    ) -> SkillAction | OrderChangeAction:
         skill_idx = action.skill if action.skill is not None else 0
 
         # Master skill (no `svt` field)
@@ -443,36 +507,26 @@ class LaplaceCompiler:
                 back_slot = action.options.subSvt if action.options.subSvt is not None else 3
                 if back_slot < 3:
                     back_slot += 3
-                return (
-                    OrderChangeAction(
-                        master_skill_index=skill_idx,
-                        front_slot=front_slot,
-                        back_slot=back_slot,
-                        skill_name=hint.name,
-                        skill_icon=hint.icon,
-                    ),
-                    (front_slot, back_slot),
-                    None,
+                return OrderChangeAction(
+                    master_skill_index=skill_idx,
+                    front_slot=front_slot,
+                    back_slot=back_slot,
+                    skill_name=hint.name,
+                    skill_icon=hint.icon,
                 )
 
             needs_target = hint.needs_ally_target if (hint and hint.resolved) else (
                 action.options.playerTarget is not None
             )
-            return (
-                SkillAction(
-                    source="master",
-                    slot=None,
-                    svt_id=None,
-                    skill_index=skill_idx,
-                    skill_id=hint.skill_id if hint else None,
-                    skill_name=hint.name if hint else None,
-                    skill_icon=hint.icon if hint else None,
-                    needs_ally_target=needs_target,
-                    ally_target=action.options.playerTarget if needs_target else None,
-                    target_inferred=bool(hint and hint.resolved),
-                ),
-                None,
-                None,
+            return SkillAction(
+                source="master",
+                skill_index=skill_idx,
+                skill_id=hint.skill_id if hint else None,
+                skill_name=hint.name if hint else None,
+                skill_icon=hint.icon if hint else None,
+                needs_ally_target=needs_target,
+                ally_target=action.options.playerTarget if needs_target else None,
+                target_inferred=bool(hint and hint.resolved),
             )
 
         # Servant skill
@@ -491,33 +545,41 @@ class LaplaceCompiler:
             else None
         )
 
-        special_choice: str | None = None
-        note: str | None = None
-        if svt_id is not None and svt_id in self._special_skills:
-            special_cfg = self._special_skills[svt_id].get(skill_idx)
-            if special_cfg:
-                special_choice = special_cfg.get("default_option")
-                note = f"从者 {svt_id} 技能 {skill_idx + 1} 含二段选择弹窗，默认选择: {special_choice}"
+        special_kind = None
+        options: list[str] = []
+        actual_id = skill_id or (hint.skill_id if hint else None)
+        cfg = self._special_skills.get(svt_id, {}).get(skill_idx) if svt_id else None
+        if hint and hint.select_add_levels and svt and hint.skill_id in (None, actual_id):
+            special_kind = "select_add"
+            levels = hint.select_add_levels
+            lv = svt.skillLvs[skill_idx] if 0 <= skill_idx < len(svt.skillLvs) else 10
+            if len(levels) == 1:
+                options = levels[0]
+            elif 1 <= lv <= len(levels):
+                options = levels[lv - 1]
+        elif cfg and cfg.get("kind") and (not cfg.get("skill_id") or cfg["skill_id"] == actual_id):
+            special_kind = cfg["kind"]
+            options = cfg["options"]
 
-        needs_target = hint.needs_ally_target if (hint and hint.resolved) else False
+        needs_target = bool(
+            (hint and hint.resolved and hint.needs_ally_target)
+            or (cfg and cfg.get("needs_ally_target"))
+        )
         ally_target = action.options.playerTarget if needs_target else None
 
-        return (
-            SkillAction(
-                source="servant",
-                slot=slot,
-                svt_id=svt_id,
-                skill_index=skill_idx,
-                skill_id=skill_id or (hint.skill_id if hint else None),
-                skill_name=hint.name if hint else None,
-                skill_icon=hint.icon if hint else None,
-                needs_ally_target=needs_target,
-                ally_target=ally_target,
-                special_choice=special_choice,
-                target_inferred=bool(hint and hint.resolved),
-            ),
-            None,
-            note,
+        return SkillAction(
+            source="servant",
+            slot=slot,
+            svt_id=svt_id,
+            skill_index=skill_idx,
+            skill_id=actual_id,
+            skill_name=hint.name if hint else None,
+            skill_icon=hint.icon if hint else None,
+            needs_ally_target=needs_target,
+            ally_target=ally_target,
+            special_kind=special_kind,
+            special_options=options,
+            target_inferred=bool(hint and hint.resolved),
         )
 
     def _compile_card_plan(

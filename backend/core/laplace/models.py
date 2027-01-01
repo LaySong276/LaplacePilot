@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.config import ServerRegion
 
@@ -338,10 +338,25 @@ class SkillAction(BaseModel):
         default=None,
         description="Secondary modal choice option if skill opens a sub-menu",
     )
+    special_kind: Literal["select_add", "td_type"] | None = None
+    special_options: list[str] = Field(default_factory=list)
+    special_choice_index: int | None = Field(default=None, strict=True)
     target_inferred: bool = Field(
         default=False,
         description="True if needs_ally_target was resolved from Atlas metadata",
     )
+
+    @model_validator(mode="after")
+    def sync_special_choice(self) -> SkillAction:
+        # Old plans can contain a display string only. Never infer a click from that string.
+        if self.special_kind or self.special_options:
+            index = self.special_choice_index
+            if index is None or not 0 <= index < len(self.special_options):
+                self.special_choice_index = None
+                self.special_choice = None
+            else:
+                self.special_choice = self.special_options[index]
+        return self
 
 
 class OrderChangeAction(BaseModel):
@@ -421,3 +436,4 @@ class BattlePlan(BaseModel):
     on_card_miss: CardMissPolicy = "max_damage"
     is_crit_team: bool = False
     warnings: list[str] = Field(default_factory=list)
+    unresolved_special_choices: bool = False

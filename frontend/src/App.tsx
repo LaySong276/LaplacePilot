@@ -10,6 +10,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { ApiNetworkError, api } from "./lib/api";
+import { specialSkillIssue } from "./lib/specialSkills";
 import { AutoTeamTutorialModal } from "./components/AutoTeamTutorialModal";
 import { ChaldeaShareModal } from "./components/ChaldeaShareModal";
 import {
@@ -96,7 +97,13 @@ const NAV_ITEMS: { key: NavKey; label: string; hint: string; icon: typeof Layout
 
 export default function App() {
   const [nav, setNav] = useState<NavKey>("dashboard");
-  const [activePlan, setActivePlan] = useState<BattlePlan | null>(null);
+  // Keep unsaved edits across page switches. Starts load the plan by ID from disk.
+  const [activePlan, setPlan] = useState<BattlePlan | null>(null);
+  const [planDirty, setPlanDirty] = useState(false);
+  const setActivePlan = useCallback((plan: BattlePlan | null, dirty = false) => {
+    setPlan(plan);
+    setPlanDirty(dirty);
+  }, []);
   const [plans, setPlans] = useState<PlanSummary[]>([]);
   const [deviceStatus, setDeviceStatus] = useState<DeviceStatus>({
     connected: false,
@@ -745,6 +752,14 @@ export default function App() {
     setAutoTeamTutorialOpen(true);
   };
 
+  const savePendingPlan = async () => {
+    if (activePlan?.plan_id && planDirty) {
+      const saved = await api.savePlan(activePlan.plan_id, activePlan);
+      setActivePlan(saved);
+      await refreshPlans();
+    }
+  };
+
   const handleStartBattle = async () => {
     if (!activePlan?.plan_id) {
       throw new Error("请先选择或导入一个刷本剧本");
@@ -752,6 +767,9 @@ export default function App() {
     if (!deviceStatus.connected) {
       throw new Error("请先在顶部点击「连接」连接 ADB 设备");
     }
+    const issue = specialSkillIssue(activePlan);
+    if (issue) throw new Error(issue);
+    await savePendingPlan();
     const next = await api.startEngine({
       plan_id: activePlan.plan_id,
       target_runs: settings.target_runs,
@@ -794,6 +812,11 @@ export default function App() {
     if (!deviceStatus.connected) {
       throw new Error("请先连接 ADB 设备");
     }
+    if (payload.post_sync_action === "start_battle") {
+      const issue = specialSkillIssue(activePlan);
+      if (issue) throw new Error(issue);
+    }
+    await savePendingPlan();
     const next = await api.startTeamSync(payload);
     setAlertModal(null);
     setTeamSyncStatus(next);
@@ -834,7 +857,7 @@ export default function App() {
       ...activePlan,
       auto_team: { ...base, ...patch },
     };
-    setActivePlan(nextPlan);
+    setActivePlan(nextPlan, true);
     if (nextPlan.plan_id) {
       const saved = await api.savePlan(nextPlan.plan_id, nextPlan);
       setActivePlan(saved);
@@ -843,6 +866,7 @@ export default function App() {
 
   const handleToggleSupport = async (slot: number | null) => {
     if (!activePlan?.plan_id) return;
+    await savePendingPlan();
     const updated = await api.setPlanSupport(activePlan.plan_id, slot, null);
     setActivePlan(updated);
   };
@@ -857,7 +881,7 @@ export default function App() {
       ...activePlan,
       team: activePlan.team.map((m) => (m.slot === slot ? { ...m, [field]: enabled } : m)),
     };
-    setActivePlan(nextPlan);
+    setActivePlan(nextPlan, true);
     if (nextPlan.plan_id) {
       const saved = await api.savePlan(nextPlan.plan_id, nextPlan);
       setActivePlan(saved);
@@ -1021,6 +1045,7 @@ export default function App() {
       <main className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-3.5 md:p-4">
         {nav === "dashboard" && (
           <DashboardPage
+            planDirty={planDirty}
             settings={settings}
             onSettingsSaved={handleSettingsSaved}
             activePlan={activePlan}
@@ -1068,6 +1093,7 @@ export default function App() {
         )}
         {nav === "workbench" && (
           <WorkbenchPage
+            dirty={planDirty}
             defaultServer={settings.server}
             activePlan={activePlan}
             onSelectPlan={setActivePlan}
@@ -1127,7 +1153,7 @@ export default function App() {
         alertModal={alertModal}
         noticeModal={noticeModal}
         canQuickStartBattle={Boolean(
-          deviceStatus.connected && activePlan?.plan_id && !isEngineRunning,
+          deviceStatus.connected && activePlan?.plan_id && !isEngineRunning && !specialSkillIssue(activePlan),
         )}
         onCloseAlert={() => setAlertModal(null)}
         onStartBattleAfterTeamSync={() => {
